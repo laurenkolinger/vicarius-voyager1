@@ -1987,6 +1987,14 @@ def finalize_args(parser: argparse.ArgumentParser, args) -> None:
         parser.error(str(exc))
 
 
+# The two GPU right-of-way answers a run starts on, the answer that means a
+# manual edit window holds the memory, and what a card launch says to it
+# (spec D 5.5).
+GPU_PROCEED_DECISIONS = ("granted", "unregistered")
+GPU_WAIT_DECISION = "wait"
+GPU_WAIT_SUFFIX = "Start it again when the manual edit window has closed or memory is free."
+
+
 def _check_gpu_right_of_way() -> None:
     """Ask VICARIUS whether VOYAGER may touch a card right now, and stop if not.
 
@@ -2009,9 +2017,12 @@ def _check_gpu_right_of_way() -> None:
     semantics item 6, "one writer").
 
     Raises:
-        SystemExit: the gate refuses the start (decision "refused" or
-            "needs_pin"), after printing the gate's own message to stderr
-            and exiting with status 1.
+        SystemExit: status 1, after printing the gate's own message to
+            stderr, on any decision but "granted" or "unregistered"
+            ("refused", "needs_pin", "wait", or a word this code does not
+            know; spec D 5.5). A "wait" means a manual edit window holds
+            the memory; the message then ends with GPU_WAIT_SUFFIX, because
+            a card launch does not loop (the driver's wait loop does).
     """
     # The helper is contracted never to raise, and a bug that broke that
     # contract must still never be the reason a multi-day reconstruction
@@ -2028,13 +2039,15 @@ def _check_gpu_right_of_way() -> None:
             file=sys.stderr,
         )
         return
-    if result.get("decision") in ("refused", "needs_pin"):
-        print(
-            result.get("message")
-            or "GPU right of way: VOYAGER may not start right now.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+    decision = result.get("decision") if isinstance(result, dict) else None
+    if decision in GPU_PROCEED_DECISIONS:
+        return
+    message = (result.get("message") if isinstance(result, dict) else None) \
+        or "GPU right of way: VOYAGER may not start right now."
+    if decision == GPU_WAIT_DECISION:
+        message = f"{message} {GPU_WAIT_SUFFIX}"
+    print(message, file=sys.stderr)
+    sys.exit(1)
 
 
 def main():
