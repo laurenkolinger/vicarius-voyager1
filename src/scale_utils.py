@@ -14,6 +14,8 @@ minimum-projections floor. It is an A/B alternative, gated off by default
 import math
 
 SENTINEL_ERROR = 999.0
+# The scale error threshold in metres when analysis_params carries none (9 mm).
+DEFAULT_SCALE_ERROR_THRESHOLD_M = 0.009
 SCALEBAR_ACCURACY = 0.001  # metres, same value Phase 2 hardcodes
 
 # Scale never blocks a run. It either verifies (PASS) or routes the timepoint
@@ -172,6 +174,22 @@ def mean_scale_bar_error(chunk):
     return sum(errors) / len(errors)
 
 
+def scale_threshold_m(model_cfg):
+    """The scale error threshold in metres, and whether it came from the default.
+
+    Parameters:
+        model_cfg: processing.model_processing from analysis_params (or None).
+
+    Returns:
+        (threshold, from_default): the parameter's value, or
+        DEFAULT_SCALE_ERROR_THRESHOLD_M and True when it is absent or null.
+    """
+    value = (model_cfg or {}).get("scale_error_threshold")
+    if value is None:
+        return DEFAULT_SCALE_ERROR_THRESHOLD_M, True
+    return float(value), False
+
+
 def apply_scale(Metashape, chunk, model_config, log):
     """Detect targets, build the declared scale bars, apply the transform.
 
@@ -180,7 +198,7 @@ def apply_scale(Metashape, chunk, model_config, log):
     be measured), and how many bars were actually built.
     """
     scale_bars = model_config.get("scale_bars", []) or []
-    threshold = model_config.get("scale_error_threshold", 0.009)
+    threshold, _ = scale_threshold_m(model_config)
     if not model_config.get("has_coded_scales", True) or not scale_bars:
         log("Scaling skipped: no coded scales declared in analysis_params")
         return MANUAL_NEEDED, SENTINEL_ERROR, 0

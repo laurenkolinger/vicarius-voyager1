@@ -79,6 +79,39 @@ class RegistryClientTests(unittest.TestCase):
         self.assertTrue(os.path.isdir(d))
         self.assertTrue(os.path.isfile(os.path.join(d, "snapshot.yaml")))
 
+    def test_manual_edit_rebuild_refusal(self):
+        self.assertEqual(self.rc.manual_edit_rebuild_refusal("review", False), "")
+        self.rc.configure({"processing": {"tcrmp": True}})
+        self.assertIn("nothing rebuilds it", self.rc.manual_edit_rebuild_refusal("review", True))
+        self.assertEqual(self.rc.manual_edit_rebuild_refusal("awaiting", False), "")
+        saved = self.rc._registry.manual_edit_rebuild_refusal
+        try:
+            del self.rc._registry.manual_edit_rebuild_refusal
+            with self.assertRaises(RuntimeError):
+                self.rc.manual_edit_rebuild_refusal("review", False)
+        finally:
+            self.rc._registry.manual_edit_rebuild_refusal = saved
+
+    def test_update_passes_the_named_reset(self):
+        self.rc.configure({"processing": {"tcrmp": True}})
+        self.rc.update("MRS_T1_2023ann", manual_edit_status="done", manual_edit_done="2026-09-27 10:00:00")
+        self.rc._registry.MANUAL_EDIT_UPSERT_GUARD = True
+        try:
+            with self.assertRaises(ValueError):
+                self.rc.update("MRS_T1_2023ann", manual_edit_status="awaiting")
+            self.rc.update("MRS_T1_2023ann", manual_edit_reset="voyager1_force", manual_edit_status="awaiting")
+        finally:
+            self.rc._registry.MANUAL_EDIT_UPSERT_GUARD = False
+        self.assertEqual(self.rc.row("MRS_T1_2023ann")["manual_edit_status"], "awaiting")
+
+    def test_all_rows_and_section_values(self):
+        self.rc.configure({"processing": {"tcrmp": True}})
+        self.rc.update("MRS_T1_2023ann", site="MRS", transect="T1", process="false")
+        self.assertEqual([r["readable_id"] for r in self.rc.all_rows()], ["MRS_T1_2023ann"])
+        self.rc._registry.set_facts("MRS_T1_2023ann", "voyager2", {"reserved_by": "t1"}, "driver")
+        self.assertEqual(self.rc.fact_sections_by_id("voyager2"),
+                         {"MRS_T1_2023ann": {"voyager2": {"reserved_by": {"value": "t1"}}}})
+
     def test_rows_for_filters_process_true_and_sorts(self):
         self.rc.configure({"processing": {"tcrmp": True}})
         for rid, site, t, y, tok, proc in [

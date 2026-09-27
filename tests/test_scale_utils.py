@@ -388,5 +388,16 @@ class TexturePagesTests(unittest.TestCase):
         self.assertEqual(scale_utils.compute_texture_pages(0.0, 0.0005, 8192, True, 4), 1)
 
 
+class ScaleThresholdTests(unittest.TestCase):
+    """One default threshold, and whether a value came from it."""
+
+    def test_default_and_given(self):
+        self.assertEqual(scale_utils.DEFAULT_SCALE_ERROR_THRESHOLD_M, 0.009)
+        self.assertEqual(scale_utils.scale_threshold_m({}), (0.009, True))
+        self.assertEqual(scale_utils.scale_threshold_m(None), (0.009, True))
+        self.assertEqual(scale_utils.scale_threshold_m({"scale_error_threshold": 0.02}), (0.02, False))
+        self.assertEqual(scale_utils.scale_threshold_m({"scale_error_threshold": None}), (0.009, True))
+
+
 if __name__ == "__main__":
     unittest.main()
