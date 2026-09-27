@@ -241,6 +241,7 @@ class StaleChunkDecisionTests(unittest.TestCase):
         # The rule is the registry library's (ADR 0009), reached through the
         # client, so the client is configured against a scratch registry root.
         cls.registry_root = tempfile.mkdtemp(prefix="guard_reg_")
+        cls.previous_registry_root = os.environ.get("VICARIUS_3D_REGISTRY_ROOT")
         os.environ["VICARIUS_3D_REGISTRY_ROOT"] = cls.registry_root
         cls.step1.registry_client.configure({"processing": {"tcrmp": True}})
 
@@ -248,7 +249,10 @@ class StaleChunkDecisionTests(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.config_dir, ignore_errors=True)
         shutil.rmtree(cls.registry_root, ignore_errors=True)
-        os.environ.pop("VICARIUS_3D_REGISTRY_ROOT", None)
+        if cls.previous_registry_root is None:
+            os.environ.pop("VICARIUS_3D_REGISTRY_ROOT", None)
+        else:
+            os.environ["VICARIUS_3D_REGISTRY_ROOT"] = cls.previous_registry_root
 
     def test_every_in_flight_or_unknown_status_skips_even_with_force(self):
         for status in ("editing", "review", "upload", "returned"):

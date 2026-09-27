@@ -578,6 +578,40 @@ def _manual_edit_status_after_step1(transect_id):
     return {"manual_edit_status": "awaiting"}, "", ""
 
 
+def _write_step1_success(transect_id, fields, status_fields, reset):
+    """Write step 1's success fields, with the manual edit status when it may still be written.
+
+    The status was read a moment before (_manual_edit_status_after_step1).
+    When it turns protected in between (a lifecycle move to review or upload),
+    the registry's upsert guard refuses the whole write with ValueError; the
+    write is then made again without the status and its reset, so the row
+    still records step 1 complete and every number this run earned.
+
+    Parameters:
+        transect_id: the registry row.
+        fields: every field of the success write except the manual edit status.
+        status_fields: the manual edit status fields ({} when none are written).
+        reset: the named reset for the status write, or "".
+
+    Returns:
+        The status left as it is because it changed under the write, or "".
+
+    Raises:
+        ValueError: when the write without the status is refused too.
+    """
+    if not status_fields:
+        registry_client.update(transect_id, **fields)
+        return ""
+    try:
+        registry_client.update(transect_id, manual_edit_reset=reset, **status_fields, **fields)
+        return ""
+    except ValueError as exc:
+        logging.warning(f"The manual edit status of {transect_id} changed while step 1 finished; "
+                        f"writing step 1 without it ({exc})")
+    registry_client.update(transect_id, **fields)
+    return ((registry_client.row(transect_id) or {}).get("manual_edit_status") or "").strip() or "blank"
+
+
 def registry_success(transect_id, facts, psx_path):
     """Write every number this run produced back to the registry, then
     capture the snapshot the atlas reads when the folder is gone."""
@@ -607,15 +641,8 @@ def registry_success(transect_id, facts, psx_path):
         logging.warning(f"Could not tally the processing folder for {transect_id}: {exc}")
 
     status_fields, reset, kept = _manual_edit_status_after_step1(transect_id)
-    registry_client.update(
-        transect_id,
-        manual_edit_reset=reset,
-        step1_status="complete",
-        step1_finished=facts["end_time"],
-        stage="done",
-        **status_fields,
-        **numbers,
-    )
+    success = dict(numbers, step1_status="complete", step1_finished=facts["end_time"], stage="done")
+    kept = _write_step1_success(transect_id, success, status_fields, reset) or kept
     if kept:
         registry_note(transect_id, MANUAL_EDIT_KEPT_NOTE.format(status=kept))
     record_step1_facts(transect_id, facts)

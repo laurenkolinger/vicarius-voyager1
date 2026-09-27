@@ -1253,27 +1253,36 @@ def select_rows(args) -> list:
 def edit_bench_root() -> str:
     """The edit bench root: manual edit settings, else the driver's workbench root, else the fallback.
 
+    A source that is absent is skipped quietly (both are optional); one that
+    exists but cannot be read or parsed is skipped with a warning naming the
+    file, because it silently moves the root the sibling hold compares
+    against. Reaching FALLBACK_EDIT_BENCH is warned about too.
+
     Returns:
         edit_bench_default from <registry root>/manual_edit/settings.json;
         else <defaults.workbench_root>/editbench from the driver's nas.yaml;
         else FALLBACK_EDIT_BENCH (the manual edit module's documented default).
     """
     root = registry_client.registry_root()
-    if root:
+    settings = os.path.join(root, *MANUAL_EDIT_SETTINGS) if root else ""
+    if settings and os.path.exists(settings):
         try:
-            with open(os.path.join(root, *MANUAL_EDIT_SETTINGS), encoding="utf-8") as fh:
+            with open(settings, encoding="utf-8") as fh:
                 value = json.load(fh).get(EDIT_BENCH_SETTING)
             if isinstance(value, str) and value.strip():
                 return value.strip()
-        except (OSError, ValueError, AttributeError):
-            pass
-    try:
-        defaults = (yaml.safe_load(DRIVER_NAS_YAML.read_text(encoding="utf-8")) or {}).get("defaults") or {}
-        workbench = defaults.get("workbench_root") if isinstance(defaults, dict) else None
-        if isinstance(workbench, str) and workbench.strip():
-            return os.path.join(workbench.strip(), EDIT_BENCH_FOLDER)
-    except (OSError, yaml.YAMLError, AttributeError):
-        pass
+        except (OSError, ValueError, AttributeError) as exc:
+            logging.warning(f"Could not read {EDIT_BENCH_SETTING} from {settings} ({exc}); "
+                            f"trying the driver's workbench root for the edit bench.")
+    if DRIVER_NAS_YAML.exists():
+        try:
+            defaults = (yaml.safe_load(DRIVER_NAS_YAML.read_text(encoding="utf-8")) or {}).get("defaults") or {}
+            workbench = defaults.get("workbench_root") if isinstance(defaults, dict) else None
+            if isinstance(workbench, str) and workbench.strip():
+                return os.path.join(workbench.strip(), EDIT_BENCH_FOLDER)
+        except (OSError, yaml.YAMLError, AttributeError) as exc:
+            logging.warning(f"Could not read defaults.workbench_root from {DRIVER_NAS_YAML} ({exc}).")
+    logging.warning(f"No edit bench root is configured; the sibling hold uses {FALLBACK_EDIT_BENCH}.")
     return FALLBACK_EDIT_BENCH
 
 

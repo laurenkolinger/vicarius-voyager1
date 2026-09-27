@@ -1046,6 +1046,29 @@ class Step1FactWriteTests(_StepFactHarness):
         self.assertEqual(row["step1_status"], "complete")
         self.assertIn("step 1 finished but the manual edit status (review) was left as it is", row["notes"])
 
+    def test_a_status_that_turns_protected_between_the_read_and_the_write_keeps_the_row_complete(self):
+        """With the upsert guard on, the refused awaiting write is retried without the status."""
+        registry_client.update(self.READABLE_ID, manual_edit_status="review")
+        psx = os.path.join(self.project_dir, "MRS_T1_2023_2023.psx")
+        self.step1.registry_client._registry.MANUAL_EDIT_UPSERT_GUARD = True
+        real_row = self.step1.registry_client.row
+        reads = [{"readable_id": self.READABLE_ID, "manual_edit_status": ""}]
+
+        def row_blank_once(readable_id):
+            """The first read sees the status before the lifecycle move; later reads see the registry."""
+            return reads.pop() if reads else real_row(readable_id)
+
+        try:
+            with mock.patch.object(self.step1.registry_client, "row", side_effect=row_blank_once):
+                self.step1.registry_success(self.READABLE_ID, self._facts_dict(), psx)
+        finally:
+            self.step1.registry_client._registry.MANUAL_EDIT_UPSERT_GUARD = False
+        row = self._row()
+        self.assertEqual((row["manual_edit_status"], row["step1_status"]), ("review", "complete"))
+        self.assertEqual(row["tie_points"], "100000")
+        self.assertIn("step 1 finished but the manual edit status (review) was left as it is", row["notes"])
+        self.mock_snapshot.assert_called_once()
+
     def test_force_over_done_writes_awaiting_through_the_named_reset(self):
         registry_client.update(self.READABLE_ID, manual_edit_status="done", manual_edit_done="2026-09-27 10:00:00")
         psx = os.path.join(self.project_dir, "MRS_T1_2023_2023.psx")
@@ -1243,6 +1266,25 @@ class ManualEditSelectionTests(_TcrmpLoopHarness):
         ids, text = self._select()
         self.assertNotIn(self.READABLE_ID, ids)
         self.assertIn("sits on the edit bench", text)
+
+    def test_a_broken_bench_setting_is_warned_about_and_the_next_source_used(self):
+        os.makedirs(os.path.join(self.registry_root, "manual_edit"))
+        settings = os.path.join(self.registry_root, "manual_edit", "settings.json")
+        with open(settings, "w") as fh:
+            fh.write("{not json")
+        nas = os.path.join(self.registry_root, "nas.yaml")
+        with open(nas, "w") as fh:
+            fh.write("defaults:\n  workbench_root: /srv/wb\n")
+        with mock.patch.object(run_phase1, "DRIVER_NAS_YAML", Path(nas)):
+            with self.assertLogs(level="WARNING") as caught:
+                self.assertEqual(run_phase1.edit_bench_root(), "/srv/wb/editbench")
+        self.assertTrue(any(settings in r.getMessage() for r in caught.records))
+
+    def test_the_fallback_bench_is_warned_about(self):
+        with mock.patch.object(run_phase1, "DRIVER_NAS_YAML", Path(self.registry_root) / "absent.yaml"):
+            with self.assertLogs(level="WARNING") as caught:
+                self.assertEqual(run_phase1.edit_bench_root(), run_phase1.FALLBACK_EDIT_BENCH)
+        self.assertTrue(any("No edit bench root is configured" in r.getMessage() for r in caught.records))
 
     def test_awaiting_row_is_selected_as_today(self):
         registry_client.update(self.READABLE_ID, manual_edit_status="awaiting")
