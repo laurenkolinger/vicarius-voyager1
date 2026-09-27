@@ -1166,6 +1166,8 @@ SIBLING_TABLE = [
     ("", BENCH + "/MRS_T1_3D", "", True), ("", "", "batch_v2_20261002-120000/turn001", True),
     ("awaiting", "/mnt/rip/driver_staging/batch_20260914/turn001/MRS_T1_3D", "", False),
     ("awaiting", SHELF, "", False), (None, None, None, False),
+    # The registry's rule does not fold case: a hand-edited spelling holds.
+    ("Awaiting", "", "", True), ("Done ", "", "", True),
 ]
 
 
@@ -1194,6 +1196,16 @@ class SiblingHoldTableTests(unittest.TestCase):
         row = {"readable_id": "MRS_T1_2024ann", "site": "MRS", "transect": "T1", "manual_edit_status": "awaiting",
                "processing_location": BENCH + "/MRS_T1_3D"}
         self.assertIsNone(run_phase1._sibling_hold(row, [row], {}, BENCH))
+
+    def test_a_long_status_is_shortened_in_the_sentence(self):
+        row = {"readable_id": "MRS_T1_2025_pbl", "site": "MRS", "transect": "T1"}
+        sib = [{"readable_id": "MRS_T1_2024ann", "site": "MRS", "transect": "T1", "manual_edit_status": "x" * 5000}]
+        self.assertEqual(run_phase1._sibling_hold(row, sib, {}, BENCH),
+                         "MRS_T1 is held: MRS_T1_2024ann is in manual edit ("
+                         + "x" * run_phase1.SIBLING_STATUS_SHOWN_MAX + "...)")
+
+    def test_the_free_statuses_are_the_registry_tuple(self):
+        self.assertEqual(run_phase1.SIBLING_FREE_STATUSES, _shared_registry().MANUAL_EDIT_VOYAGER1_ELIGIBLE)
 
     def test_a_bench_root_prefix_is_not_a_parent(self):
         row = {"readable_id": "MRS_T1_2025_pbl", "site": "MRS", "transect": "T1"}

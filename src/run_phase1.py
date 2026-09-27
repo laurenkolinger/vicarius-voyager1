@@ -87,8 +87,13 @@ EDIT_BENCH_SETTING = "edit_bench_default"
 EDIT_BENCH_FOLDER = "editbench"
 DRIVER_NAS_YAML = Path(VICARIUS_ROOT) / "modules" / "driver" / "github_repo" / "config" / "nas.yaml"
 FALLBACK_EDIT_BENCH = "/mnt/rip/driver_staging/editbench"
-# Manual edit statuses a sibling may hold without holding the transect.
+# Manual edit statuses a sibling may hold without holding the transect: the
+# registry's MANUAL_EDIT_VOYAGER1_ELIGIBLE, copied because this runner reads
+# the registry only through registry_client (a test pins the two equal).
 SIBLING_FREE_STATUSES = ("", "awaiting")
+# A hand-edited status longer than this is shortened in a hold sentence.
+SIBLING_STATUS_SHOWN_MAX = 40
+SHORTENED_MARK = "..."
 VOYAGER2_SECTION = "voyager2"
 RESERVED_BY_KEY = "reserved_by"
 # The parameter file header line naming when that parameter version was saved.
@@ -1308,9 +1313,13 @@ def _sibling_hold(row, siblings, facts_by_id, edit_bench_root):
     A copy of the Voyager setup window's sibling rule (spec D section 5.4;
     Voyager 1 does not import from the desktop). A sibling (same site and
     transect, the process box ticked or not) holds the transect when its
-    manual_edit_status (stripped, lower case) is not blank or awaiting, when
-    it carries a non-blank voyager2.reserved_by fact, or when its
-    processing_location is a local path under the edit bench root.
+    manual_edit_status (stripped, never case-folded, as the registry's rule)
+    is not blank or awaiting, when it carries a non-blank
+    voyager2.reserved_by fact, or when its processing_location is a local
+    path under the edit bench root. A status longer than
+    SIBLING_STATUS_SHOWN_MAX is shortened in the sentence. The desktop test
+    test_voyager_sibling_hold.py keeps this copy's sentences identical to
+    voyager_setup.sibling_hold and the driver's wiring._sibling_hold.
 
     Parameters:
         row: the registry row being selected.
@@ -1327,9 +1336,11 @@ def _sibling_hold(row, siblings, facts_by_id, edit_bench_root):
         sid = sib.get("readable_id")
         if sid == row.get("readable_id"):
             continue
-        status = (sib.get("manual_edit_status") or "").strip().lower()
+        status = "" if sib.get("manual_edit_status") is None else str(sib.get("manual_edit_status")).strip()
         if status not in SIBLING_FREE_STATUSES:
-            return f"{label} is held: {sid} is in manual edit ({status})"
+            shown = (status if len(status) <= SIBLING_STATUS_SHOWN_MAX
+                     else status[:SIBLING_STATUS_SHOWN_MAX] + SHORTENED_MARK)
+            return f"{label} is held: {sid} is in manual edit ({shown})"
         owner = ((facts_by_id.get(sid) or {}).get(VOYAGER2_SECTION) or {}).get(RESERVED_BY_KEY) or {}
         owner = str(owner.get("value") or "").strip() if isinstance(owner, dict) else ""
         if owner:
