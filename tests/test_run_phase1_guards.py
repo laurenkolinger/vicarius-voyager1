@@ -30,6 +30,9 @@ sys.path.insert(0, SRC)
 import registry_client  # noqa: E402
 import run_phase1  # noqa: E402
 
+sys.path.insert(0, HERE)
+from status_seed import seed_status  # noqa: E402
+
 TEMPLATE_PARAMS = os.path.join(os.path.dirname(HERE), "analysis_params.yaml")
 
 
@@ -1038,7 +1041,7 @@ class Step1FactWriteTests(_StepFactHarness):
         self.mock_snapshot.assert_called_once()
 
     def test_a_status_that_turned_protected_mid_run_is_left_and_noted(self):
-        registry_client.update(self.READABLE_ID, manual_edit_status="review")
+        seed_status(registry_client._registry, self.READABLE_ID, "review")
         psx = os.path.join(self.project_dir, "MRS_T1_2023_2023.psx")
         self.step1.registry_success(self.READABLE_ID, self._facts_dict(), psx)
         row = self._row()
@@ -1048,9 +1051,8 @@ class Step1FactWriteTests(_StepFactHarness):
 
     def test_a_status_that_turns_protected_between_the_read_and_the_write_keeps_the_row_complete(self):
         """With the upsert guard on, the refused awaiting write is retried without the status."""
-        registry_client.update(self.READABLE_ID, manual_edit_status="review")
+        seed_status(registry_client._registry, self.READABLE_ID, "review")
         psx = os.path.join(self.project_dir, "MRS_T1_2023_2023.psx")
-        self.step1.registry_client._registry.MANUAL_EDIT_UPSERT_GUARD = True
         real_row = self.step1.registry_client.row
         reads = [{"readable_id": self.READABLE_ID, "manual_edit_status": ""}]
 
@@ -1058,11 +1060,8 @@ class Step1FactWriteTests(_StepFactHarness):
             """The first read sees the status before the lifecycle move; later reads see the registry."""
             return reads.pop() if reads else real_row(readable_id)
 
-        try:
-            with mock.patch.object(self.step1.registry_client, "row", side_effect=row_blank_once):
-                self.step1.registry_success(self.READABLE_ID, self._facts_dict(), psx)
-        finally:
-            self.step1.registry_client._registry.MANUAL_EDIT_UPSERT_GUARD = False
+        with mock.patch.object(self.step1.registry_client, "row", side_effect=row_blank_once):
+            self.step1.registry_success(self.READABLE_ID, self._facts_dict(), psx)
         row = self._row()
         self.assertEqual((row["manual_edit_status"], row["step1_status"]), ("review", "complete"))
         self.assertEqual(row["tie_points"], "100000")
@@ -1070,21 +1069,15 @@ class Step1FactWriteTests(_StepFactHarness):
         self.mock_snapshot.assert_called_once()
 
     def test_force_over_done_writes_awaiting_through_the_named_reset(self):
-        registry_client.update(self.READABLE_ID, manual_edit_status="done", manual_edit_done="2026-09-27 10:00:00")
+        seed_status(registry_client._registry, self.READABLE_ID, "done", "2026-09-27 10:00:00")
         psx = os.path.join(self.project_dir, "MRS_T1_2023_2023.psx")
-        registry = _shared_registry()
-        registry.MANUAL_EDIT_UPSERT_GUARD = True
-        self.step1.registry_client._registry.MANUAL_EDIT_UPSERT_GUARD = True
-        try:
-            with mock.patch.object(self.step1, "force_rerun_requested", return_value=True):
-                self.step1.registry_success(self.READABLE_ID, self._facts_dict(), psx)
-        finally:
-            self.step1.registry_client._registry.MANUAL_EDIT_UPSERT_GUARD = False
+        with mock.patch.object(self.step1, "force_rerun_requested", return_value=True):
+            self.step1.registry_success(self.READABLE_ID, self._facts_dict(), psx)
         self.assertEqual(self._row()["manual_edit_status"], "awaiting")
         self.assertEqual(self._row()["manual_edit_done"], "")
 
     def test_done_without_force_is_left(self):
-        registry_client.update(self.READABLE_ID, manual_edit_status="done", manual_edit_done="2026-09-27 10:00:00")
+        seed_status(registry_client._registry, self.READABLE_ID, "done", "2026-09-27 10:00:00")
         psx = os.path.join(self.project_dir, "MRS_T1_2023_2023.psx")
         with mock.patch.object(self.step1, "force_rerun_requested", return_value=False):
             self.step1.registry_success(self.READABLE_ID, self._facts_dict(), psx)
@@ -1224,7 +1217,7 @@ class ManualEditSelectionTests(_TcrmpLoopHarness):
         return [r["readable_id"] for r in rows], out.getvalue()
 
     def test_review_row_is_skipped_with_and_without_force(self):
-        registry_client.update(self.READABLE_ID, manual_edit_status="review")
+        seed_status(registry_client._registry, self.READABLE_ID, "review")
         for force in (False, True):
             ids, text = self._select(force=force)
             self.assertEqual(ids, [])
@@ -1242,8 +1235,8 @@ class ManualEditSelectionTests(_TcrmpLoopHarness):
         self.assertIn("(status Reviewed)", text)
 
     def test_done_needs_force_and_says_what_is_lost(self):
-        registry_client.update(self.READABLE_ID, manual_edit_status="done", manual_edit_done="2026-09-27 10:00:00",
-                               step1_status="complete")
+        seed_status(registry_client._registry, self.READABLE_ID, "done", "2026-09-27 10:00:00",
+                    step1_status="complete")
         ids, text = self._select()
         self.assertEqual(ids, [])
         self.assertIn("pass --force", text)
@@ -1252,8 +1245,8 @@ class ManualEditSelectionTests(_TcrmpLoopHarness):
         self.assertIn("the hand edits in its chunk will be lost", text)
 
     def test_blank_new_timepoint_beside_an_edited_sibling_is_held(self):
-        registry_client.update("MRS_T1_2024ann", site="MRS", transect="T1", year="2024", season_token="ann",
-                               process="false", manual_edit_status="editing")
+        seed_status(registry_client._registry, "MRS_T1_2024ann", "editing", site="MRS", transect="T1",
+                    year="2024", season_token="ann", process="false")
         ids, text = self._select()
         self.assertEqual(ids, [])
         self.assertIn("MRS_T1 is held: MRS_T1_2024ann is in manual edit (editing)", text)

@@ -11,6 +11,9 @@ LIB_DIR = os.environ.get("VICARIUS_ROOT", "/mnt/rip/vicarius_drive/vicarius") + 
 sys.path.insert(0, LIB_DIR)
 import registry as _shared_registry  # noqa: E402  (used only to reach EVENTS_CSV etc. for assertions)
 
+sys.path.insert(0, HERE)
+from status_seed import seed_status  # noqa: E402
+
 
 class RegistryClientTests(unittest.TestCase):
     def setUp(self):
@@ -94,14 +97,10 @@ class RegistryClientTests(unittest.TestCase):
 
     def test_update_passes_the_named_reset(self):
         self.rc.configure({"processing": {"tcrmp": True}})
-        self.rc.update("MRS_T1_2023ann", manual_edit_status="done", manual_edit_done="2026-09-27 10:00:00")
-        self.rc._registry.MANUAL_EDIT_UPSERT_GUARD = True
-        try:
-            with self.assertRaises(ValueError):
-                self.rc.update("MRS_T1_2023ann", manual_edit_status="awaiting")
-            self.rc.update("MRS_T1_2023ann", manual_edit_reset="voyager1_force", manual_edit_status="awaiting")
-        finally:
-            self.rc._registry.MANUAL_EDIT_UPSERT_GUARD = False
+        seed_status(self.rc._registry, "MRS_T1_2023ann", "done", "2026-09-27 10:00:00")
+        with self.assertRaises(ValueError):
+            self.rc.update("MRS_T1_2023ann", manual_edit_status="awaiting")
+        self.rc.update("MRS_T1_2023ann", manual_edit_reset="voyager1_force", manual_edit_status="awaiting")
         self.assertEqual(self.rc.row("MRS_T1_2023ann")["manual_edit_status"], "awaiting")
 
     def test_all_rows_and_section_values(self):
