@@ -178,6 +178,37 @@ class RaisingHelperTests(unittest.TestCase):
         released.assert_not_called()
 
 
+class WaitAndUnknownAnswerTests(unittest.TestCase):
+    """Spec D 5.5: the gate starts only on "granted" or "unregistered". A
+    "wait" (a manual edit window holds the memory) or any word this code
+    does not know stops a card launch; a card launch does not loop, the
+    driver's wait loop is the looping caller."""
+
+    def _exit_and_stderr(self, answer):
+        with mock.patch.object(run_phase1.gpu_claim, "check", return_value=answer):
+            with self.assertRaises(SystemExit) as ctx:
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                    run_phase1._check_gpu_right_of_way()
+        return ctx.exception.code, err.getvalue()
+
+    def test_wait_exits_one_and_says_when_to_start_again(self):
+        message = ("GPU right of way: a manual edit window is open (ME-1/MRS_T1.psx, since 04:10 AST); "
+                   "card 0 has 18,112 MB free and VOYAGER needs 24,000 MB beside it.")
+        code, err = self._exit_and_stderr({"decision": "wait", "message": message})
+        self.assertEqual(code, 1)
+        self.assertIn(message, err)
+        self.assertIn(run_phase1.GPU_WAIT_SUFFIX, err)
+
+    def test_an_unknown_decision_exits_one(self):
+        code, err = self._exit_and_stderr({"decision": "maybe"})
+        self.assertEqual(code, 1)
+        self.assertIn("GPU right of way", err)
+
+    def test_an_answer_with_no_decision_exits_one(self):
+        code, _err = self._exit_and_stderr({})
+        self.assertEqual(code, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
 

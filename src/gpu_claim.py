@@ -19,7 +19,7 @@ reef_point_seg's pipeline_orchestrator.
 The one claims registry is written only by vicarius_ui_os (the desktop UI on
 port 5090); this helper never writes anything itself, it only asks over HTTP.
 It never raises: an HTTP 409 or 428 from the server is a decision (refused,
-or needs a PIN), not a failure, and is handed back to the caller exactly as
+wait, or needs a PIN), not a failure, and is handed back to the caller exactly as
 the server sent it. Only a connection failure, a timeout, or a reply this
 helper cannot parse counts as a failure, and that failure is reported as
 decision "unregistered": the caller proceeds with its work, and VICARIUS's
@@ -159,9 +159,13 @@ def check(module: str, tier: "str | None" = None, by: str = "LO") -> dict:
     Returns: the decision dict VICARIUS sends, one of
     {"decision": "granted", "holders": [...], "message": "..."},
     {"decision": "refused", "holders": [...], "message": "..."},
-    {"decision": "needs_pin", "holders": [...], "message": "..."}, or
+    {"decision": "needs_pin", "holders": [...], "message": "..."},
+    {"decision": "wait", "holders": [...], "message": "..."} (a manual edit
+    window holds the memory; ask again later), or
     {"decision": "unregistered", "reason": "..."} when port 5090 could not
-    be reached or its reply could not be read. Never raises.
+    be reached or its reply could not be read. Any other decision word is
+    passed through unchanged too. Start only on "granted" or
+    "unregistered"; every other answer means do not start. Never raises.
     """
     body = {"module": module, "tier": tier, "by": by}
     return _post(CHECK_PATH, body, context=str(module))
@@ -191,7 +195,9 @@ def claim(module: str, tier: "str | None" = None, run_id: str = "",
     Returns: the decision dict VICARIUS sends, one of
     {"decision": "granted", "claim_id": "...", "swept": [...]},
     {"decision": "refused", "holders": [...], "message": "..."},
-    {"decision": "needs_pin", "holders": [...], "message": "..."}, or
+    {"decision": "needs_pin", "holders": [...], "message": "..."},
+    {"decision": "wait", "holders": [...], "message": "..."} (HTTP 409; no
+    bypass changes it), or
     {"decision": "unregistered", "reason": "..."} when port 5090 could not
     be reached or its reply could not be read. Never raises.
     """
