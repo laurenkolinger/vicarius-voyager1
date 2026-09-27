@@ -112,16 +112,74 @@ def stage(readable_id, step, stage):
     return _registry.set_stage(readable_id, step, stage, actor=ACTOR)
 
 
-def update(readable_id, protect_operator=False, **fields):
+def update(readable_id, protect_operator=False, manual_edit_reset="", **fields):
     """Write fields into the registry row through the shared upsert.
 
     protect_operator=True keeps any value the operator (a person or the
-    sync driver) already put in a cell.
+    sync driver) already put in a cell. manual_edit_reset names the writer
+    outside the manual edit transition table (registry.MANUAL_EDIT_RESETS),
+    for example "voyager1_force" when --force rebuilds a finished manual
+    edit; it is passed only when given, so a library without the keyword
+    still takes every other write.
     """
     if not enabled():
         return None
+    extra = {"manual_edit_reset": manual_edit_reset} if manual_edit_reset else {}
     return _registry.upsert(readable_id, fields, actor=ACTOR,
-                            protect_operator=protect_operator)
+                            protect_operator=protect_operator, **extra)
+
+
+def manual_edit_rebuild_refusal(status, force):
+    """Why Voyager 1 may not build or rebuild a timepoint, or "" when it may.
+
+    The one rule lives in the registry library (ADR 0009): blank and
+    awaiting may be built, done only with --force, and nothing rebuilds a
+    manual edit in progress or a status VICARIUS does not know.
+
+    Parameters:
+        status: the row's manual_edit_status.
+        force: True when --force was passed.
+
+    Returns:
+        "" outside TCRMP mode or when the rule allows it; otherwise the sentence.
+
+    Raises:
+        RuntimeError: when the library imported but has no such rule (an old copy).
+    """
+    if not enabled():
+        return ""
+    rule = getattr(_registry, "manual_edit_rebuild_refusal", None)
+    if not callable(rule):
+        raise RuntimeError(f"The registry library at {_library_dir()} has no manual_edit_rebuild_refusal; "
+                           f"update it before running Voyager 1.")
+    return rule(status, force)
+
+
+def all_rows():
+    """Every registry row, the process box ticked or not (None outside TCRMP mode)."""
+    if not enabled():
+        return None
+    return _registry.load()
+
+
+def fact_sections_by_id(section):
+    """One section's facts of every row as {readable_id: {section: {key: {"value": ...}}}}.
+
+    Returns None outside TCRMP mode.
+    """
+    if not enabled():
+        return None
+    grouped = {}
+    for line in _registry.facts(section=section):
+        grouped.setdefault(line["readable_id"], {}).setdefault(section, {})[line["key"]] = {"value": line["value"]}
+    return grouped
+
+
+def registry_root():
+    """The folder the registry library reads and writes (None outside TCRMP mode)."""
+    if not enabled():
+        return None
+    return _registry.ROOT
 
 
 def snapshot(readable_id, folder, extra, report_pdf=None, params_yaml=None):

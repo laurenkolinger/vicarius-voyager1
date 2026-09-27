@@ -652,13 +652,24 @@ class RunFactsInLoopTests(_TcrmpLoopHarness):
         self._run(_args(run_id="R1", params_version="v1.0.0"))
         self.assertEqual(seen["facts"]["run_id"]["value"], "R1")
 
-    def test_no_flags_writes_no_facts_file(self):
+    def test_no_flags_writes_only_when_the_parameters_were_saved(self):
+        # Every judgement carries its thresholds (chain decision 10): a run
+        # records params_saved_at even without --run-id or --params-version,
+        # as the none sentence when the file carries no saved_at header.
         self._run(_args())
-        self.assertFalse(os.path.exists(os.path.join(self.registry_root, "row_facts.csv")))
+        self.assertEqual(list(self._facts()), ["params_saved_at"])
+        self.assertEqual(self._facts()["params_saved_at"]["value"], run_phase1.PARAMS_SAVED_AT_NONE)
+
+    def test_params_saved_at_comes_from_the_seeded_file_header(self):
+        seed = Path(self.corpus_root) / "versioned.yaml"
+        seed.write_text("# params_version: 1.0.0\n# saved_at: 2026-09-04T00:29:31-04:00\n"
+                        + Path(run_phase1.TEMPLATE_PARAMS).read_text())
+        self._run(_args(params_file=seed))
+        self.assertEqual(self._facts()["params_saved_at"]["value"], "2026-09-04T00:29:31-04:00")
 
     def test_only_the_flags_given_are_written(self):
         self._run(_args(run_id="R1"))
-        self.assertEqual(list(self._facts()), ["run_id"])
+        self.assertEqual(sorted(self._facts()), ["params_saved_at", "run_id"])
         self._run(_args(params_version="v2.0.0"))
         facts = self._facts()
         self.assertEqual(facts["run_id"]["value"], "R1")
@@ -669,7 +680,7 @@ class RunFactsInLoopTests(_TcrmpLoopHarness):
         self._run(_args(run_id="R1", params_version="v1.0.0"))
         registry = _shared_registry()
         keys = [line["key"] for line in registry.facts(self.READABLE_ID, "voyager1")]
-        self.assertEqual(sorted(keys), ["params_version", "run_id"])
+        self.assertEqual(sorted(keys), ["params_saved_at", "params_version", "run_id"])
 
     def test_facts_go_to_every_selected_row(self):
         video_dir2 = os.path.join(self.corpus_root, "T2_2023_annual")
@@ -1026,6 +1037,56 @@ class Step1FactWriteTests(_StepFactHarness):
         self.assertEqual(self._row()["step1_status"], "complete")
         self.mock_snapshot.assert_called_once()
 
+    def test_a_status_that_turned_protected_mid_run_is_left_and_noted(self):
+        registry_client.update(self.READABLE_ID, manual_edit_status="review")
+        psx = os.path.join(self.project_dir, "MRS_T1_2023_2023.psx")
+        self.step1.registry_success(self.READABLE_ID, self._facts_dict(), psx)
+        row = self._row()
+        self.assertEqual(row["manual_edit_status"], "review")
+        self.assertEqual(row["step1_status"], "complete")
+        self.assertIn("step 1 finished but the manual edit status (review) was left as it is", row["notes"])
+
+    def test_force_over_done_writes_awaiting_through_the_named_reset(self):
+        registry_client.update(self.READABLE_ID, manual_edit_status="done", manual_edit_done="2026-09-27 10:00:00")
+        psx = os.path.join(self.project_dir, "MRS_T1_2023_2023.psx")
+        registry = _shared_registry()
+        registry.MANUAL_EDIT_UPSERT_GUARD = True
+        self.step1.registry_client._registry.MANUAL_EDIT_UPSERT_GUARD = True
+        try:
+            with mock.patch.object(self.step1, "force_rerun_requested", return_value=True):
+                self.step1.registry_success(self.READABLE_ID, self._facts_dict(), psx)
+        finally:
+            self.step1.registry_client._registry.MANUAL_EDIT_UPSERT_GUARD = False
+        self.assertEqual(self._row()["manual_edit_status"], "awaiting")
+        self.assertEqual(self._row()["manual_edit_done"], "")
+
+    def test_done_without_force_is_left(self):
+        registry_client.update(self.READABLE_ID, manual_edit_status="done", manual_edit_done="2026-09-27 10:00:00")
+        psx = os.path.join(self.project_dir, "MRS_T1_2023_2023.psx")
+        with mock.patch.object(self.step1, "force_rerun_requested", return_value=False):
+            self.step1.registry_success(self.READABLE_ID, self._facts_dict(), psx)
+        self.assertEqual(self._row()["manual_edit_status"], "done")
+
+    def test_stale_chunk_decision_for_every_status(self):
+        d = self.step1.stale_chunk_decision
+        for status in ("editing", "review", "upload", "Reviewed"):
+            self.assertEqual(d(True, status, False), "skip", status)
+            self.assertEqual(d(True, status, True), "skip", status)
+        self.assertEqual(d(True, "done", False), "skip")
+        self.assertEqual(d(True, "done", True), "replace")
+        for status in ("", "awaiting", None):
+            self.assertEqual(d(True, status, False), "replace")
+        self.assertEqual(d(False, "review", False), "replace")
+
+    def test_params_summary_ends_with_the_scale_threshold_token(self):
+        self.assertTrue(self.step1.params_summary(4).endswith("scale_error_threshold=0.009m(default)"))
+        cfg = self.step1.PARAMS["processing"].setdefault("model_processing", {})
+        cfg["scale_error_threshold"] = 0.012
+        try:
+            self.assertTrue(self.step1.params_summary(4).endswith(" scale_error_threshold=0.012m"))
+        finally:
+            cfg.pop("scale_error_threshold")
+
 
 # ---------------------------------------------------------------------------
 # print_manual_instructions reads the shared checklist; output unchanged
@@ -1066,6 +1127,161 @@ PREVIOUS_MANUAL_TEXT = "\n".join([
     "",
     "=" * 60,
 ]) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Manual edit guards (spec A section 5.3, ADR 0009): selection refuses every
+# manual edit status after awaiting, and a row whose sibling is held.
+
+
+# The shared sibling table (spec D section 5.4): each case is the siblings of
+# a blank new MRS_T1 row, and whether the new row is held.
+BENCH = "/mnt/rip/driver_staging/editbench"
+SHELF = "146.226.147.140:/volume6/Archive8_12TB/driver_deposits/job/MRS_T1_3D"
+SIBLING_TABLE = [
+    ("editing", "", "", True), ("review", "", "", True), ("upload", "", "", True), ("done", "", "", True),
+    ("", BENCH + "/MRS_T1_3D", "", True), ("", "", "batch_v2_20261002-120000/turn001", True),
+    ("awaiting", "/mnt/rip/driver_staging/batch_20260914/turn001/MRS_T1_3D", "", False),
+    ("awaiting", SHELF, "", False), (None, None, None, False),
+]
+
+
+class SiblingHoldTableTests(unittest.TestCase):
+    """run_phase1._sibling_hold over the shared table."""
+
+    def _facts(self, owner):
+        return {"MRS_T1_2024ann": {"voyager2": {"reserved_by": {"value": owner}}}} if owner else {}
+
+    def test_the_shared_table(self):
+        row = {"readable_id": "MRS_T1_2025_pbl", "site": "MRS", "transect": "T1", "manual_edit_status": ""}
+        for status, location, owner, held in SIBLING_TABLE:
+            siblings = [] if status is None else [{"readable_id": "MRS_T1_2024ann", "site": "MRS", "transect": "T1",
+                                                   "manual_edit_status": status, "processing_location": location}]
+            reason = run_phase1._sibling_hold(row, siblings, self._facts(owner), BENCH)
+            self.assertEqual(reason is not None, held, (status, location, owner))
+            if held:
+                self.assertTrue(reason.startswith("MRS_T1 is held: MRS_T1_2024ann "), reason)
+        editing = [{"readable_id": "MRS_T1_2024ann", "site": "MRS", "transect": "T1",
+                    "manual_edit_status": "editing", "processing_location": ""}]
+        self.assertEqual(run_phase1._sibling_hold(row, editing, {}, BENCH),
+                         "MRS_T1 is held: MRS_T1_2024ann is in manual edit (editing)")
+        self.assertEqual(run_phase1._sibling_hold(row, [], self._facts("t1"), BENCH), None)
+
+    def test_the_row_itself_is_not_its_own_sibling(self):
+        row = {"readable_id": "MRS_T1_2024ann", "site": "MRS", "transect": "T1", "manual_edit_status": "awaiting",
+               "processing_location": BENCH + "/MRS_T1_3D"}
+        self.assertIsNone(run_phase1._sibling_hold(row, [row], {}, BENCH))
+
+    def test_a_bench_root_prefix_is_not_a_parent(self):
+        row = {"readable_id": "MRS_T1_2025_pbl", "site": "MRS", "transect": "T1"}
+        sib = [{"readable_id": "MRS_T1_2024ann", "site": "MRS", "transect": "T1", "manual_edit_status": "",
+                "processing_location": BENCH + "2/MRS_T1_3D"}]
+        self.assertIsNone(run_phase1._sibling_hold(row, sib, {}, BENCH))
+
+
+class ManualEditSelectionTests(_TcrmpLoopHarness):
+    """select_rows refuses a row whose manual edit is under way, before any folder exists."""
+
+    def _select(self, **kw):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rows = run_phase1.select_rows(_args(**kw))
+        return [r["readable_id"] for r in rows], out.getvalue()
+
+    def test_review_row_is_skipped_with_and_without_force(self):
+        registry_client.update(self.READABLE_ID, manual_edit_status="review")
+        for force in (False, True):
+            ids, text = self._select(force=force)
+            self.assertEqual(ids, [])
+            self.assertIn("nothing rebuilds it, --force or not", text)
+        self.assertEqual(registry_client.row(self.READABLE_ID)["manual_edit_status"], "review")
+        self.assertEqual(registry_client.row(self.READABLE_ID)["processing_location"], "")
+
+    def test_unknown_status_is_skipped(self):
+        registry = _shared_registry()
+        rows = registry._read_rows()
+        rows[0]["manual_edit_status"] = "Reviewed"
+        registry._write_rows(rows)
+        ids, text = self._select(force=True)
+        self.assertEqual(ids, [])
+        self.assertIn("(status Reviewed)", text)
+
+    def test_done_needs_force_and_says_what_is_lost(self):
+        registry_client.update(self.READABLE_ID, manual_edit_status="done", manual_edit_done="2026-09-27 10:00:00",
+                               step1_status="complete")
+        ids, text = self._select()
+        self.assertEqual(ids, [])
+        self.assertIn("pass --force", text)
+        ids, text = self._select(force=True)
+        self.assertEqual(ids, [self.READABLE_ID])
+        self.assertIn("the hand edits in its chunk will be lost", text)
+
+    def test_blank_new_timepoint_beside_an_edited_sibling_is_held(self):
+        registry_client.update("MRS_T1_2024ann", site="MRS", transect="T1", year="2024", season_token="ann",
+                               process="false", manual_edit_status="editing")
+        ids, text = self._select()
+        self.assertEqual(ids, [])
+        self.assertIn("MRS_T1 is held: MRS_T1_2024ann is in manual edit (editing)", text)
+        self.assertEqual(registry_client.row(self.READABLE_ID)["processing_location"], "")
+
+    def test_blank_new_timepoint_beside_a_reserved_sibling_is_held(self):
+        registry_client.update("MRS_T1_2024ann", site="MRS", transect="T1", year="2024", season_token="ann",
+                               process="true", manual_edit_status="awaiting")
+        _shared_registry().set_facts("MRS_T1_2024ann", "voyager2", {"reserved_by": "batch_v2/turn001"}, "driver")
+        ids, text = self._select()
+        self.assertNotIn(self.READABLE_ID, ids)
+        self.assertIn("reserved by Voyager 2 turn batch_v2/turn001", text)
+
+    def test_bench_root_comes_from_the_manual_edit_settings(self):
+        bench = os.path.join(self.registry_root, "mybench")
+        os.makedirs(os.path.join(self.registry_root, "manual_edit"))
+        with open(os.path.join(self.registry_root, "manual_edit", "settings.json"), "w") as fh:
+            fh.write('{"edit_bench_default": "%s"}' % bench)
+        self.assertEqual(run_phase1.edit_bench_root(), bench)
+        registry_client.update("MRS_T1_2024ann", site="MRS", transect="T1", year="2024", season_token="ann",
+                               process="true", processing_location=bench + "/MRS_T1_3D")
+        ids, text = self._select()
+        self.assertNotIn(self.READABLE_ID, ids)
+        self.assertIn("sits on the edit bench", text)
+
+    def test_awaiting_row_is_selected_as_today(self):
+        registry_client.update(self.READABLE_ID, manual_edit_status="awaiting")
+        ids, _ = self._select()
+        self.assertEqual(ids, [self.READABLE_ID])
+
+    def test_an_old_library_stops_the_run_before_any_folder(self):
+        # select_rows configures the client, which reloads the library; keep
+        # the stripped copy in place by leaving configure out.
+        with mock.patch.object(registry_client, "configure"), \
+                mock.patch.object(registry_client._registry, "manual_edit_rebuild_refusal", new=None):
+            with self.assertRaises(RuntimeError) as ctx:
+                self._select()
+        self.assertIn("has no manual_edit_rebuild_refusal", str(ctx.exception))
+
+
+class ParamsSavedAtTests(unittest.TestCase):
+    """run_phase1.params_file_saved_at reads the saved_at header of a parameter file."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_reads_a_voyagerparams_version_header(self):
+        source = os.path.join(os.environ.get("VICARIUS_ROOT", "/mnt/rip/vicarius_drive/vicarius"), "modules",
+                              "voyagerparams", "github_repo", "voyager1", "versions", "v1.0.0.yaml")
+        if not os.path.exists(source):
+            self.skipTest(f"{source} is not on this machine")
+        copy = os.path.join(self.tmp, "v1.0.0.yaml")
+        shutil.copy(source, copy)
+        self.assertEqual(run_phase1.params_file_saved_at(copy), "2026-09-04T00:29:31-04:00")
+
+    def test_no_header_and_missing_file(self):
+        plain = os.path.join(self.tmp, "p.yaml")
+        with open(plain, "w") as fh:
+            fh.write("processing:\n  tcrmp: true\n# saved_at: 2020-01-01T00:00:00-04:00\n")
+        self.assertTrue(run_phase1.params_file_saved_at(plain).startswith("none ("))
+        self.assertTrue(run_phase1.params_file_saved_at(os.path.join(self.tmp, "missing.yaml")).startswith("none ("))
+        self.assertTrue(run_phase1.params_file_saved_at(None).startswith("none ("))
 
 
 class ManualInstructionTests(unittest.TestCase):

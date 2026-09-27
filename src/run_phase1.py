@@ -77,6 +77,24 @@ MODULE_DIR = GITHUB_REPO_DIR.parent  # modules/<module_name>/
 MODULE_NAME = os.path.basename(MODULE_DIR)  # e.g. "3D_phase_1"; used for provenance/logging
 TEMPLATE_PARAMS = GITHUB_REPO_DIR / "analysis_params.yaml"
 
+# The edit bench: where the manual edit module keeps hand-edited copies. A
+# new timepoint is never appended into a sibling's folder there (spec D
+# section 5.4). The root is the manual edit settings' edit_bench_default,
+# else <defaults.workbench_root>/editbench from the driver's nas.yaml, else
+# the manual edit module's own documented fallback.
+MANUAL_EDIT_SETTINGS = ("manual_edit", "settings.json")
+EDIT_BENCH_SETTING = "edit_bench_default"
+EDIT_BENCH_FOLDER = "editbench"
+DRIVER_NAS_YAML = Path(VICARIUS_ROOT) / "modules" / "driver" / "github_repo" / "config" / "nas.yaml"
+FALLBACK_EDIT_BENCH = "/mnt/rip/driver_staging/editbench"
+# Manual edit statuses a sibling may hold without holding the transect.
+SIBLING_FREE_STATUSES = ("", "awaiting")
+VOYAGER2_SECTION = "voyager2"
+RESERVED_BY_KEY = "reserved_by"
+# The parameter file header line naming when that parameter version was saved.
+PARAMS_SAVED_AT_KEY = "saved_at"
+PARAMS_SAVED_AT_NONE = "none (the parameter file carries no saved_at header)"
+
 # The manual edit checklist is one file with two readers: the manual edit
 # module's checklist popout and this runner's console print. The reader
 # (manualedit.checklist) lives in the manual edit module's clone.
@@ -537,17 +555,49 @@ def seed_folder_params(project_dir: Path, params_file=None, indent: str = "    "
     return False
 
 
-def record_run_facts(readable_id: str, run_id=None, params_version=None):
-    """Write the run identity (voyager1 facts run_id and params_version) for
-    one registry row, so the atlas can name the run and link its parameter
-    version. Only the values given are written; with neither, nothing is
-    written. Returns what registry_client.facts returns (None outside TCRMP
-    mode)."""
+def params_file_saved_at(path) -> str:
+    """The saved_at value of a parameter file's leading "# key: value" header lines.
+
+    Reads only the comment lines at the top of the file and stops at the
+    first other line, so a saved_at further down is never taken.
+
+    Parameters:
+        path: the parameter file (str or Path), or None.
+
+    Returns:
+        The saved_at value, or PARAMS_SAVED_AT_NONE when there is no file,
+        it cannot be read, or its header carries no saved_at.
+    """
+    if path is None:
+        return PARAMS_SAVED_AT_NONE
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                if not line.startswith("#"):
+                    break
+                key, sep, value = line[1:].partition(":")
+                if sep and key.strip() == PARAMS_SAVED_AT_KEY and value.strip():
+                    return value.strip()
+    except (OSError, UnicodeDecodeError):
+        return PARAMS_SAVED_AT_NONE
+    return PARAMS_SAVED_AT_NONE
+
+
+def record_run_facts(readable_id: str, run_id=None, params_version=None, params_path=None):
+    """Write the run identity (voyager1 facts run_id, params_version and
+    params_saved_at) for one registry row, so the atlas can name the run,
+    link its parameter version and say when that version was saved. Only the
+    values given are written (params_saved_at whenever params_path is given,
+    as the none sentence when the file has no saved_at header); with none,
+    nothing is written. Returns what registry_client.facts returns (None
+    outside TCRMP mode)."""
     facts = {}
     if run_id:
         facts["run_id"] = run_id
     if params_version:
         facts["params_version"] = params_version
+    if params_path is not None:
+        facts["params_saved_at"] = params_file_saved_at(params_path)
     if not facts:
         return None
     return registry_client.facts(readable_id, registry_client.VOYAGER1_SECTION, facts)
@@ -1126,7 +1176,7 @@ def prepare_tcrmp_folder(row: dict, run_id=None, params_version=None, params_fil
         console_log=str(project_dir / "console"),
     )
     registry_client.stage(readable_id, 1, "starting")
-    record_run_facts(readable_id, run_id, params_version)
+    record_run_facts(readable_id, run_id, params_version, params_path=params_dst)
 
     status_rows.write_identity_row(project_dir, row.get("original_videos", ""), readable_id)
 
@@ -1146,8 +1196,13 @@ def select_rows(args) -> list:
     (comma-separated) or --site/--transect narrow the selection; with none
     of those given, every pending row is eligible. A row is skipped (with a
     console note, never a prompt) when its video_location is not a local
-    directory that currently exists, or when its step1_status is already
-    "complete" and --force was not passed.
+    directory that currently exists; when the registry records a manual edit
+    that Voyager 1 may not rebuild (registry_client.manual_edit_rebuild_refusal:
+    editing, review, upload or an unknown status always, done without
+    --force); when a sibling timepoint of its transect is held
+    (_sibling_hold), because a new timepoint is appended into a sibling's
+    processing folder; or when its step1_status is already "complete" and
+    --force was not passed. Every skip happens before any folder is prepared.
     """
     registry_client.configure({"processing": {"tcrmp": True}})
     if not registry_client.enabled():
@@ -1168,17 +1223,111 @@ def select_rows(args) -> list:
     rows = sorted(rows, key=lambda r: n3d.sort_key(r["readable_id"]))
 
     force = bool(getattr(args, "force", False))
+    siblings = _rows_by_transect(registry_client.all_rows() or [])
+    facts_by_id = registry_client.fact_sections_by_id(VOYAGER2_SECTION) or {}
+    bench_root = edit_bench_root()
     selected = []
     for r in rows:
         video_location = r.get("video_location") or ""
         if not os.path.isdir(video_location):
             print(f"    Skipping {r['readable_id']}: video_location is not a local directory ({video_location!r})")
             continue
+        refusal = registry_client.manual_edit_rebuild_refusal(r.get("manual_edit_status"), force)
+        if refusal:
+            print(f"    Skipping {r['readable_id']}: {refusal}.")
+            continue
+        hold = _sibling_hold(r, siblings.get((r.get("site"), r.get("transect")), []), facts_by_id, bench_root)
+        if hold:
+            print(f"    Skipping {r['readable_id']}: {hold}.")
+            continue
+        if (r.get("manual_edit_status") or "").strip() == "done":
+            print(f"    {r['readable_id']}: rebuilding a finished manual edit because --force was passed; "
+                  f"the hand edits in its chunk will be lost.")
         if r.get("step1_status") == "complete" and not force:
             print(f"    Skipping {r['readable_id']}: step1_status already complete (pass --force to reprocess)")
             continue
         selected.append(r)
     return selected
+
+
+def edit_bench_root() -> str:
+    """The edit bench root: manual edit settings, else the driver's workbench root, else the fallback.
+
+    Returns:
+        edit_bench_default from <registry root>/manual_edit/settings.json;
+        else <defaults.workbench_root>/editbench from the driver's nas.yaml;
+        else FALLBACK_EDIT_BENCH (the manual edit module's documented default).
+    """
+    root = registry_client.registry_root()
+    if root:
+        try:
+            with open(os.path.join(root, *MANUAL_EDIT_SETTINGS), encoding="utf-8") as fh:
+                value = json.load(fh).get(EDIT_BENCH_SETTING)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        except (OSError, ValueError, AttributeError):
+            pass
+    try:
+        defaults = (yaml.safe_load(DRIVER_NAS_YAML.read_text(encoding="utf-8")) or {}).get("defaults") or {}
+        workbench = defaults.get("workbench_root") if isinstance(defaults, dict) else None
+        if isinstance(workbench, str) and workbench.strip():
+            return os.path.join(workbench.strip(), EDIT_BENCH_FOLDER)
+    except (OSError, yaml.YAMLError, AttributeError):
+        pass
+    return FALLBACK_EDIT_BENCH
+
+
+def _rows_by_transect(rows) -> dict:
+    """{(site, transect): [rows]} over every registry row, the process box ticked or not."""
+    grouped = {}
+    for r in rows:
+        grouped.setdefault((r.get("site"), r.get("transect")), []).append(r)
+    return grouped
+
+
+def _under(path: str, root: str) -> bool:
+    """True when the local `path` is `root` or sits inside it (a prefix alone is not enough)."""
+    if not path.startswith("/") or not root:
+        return False
+    path, root = os.path.normpath(path), os.path.normpath(root)
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def _sibling_hold(row, siblings, facts_by_id, edit_bench_root):
+    """Why a sibling holds this row's transect, or None when none does.
+
+    A copy of the Voyager setup window's sibling rule (spec D section 5.4;
+    Voyager 1 does not import from the desktop). A sibling (same site and
+    transect, the process box ticked or not) holds the transect when its
+    manual_edit_status (stripped, lower case) is not blank or awaiting, when
+    it carries a non-blank voyager2.reserved_by fact, or when its
+    processing_location is a local path under the edit bench root.
+
+    Parameters:
+        row: the registry row being selected.
+        siblings: the rows of its transect (the row itself is ignored).
+        facts_by_id: {readable_id: {"voyager2": {"reserved_by": {"value": ...}}}}.
+        edit_bench_root: the edit bench folder.
+
+    Returns:
+        "MRS_T1 is held: MRS_T1_2024ann is in manual edit (editing)", or a
+        sentence naming the reservation or the edit bench, or None.
+    """
+    label = f"{row.get('site')}_{row.get('transect')}"
+    for sib in siblings:
+        sid = sib.get("readable_id")
+        if sid == row.get("readable_id"):
+            continue
+        status = (sib.get("manual_edit_status") or "").strip().lower()
+        if status not in SIBLING_FREE_STATUSES:
+            return f"{label} is held: {sid} is in manual edit ({status})"
+        owner = ((facts_by_id.get(sid) or {}).get(VOYAGER2_SECTION) or {}).get(RESERVED_BY_KEY) or {}
+        owner = str(owner.get("value") or "").strip() if isinstance(owner, dict) else ""
+        if owner:
+            return f"{label} is held: {sid} is reserved by Voyager 2 turn {owner}"
+        if _under((sib.get("processing_location") or "").strip(), edit_bench_root):
+            return f"{label} is held: {sid} sits on the edit bench"
+    return None
 
 
 def run_tcrmp_mode(args, metashape_path: str) -> None:

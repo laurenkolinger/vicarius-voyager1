@@ -361,8 +361,21 @@ def params_summary(texture_pages):
         f"/PA{METASHAPE_DEFAULTS.get('projection_accuracy')}"
         f"/RE{METASHAPE_DEFAULTS.get('reprojection_error')} "
         f"depth={depth} decim=/{products_cfg.get('decimation_factor', 10)} "
-        f"smooth={products_cfg.get('smooth_strength', 4)} tex=8192x{texture_pages}"
+        f"smooth={products_cfg.get('smooth_strength', 4)} tex=8192x{texture_pages} "
+        f"{scale_threshold_token()}"
     )
+
+
+def scale_threshold_token():
+    """The params_summary token naming the scale error threshold apply_scale used.
+
+    Returns:
+        "scale_error_threshold=0.012m", or "scale_error_threshold=0.009m(default)"
+        when analysis_params carries none.
+    """
+    model_cfg = PARAMS.get("processing", {}).get("model_processing", {}) or {}
+    threshold, from_default = scale_utils.scale_threshold_m(model_cfg)
+    return f"scale_error_threshold={threshold:g}m" + ("(default)" if from_default else "")
 
 
 def mean_bar_length(model_cfg):
@@ -499,23 +512,26 @@ def force_rerun_requested():
 
 
 MANUAL_EDIT_SKIP_NOTE = "skipped: manual edits present; use --force to rebuild"
+# The registry note written when step 1 finished while the row's manual edit
+# status became protected during the run; {status} names it.
+MANUAL_EDIT_KEPT_NOTE = "step 1 finished but the manual edit status ({status}) was left as it is"
+# The reset name that lets --force move a finished manual edit back to awaiting.
+VOYAGER1_FORCE_RESET = "voyager1_force"
 
 
 def stale_chunk_decision(registry_enabled, manual_edit_status, force):
     """"replace" or "skip" for a chunk already labelled with this timepoint.
 
     Removing a stale chunk destroys whatever straightening, cropping or hand
-    scaling the operator did at the manual gate, and nothing else on the
-    platform holds a copy of that work yet. So a timepoint the registry
-    records as manually edited is skipped rather than rebuilt, unless the
-    operator asked for the rebuild with --force. Outside TCRMP mode there is
+    scaling the operator did at the manual gate. The registry library's rule
+    (registry_client.manual_edit_rebuild_refusal, ADR 0009) decides: a blank
+    or awaiting chunk is replaced, a done chunk only with --force, and an
+    editing, review, upload or unknown one never. Outside TCRMP mode there is
     no registry to consult and the original swap stands.
     """
-    if not registry_enabled or force:
+    if not registry_enabled:
         return "replace"
-    if (manual_edit_status or "").strip().lower() == "done":
-        return "skip"
-    return "replace"
+    return "skip" if registry_client.manual_edit_rebuild_refusal(manual_edit_status, bool(force)) else "replace"
 
 
 def registry_failure(transect_id, message):
@@ -542,6 +558,24 @@ def record_step1_facts(transect_id, facts):
         registry_client.facts(transect_id, registry_client.VOYAGER1_SECTION, values, links=links)
     except Exception as exc:
         logging.warning(f"Could not record the step 1 facts for {transect_id}: {exc}")
+
+
+def _manual_edit_status_after_step1(transect_id):
+    """What step 1's success writes into manual_edit_status, read just before the write.
+
+    Returns:
+        (fields, reset, kept): fields to merge into the write; the reset name
+        for upsert ("voyager1_force" when --force rebuilt a done edit, else
+        ""); and the status left as it is when it became protected during
+        the run ("" otherwise, and then fields holds awaiting).
+    """
+    status = ((registry_client.row(transect_id) or {}).get("manual_edit_status") or "").strip()
+    force = force_rerun_requested()
+    if registry_client.manual_edit_rebuild_refusal(status, force):
+        return {}, "", status
+    if status == "done":
+        return {"manual_edit_status": "awaiting", "manual_edit_done": ""}, VOYAGER1_FORCE_RESET, ""
+    return {"manual_edit_status": "awaiting"}, "", ""
 
 
 def registry_success(transect_id, facts, psx_path):
@@ -572,14 +606,18 @@ def registry_success(transect_id, facts, psx_path):
     except Exception as exc:
         logging.warning(f"Could not tally the processing folder for {transect_id}: {exc}")
 
+    status_fields, reset, kept = _manual_edit_status_after_step1(transect_id)
     registry_client.update(
         transect_id,
+        manual_edit_reset=reset,
         step1_status="complete",
         step1_finished=facts["end_time"],
-        manual_edit_status="awaiting",
         stage="done",
+        **status_fields,
         **numbers,
     )
+    if kept:
+        registry_note(transect_id, MANUAL_EDIT_KEPT_NOTE.format(status=kept))
     record_step1_facts(transect_id, facts)
 
     # The snapshot is a copy of facts already written above, so a failure
@@ -1407,9 +1445,11 @@ def process_model(transect_ids, psx_path):
             )
             if decision == "skip":
                 stale_chunks = None
+                reason = registry_client.manual_edit_rebuild_refusal(
+                    row.get("manual_edit_status"), force_rerun_requested())
                 logging.warning(
-                    f"{transect_id}: the registry records manual edits as done and this "
-                    f"psx already holds a chunk with that label. Leaving it untouched."
+                    f"{transect_id}: {reason}. This psx already holds a chunk with that "
+                    f"label; leaving it untouched."
                 )
                 print_boxed(f"{transect_id} {MANUAL_EDIT_SKIP_NOTE}")
                 registry_note(transect_id, MANUAL_EDIT_SKIP_NOTE)

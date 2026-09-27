@@ -38,7 +38,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scale_utils  # noqa: E402
 
 AST = timezone(timedelta(hours=-4))
-DEFAULT_THRESHOLD_M = 0.009
+DEFAULT_THRESHOLD_M = scale_utils.DEFAULT_SCALE_ERROR_THRESHOLD_M
 DEFAULT_BAR_LENGTH_M = 0.75
 MM_PER_M = 1000.0
 DEM_DECIMALS = 3
