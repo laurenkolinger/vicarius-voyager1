@@ -299,7 +299,7 @@ ui:
   # params_writethrough: true -> the curated `parameters:` fieldset is the single
   #                            param surface (the full analysis_params tree is
   #                            hidden); on launch the runner overlays those values
-  #                            into <project>/analysis_params.yaml (seeding the
+  #                            into `<project>/analysis_params.yaml` (seeding the
   #                            file from this module's template for a new project).
   run_mode: "terminal"
   params_writethrough: true
