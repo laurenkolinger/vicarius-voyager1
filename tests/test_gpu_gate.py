@@ -53,7 +53,7 @@ class CheckGpuRightOfWayUnitTests(unittest.TestCase):
         with mock.patch.object(run_phase1.gpu_claim, "check",
                                 return_value={"decision": "granted"}) as check:
             run_phase1._check_gpu_right_of_way()
-        check.assert_called_once_with(module="3D_phase_1", by="LO")
+        check.assert_called_once_with(module="3D_phase_1", by="LO", pid=os.getpid())
 
     def test_unregistered_returns_silently(self):
         """Port 5090 unreachable is fail-open: the run proceeds."""

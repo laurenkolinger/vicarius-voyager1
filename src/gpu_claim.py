@@ -1,19 +1,14 @@
 """GPU right-of-way client: ask VICARIUS on port 5090 whether a card is free.
 
-This file is VOYAGER 1's (3D_phase_1's) copy of the VICARIUS platform
-reference implementation for the GPU right-of-way helper (spec docs/
-superpowers/specs/2026-09-17-gpu-right-of-way-design.md, section "The helper
-(copied into modules)"), copied verbatim from vicarius_ui_os/gpu_claim_client.py
-except for this docstring. run_phase1.py calls check() once, immediately
-after the command line is parsed and validated and before Metashape is ever
-touched, so a launch from a terminal that bypasses the desktop UI's runner
-still refuses to collide with another model-tier run. It never calls claim()
-or release() itself: vicarius_ui_os/runner.py's start_job() already made the
-binding claim, with this process's own pid, before spawning it, and releases
-it when the job finishes. Other copies: vicarius_ui_os/gpu_claim_client.py
-(the reference), 3D_phase2/src/gpu_claim.py, reef_point_seg's
-pipeline_orchestrator/gpu_claim.py, vicarius_llm/src/gpu_claim.py and
-driver/gpu_claim.py. This is the same copy-in pattern as lock_status.py in
+This file is the VICARIUS platform reference implementation for the GPU
+right-of-way helper (spec docs/superpowers/specs/2026-09-17-gpu-right-of-way-
+design.md, section "The helper (copied into modules)"): a module that starts
+GPU work copies this file verbatim under the name gpu_claim.py and calls
+check(), claim() and release() before touching a card. Planned copies: the
+VOYAGER modules (3D_phase_1/src/gpu_claim.py, 3D_phase2/src/gpu_claim.py),
+VEGA's orchestrator (reef_point_seg's pipeline_orchestrator/gpu_claim.py),
+Vesper.llm (vicarius_llm/src/gpu_claim.py) and the Carousel driver
+(driver/gpu_claim.py). This is the same copy-in pattern as lock_status.py in
 reef_point_seg's pipeline_orchestrator.
 
 The one claims registry is written only by vicarius_ui_os (the desktop UI on
@@ -145,16 +140,34 @@ def _post(path: str, body: dict, context: str) -> dict:
     return parsed
 
 
-def check(module: str, tier: "str | None" = None, by: str = "LO") -> dict:
+def check(module: str, tier: "str | None" = None, by: str = "LO", waiting: bool = False,
+          cards_wanted: "str | None" = None, pid: "int | None" = None) -> dict:
     """Ask VICARIUS whether `module` may claim a card right now.
 
-    Advisory only: writes nothing to the claims registry.
+    Advisory only: writes nothing to the claims registry, except that a
+    non-proceeding answer with `waiting` True is remembered for the GPU
+    traffic matrix's yellow "waiting" state (spec docs/superpowers/specs/
+    2026-09-28-gpu-traffic-design.md section 9).
 
     Parameters:
         module: the calling module's slug, for example "3D_phase_1".
         tier: the right-of-way tier to ask about; omit to let VICARIUS
             derive it from the module's entry in the ladder.
         by: initials of the person or process this check is made for.
+        waiting: True when the caller intends to keep asking every so
+            often until it is allowed to start (for example the driver's
+            own 60 second retry); False (the default) behaves exactly as
+            before this parameter existed.
+        cards_wanted: "one" or "all", overriding the GPU traffic row's own
+            default for this one request (a stage that only ever uses a
+            single card); omit to use the row's default.
+        pid: the checking process's own id, so a claim this same run
+            already holds for `module` (for example the runner's own
+            post-spawn claim, made moments before this same run's startup
+            check) is excluded from its own decision rather than counted
+            as a competing holder (code review item 11); omit when the
+            caller has no pid of its own to offer, which checks the whole
+            registry unchanged, exactly as before this parameter existed.
 
     Returns: the decision dict VICARIUS sends, one of
     {"decision": "granted", "holders": [...], "message": "..."},
@@ -164,16 +177,26 @@ def check(module: str, tier: "str | None" = None, by: str = "LO") -> dict:
     window holds the memory; ask again later), or
     {"decision": "unregistered", "reason": "..."} when port 5090 could not
     be reached or its reply could not be read. Any other decision word is
-    passed through unchanged too. Start only on "granted" or
-    "unregistered"; every other answer means do not start. Never raises.
+    passed through unchanged too. Every answer but "unregistered" also
+    carries the GPU traffic fields "row", "cards", "env", "device" and,
+    when applicable, "notice" (see launch_env, card_uuids, device_string).
+    Start only on "granted" or "unregistered"; every other answer means do
+    not start. Never raises.
     """
     body = {"module": module, "tier": tier, "by": by}
+    if waiting:
+        body["waiting"] = True
+    if cards_wanted is not None:
+        body["cards_wanted"] = cards_wanted
+    if pid is not None:
+        body["pid"] = pid
     return _post(CHECK_PATH, body, context=str(module))
 
 
 def claim(module: str, tier: "str | None" = None, run_id: str = "",
           pid: "int | None" = None, by: str = "LO", bypass: bool = False,
-          reason: str = "") -> dict:
+          reason: str = "", cards: "list[str] | None" = None,
+          cards_wanted: "str | None" = None) -> dict:
     """Ask VICARIUS to record a claim on a card for `module`.
 
     Binding: on a "granted" decision, VICARIUS writes the claim to the
@@ -191,6 +214,13 @@ def claim(module: str, tier: "str | None" = None, run_id: str = "",
             VICARIUS requires a non-empty reason and an admin session when
             this is set.
         reason: the one-line reason shown and audited for a bypass.
+        cards: the card UUIDs a launcher already spawned its process on
+            (spec docs/superpowers/specs/2026-09-28-gpu-traffic-design.md
+            section 6, "a claim sent after spawn"); typically
+            card_uuids(answer) from the check() this claim follows. Omit
+            to let VICARIUS choose the go cards itself.
+        cards_wanted: "one" or "all", overriding the GPU traffic row's own
+            default for this one request; ignored together with `cards`.
 
     Returns: the decision dict VICARIUS sends, one of
     {"decision": "granted", "claim_id": "...", "swept": [...]},
@@ -199,11 +229,75 @@ def claim(module: str, tier: "str | None" = None, run_id: str = "",
     {"decision": "wait", "holders": [...], "message": "..."} (HTTP 409; no
     bypass changes it), or
     {"decision": "unregistered", "reason": "..."} when port 5090 could not
-    be reached or its reply could not be read. Never raises.
+    be reached or its reply could not be read. Every answer but
+    "unregistered" also carries the GPU traffic fields "row", "cards",
+    "env", "device" and, when applicable, "notice". Never raises.
     """
     body = {"module": module, "tier": tier, "run_id": run_id, "pid": pid,
             "by": by, "bypass": bypass, "reason": reason}
+    if cards is not None:
+        body["cards"] = cards
+    if cards_wanted is not None:
+        body["cards_wanted"] = cards_wanted
     return _post(CLAIM_PATH, body, context=str(module))
+
+
+_LAUNCH_ENV_KEYS = ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER")
+
+
+def launch_env(answer: dict) -> "dict[str, str]":
+    """The environment variables a launcher should merge onto a spawned child.
+
+    Parameters:
+        answer: a check() or claim() answer.
+    Returns:
+        Only the keys CUDA_VISIBLE_DEVICES and CUDA_DEVICE_ORDER out of
+        answer["env"], each kept only when its value is a string; any
+        other key answer["env"] carries is dropped with one warning (code
+        review item 9: a launcher merges this straight onto os.environ, so
+        an answer that grew an unexpected key must never leak it onto a
+        spawned child's environment). {} when "env" is absent, not a
+        mapping, or carries neither known key (an "unregistered" answer,
+        an answer from before GPU traffic shipped, or a hostile shape), so
+        a caller never needs to guard this itself (plan docs/superpowers/
+        plans/2026-09-28-gpu-traffic.md, "Shared contract"). Never raises.
+    """
+    env = answer.get("env") if isinstance(answer, dict) else None
+    if not isinstance(env, dict):
+        return {}
+    extra = sorted(set(env) - set(_LAUNCH_ENV_KEYS))
+    if extra:
+        _warn_once(f"launch_env: ignoring unknown env key(s) {extra} in a check/claim answer")
+    return {key: env[key] for key in _LAUNCH_ENV_KEYS if isinstance(env.get(key), str)}
+
+
+def card_uuids(answer: dict) -> "list[str]":
+    """The go cards' UUIDs from a check() or claim() answer, to send on a later claim.
+
+    Parameters:
+        answer: a check() or claim() answer.
+    Returns:
+        The "uuid" of each entry of answer["cards"], in order; [] when
+        "cards" is absent, not a list, or holds an entry with no string
+        "uuid". Never raises.
+    """
+    cards = answer.get("cards") if isinstance(answer, dict) else None
+    if not isinstance(cards, list):
+        return []
+    return [card["uuid"] for card in cards if isinstance(card, dict) and isinstance(card.get("uuid"), str)]
+
+
+def device_string(answer: dict) -> "str | None":
+    """The go cards' device string from a check() or claim() answer.
+
+    Parameters:
+        answer: a check() or claim() answer.
+    Returns:
+        answer["device"] when it is a non-empty string; None otherwise (no
+        card is go, or the answer predates GPU traffic). Never raises.
+    """
+    device = answer.get("device") if isinstance(answer, dict) else None
+    return device if isinstance(device, str) and device else None
 
 
 def release(claim_id: "str | None" = None, pid: "int | None" = None) -> dict:

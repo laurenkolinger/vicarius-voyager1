@@ -1381,6 +1381,7 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
                 module=MODULE_NAME,
                 purpose=purpose,
                 inputs=[r["readable_id"] for r in rows],
+                notes=_gpu_traffic_notes(),
             )
         except Exception as e:
             print(f"  Warning: VICARIUS logging failed: {e}")
@@ -1747,6 +1748,7 @@ def run_non_tcrmp_mode(args, metashape_path: str) -> None:
                 module=MODULE_NAME,
                 purpose=purpose,
                 inputs=[str(input_path)],
+                notes=_gpu_traffic_notes(),
             )
         except Exception as e:
             print(f"  Warning: VICARIUS logging failed: {e}")
@@ -1994,6 +1996,191 @@ GPU_PROCEED_DECISIONS = ("granted", "unregistered")
 GPU_WAIT_DECISION = "wait"
 GPU_WAIT_SUFFIX = "Start it again when the manual edit window has closed or memory is free."
 
+# GPU traffic (spec docs/superpowers/specs/2026-09-28-gpu-traffic-design.md,
+# section 12): whenever VOYAGER 1 is allowed on fewer than every card, the
+# check's answer carries a human-readable "notice" string. This is the one
+# format the stdout print and the process_start note both use for it, so a
+# bare literal is never repeated between the two call sites.
+GPU_NOTICE_LINE_FORMAT = "{notice}"
+
+# A notice comes from the GPU traffic registry, which an admin edits through
+# the matrix; flatten any control character in it (a newline, a tab, any
+# other C0/DEL byte) to a single space so it always prints as one stdout
+# line no matter what the stored text contains.
+_GPU_NOTICE_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+# The environment variable a launcher (vicarius_ui_os/runner.py, the driver,
+# the queue) sets before spawning this script when it has already pinned a
+# card; a bare shell invocation never sets it.
+CUDA_VISIBLE_DEVICES_ENV = "CUDA_VISIBLE_DEVICES"
+CUDA_DEVICE_ORDER_ENV = "CUDA_DEVICE_ORDER"
+
+# The only two variables a GPU traffic answer's "env" is ever applied for
+# (spec docs/superpowers/specs/2026-09-28-gpu-traffic-design.md section 7).
+# A malformed or hostile answer naming anything else (LD_PRELOAD, PATH, an
+# arbitrary variable) must never reach this process's environment: every
+# other key is dropped and warned about, never applied.
+GPU_ENV_ALLOWED_KEYS = frozenset({CUDA_VISIBLE_DEVICES_ENV, CUDA_DEVICE_ORDER_ENV})
+
+# Set once by _print_gpu_traffic_notice() when the GPU check's answer carries
+# a notice, so the later process_start() calls in run_tcrmp_mode() and
+# run_non_tcrmp_mode() can fold it into the run's own notes without
+# threading the check's answer dict through every function in between.
+_GPU_TRAFFIC_NOTICE: "str | None" = None
+
+# Set to True the first time gpu_claim.check() rejects the pid= keyword (an
+# older gpu_claim.py copy not yet redeployed on this box), so the fallback in
+# _check_gpu_right_of_way() logs once per process rather than every call.
+_gpu_check_pid_kwarg_unsupported_logged = False
+
+# Set by a desktop launcher (vicarius_ui_os/runner.py, the driver) that has
+# already run its own right-of-way check, been granted, and set the card
+# environment, before spawning this script inside a "Run in terminal"
+# window: bash inside that terminal is not the claimed pid or its child, so
+# this script's own startup check would otherwise be refused by the very
+# claim the launcher made for it (a second self-refusal, found 2026-09-28,
+# distinct from the same-process one the pid= fix above already closes).
+# Exactly this string means skip the check; any other value or unset keeps
+# today's check with pid (spec docs/superpowers/specs/2026-09-28-gpu-
+# traffic-design.md section 7).
+VICARIUS_GPU_LAUNCHER_CLAIM_ENV = "VICARIUS_GPU_LAUNCHER_CLAIM"
+VICARIUS_GPU_LAUNCHER_CLAIM_VALUE = "1"
+
+# The notice a gated launcher already resolved, carried through the
+# environment instead of a check() answer since this script never calls
+# check() when VICARIUS_GPU_LAUNCHER_CLAIM_ENV is set.
+VICARIUS_GPU_NOTICE_ENV = "VICARIUS_GPU_NOTICE"
+
+
+def _clean_gpu_notice(notice: str) -> str:
+    """Flatten a GPU traffic notice to one printable line.
+
+    Parameters:
+        notice: the raw "notice" string from a gpu_claim.check() answer.
+
+    Returns: the notice with every control character replaced by a single
+    space and outer whitespace trimmed, so a hostile or corrupted value
+    still prints as exactly one stdout line.
+    """
+    return _GPU_NOTICE_CONTROL_CHARS_RE.sub(" ", notice).strip()
+
+
+def _emit_gpu_traffic_notice(notice) -> None:
+    """Print and remember a GPU traffic notice string, if one is given.
+
+    Parameters:
+        notice: the raw notice value, from a gpu_claim.check() answer's
+            "notice" field or from the VICARIUS_GPU_NOTICE_ENV environment
+            variable a launcher set; anything other than a non-blank str is
+            ignored.
+
+    Returns:
+        None. Prints the notice once, on its own stdout line, formatted by
+        GPU_NOTICE_LINE_FORMAT (the progress window's summary tab and every
+        launch path, including a bare shell, read stdout: spec docs/
+        superpowers/specs/2026-09-28-gpu-traffic-design.md section 12), and
+        stores it so the run's process_start log entry can carry it too
+        (see _gpu_traffic_notes()). Does nothing when `notice` is absent,
+        blank, or only control characters.
+    """
+    global _GPU_TRAFFIC_NOTICE
+    if not isinstance(notice, str) or not notice.strip():
+        return
+    clean = _clean_gpu_notice(notice)
+    if not clean:
+        return
+    _GPU_TRAFFIC_NOTICE = clean
+    print(GPU_NOTICE_LINE_FORMAT.format(notice=clean))
+
+
+def _print_gpu_traffic_notice(answer: dict) -> None:
+    """Print and remember a GPU traffic notice, if the answer carries one.
+
+    Parameters:
+        answer: the gpu_claim.check() decision dict.
+
+    Returns:
+        None. Delegates to _emit_gpu_traffic_notice() with answer["notice"].
+        Does nothing when the answer carries no "notice", which is always
+        true of an "unregistered" answer under the shared GPU traffic
+        contract.
+    """
+    _emit_gpu_traffic_notice(answer.get("notice") if isinstance(answer, dict) else None)
+
+
+def _gpu_traffic_notes() -> "str | None":
+    """The GPU traffic notice recorded for this run's process_start entry.
+
+    Returns: the notice text _print_gpu_traffic_notice() last stored, or
+    None when the GPU check carried none (spec section 12: "the notice
+    appended to the run's start message").
+    """
+    return _GPU_TRAFFIC_NOTICE
+
+
+def _apply_gpu_env(answer: dict) -> None:
+    """Apply a granted GPU traffic answer's per-card environment.
+
+    Parameters:
+        answer: the gpu_claim.check() decision dict on a "granted" decision.
+
+    Returns:
+        None. Does nothing when CUDA_VISIBLE_DEVICES is already set in
+        os.environ: a launcher that spawned this script has already pinned
+        a card, and this only fills the gap a bare shell leaves (spec docs/
+        superpowers/specs/2026-09-28-gpu-traffic-design.md section 7).
+        Otherwise merges gpu_claim.launch_env(answer) into os.environ so
+        run_step1()'s subprocess call and ffmpeg's CUDA decoding inherit it,
+        applying only the keys in GPU_ENV_ALLOWED_KEYS: an answer must never
+        be able to set an arbitrary variable (LD_PRELOAD, PATH, anything
+        else) on this process, so any other key is dropped with one warning
+        naming what was dropped. Warns on stderr and changes nothing when
+        the answer's "env" is not a mapping, when launch_env() raises, or
+        when it returns anything other than a dict: an optional per-card
+        pin must never be the reason a multi-day reconstruction fails to
+        start.
+    """
+    if CUDA_VISIBLE_DEVICES_ENV in os.environ:
+        return
+    raw_env = answer.get("env") if isinstance(answer, dict) else None
+    if raw_env is not None and not isinstance(raw_env, dict):
+        print(
+            f"gpu_claim: the GPU traffic answer's env field was a "
+            f"{type(raw_env).__name__}, not a mapping; ignoring it.",
+            file=sys.stderr,
+        )
+    try:
+        env = gpu_claim.launch_env(answer)
+    except Exception as exc:  # noqa: BLE001 - an optional pin must not stop the run
+        print(
+            f"gpu_claim: launch_env failed ({exc}); proceeding without a "
+            "per-card pin",
+            file=sys.stderr,
+        )
+        return
+    if not isinstance(env, dict):
+        print(
+            "gpu_claim: launch_env did not return a mapping; proceeding "
+            "without a per-card pin",
+            file=sys.stderr,
+        )
+        return
+    dropped = []
+    for key, value in env.items():
+        if not (isinstance(key, str) and isinstance(value, str)):
+            continue
+        if key not in GPU_ENV_ALLOWED_KEYS:
+            dropped.append(key)
+            continue
+        os.environ[key] = value
+    if dropped:
+        print(
+            "gpu_claim: the GPU traffic answer's env named "
+            f"{', '.join(sorted(dropped))}, which this launcher never "
+            f"applies (only {', '.join(sorted(GPU_ENV_ALLOWED_KEYS))} are); dropped.",
+            file=sys.stderr,
+        )
+
 
 def _check_gpu_right_of_way() -> None:
     """Ask VICARIUS whether VOYAGER may touch a card right now, and stop if not.
@@ -2004,7 +2191,13 @@ def _check_gpu_right_of_way() -> None:
         port 5090 being unreachable is fail-open by design (gpu_claim.py
         has already warned once on stderr for that case), and the run
         proceeds unregistered, showing up as an unclaimed holder in the
-        GPU monitor once the desktop UI comes back.
+        GPU monitor once the desktop UI comes back. On "granted", also
+        applies the answer's per-card environment (_apply_gpu_env()) and,
+        whenever the answer carries a "notice" (VOYAGER 1 is allowed on
+        fewer than every card), prints and records it
+        (_print_gpu_traffic_notice()); nothing changes on "unregistered"
+        (spec docs/superpowers/specs/2026-09-28-gpu-traffic-design.md,
+        sections 7 and 12).
 
     Called once, right after the command line is parsed and validated and
     before Metashape is ever touched (spec docs/superpowers/specs/2026-09-
@@ -2014,7 +2207,23 @@ def _check_gpu_right_of_way() -> None:
     vicarius_ui_os/runner.py's start_job() already made the binding claim,
     with this process's own pid, before spawning it; a second claim here
     would be a second writer of state this process does not own (design
-    semantics item 6, "one writer").
+    semantics item 6, "one writer"). Sends this process's own pid so the
+    server can leave out the claim start_job() made for this very run: a
+    launcher that spawns run_phase1.py and claims with the child's pid must
+    never have that same claim refuse the child's own check() (a
+    self-refusal, "model over model", found 2026-09-28). Falls back to
+    calling check() without pid=, logged once, when the copy of
+    gpu_claim.py on this box predates that keyword.
+
+    Skips the check entirely when VICARIUS_GPU_LAUNCHER_CLAIM_ENV is set to
+    VICARIUS_GPU_LAUNCHER_CLAIM_VALUE: a "Run in terminal" launch runs bash
+    inside the spawned terminal, which is not the claimed pid or its child,
+    so this script's own check() would otherwise be refused by the very
+    claim the launcher already made and was granted for it (a second,
+    distinct self-refusal found 2026-09-28). The launcher has already
+    checked, been granted, and set the card environment itself in that
+    case, so this only prints VICARIUS_GPU_NOTICE_ENV, if set, and returns.
+    Any other value or an unset variable keeps today's check with pid.
 
     Raises:
         SystemExit: status 1, after printing the gate's own message to
@@ -2024,14 +2233,30 @@ def _check_gpu_right_of_way() -> None:
             the memory; the message then ends with GPU_WAIT_SUFFIX, because
             a card launch does not loop (the driver's wait loop does).
     """
+    if os.environ.get(VICARIUS_GPU_LAUNCHER_CLAIM_ENV) == VICARIUS_GPU_LAUNCHER_CLAIM_VALUE:
+        _emit_gpu_traffic_notice(os.environ.get(VICARIUS_GPU_NOTICE_ENV))
+        return
     # The helper is contracted never to raise, and a bug that broke that
     # contract must still never be the reason a multi-day reconstruction
     # dies. The whole point of this system is protecting long runs, so it
     # fails open on its own failure: warn on stderr, and let the science
     # proceed. Found 2026-09-17 by the VOYAGER 2 gate test, which had no
     # VOYAGER 1 equivalent until the same day.
+    global _gpu_check_pid_kwarg_unsupported_logged
     try:
-        result = gpu_claim.check(module="3D_phase_1", by="LO")
+        try:
+            result = gpu_claim.check(module="3D_phase_1", by="LO", pid=os.getpid())
+        except TypeError:
+            if not _gpu_check_pid_kwarg_unsupported_logged:
+                print(
+                    "gpu_claim: this gpu_claim.py copy does not accept pid=; "
+                    "calling check() without it, so a self-refusal against "
+                    "this run's own claim cannot be ruled out until the "
+                    "copy is refreshed.",
+                    file=sys.stderr,
+                )
+                _gpu_check_pid_kwarg_unsupported_logged = True
+            result = gpu_claim.check(module="3D_phase_1", by="LO")
     except Exception as exc:  # noqa: BLE001 - see the comment above
         print(
             "gpu_claim: the GPU right-of-way check itself failed "
@@ -2040,7 +2265,10 @@ def _check_gpu_right_of_way() -> None:
         )
         return
     decision = result.get("decision") if isinstance(result, dict) else None
+    _print_gpu_traffic_notice(result)
     if decision in GPU_PROCEED_DECISIONS:
+        if decision == "granted":
+            _apply_gpu_env(result)
         return
     message = (result.get("message") if isinstance(result, dict) else None) \
         or "GPU right of way: VOYAGER may not start right now."
