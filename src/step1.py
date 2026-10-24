@@ -53,6 +53,7 @@ import registry_client
 import scale_utils
 import selection_utils
 import manifest
+import gap_fill
 
 # Minimum free space on the temp volume (TMPDIR or /tmp) before we start.
 # Metashape spills depth_maps_pyramids here; running out mid-build is the
@@ -464,6 +465,80 @@ def _progress_logger(label, min_interval_s=30):
             pass
 
     return callback
+
+
+# --- gap fill after the alignment -------------------------------------------
+
+
+def gap_fill_params(params):
+    """The analysis parameters the gap fill reads, with its settings known to read.
+
+    Parameters:
+        params: the run's analysis parameters (PARAMS).
+
+    Returns:
+        `params` itself when its processing.gap_fill block reads (a missing
+        block reads as the code defaults); otherwise a copy whose block is the
+        code defaults (gap_fill.DEFAULT_MAX_ROUNDS rounds, rematch
+        gap_fill.DEFAULT_REMATCH), after a warning naming what did not read.
+        The rest of processing, the match defaults included, is kept.
+    """
+    try:
+        gap_fill.gap_fill_settings(params)
+        return params
+    except (TypeError, ValueError) as exc:
+        logging.warning(f"processing.gap_fill in analysis_params.yaml does not read ({exc}); the gap fill uses "
+                        f"its defaults of {gap_fill.DEFAULT_MAX_ROUNDS} rounds with the rematch "
+                        f"{'on' if gap_fill.DEFAULT_REMATCH else 'off'}")
+    base = params if isinstance(params, dict) else {}
+    processing = base.get("processing")
+    processing = dict(processing) if isinstance(processing, dict) else {}
+    processing[gap_fill.GAP_FILL_KEY] = {gap_fill.MAX_ROUNDS_KEY: gap_fill.DEFAULT_MAX_ROUNDS,
+                                         gap_fill.REMATCH_KEY: gap_fill.DEFAULT_REMATCH}
+    return {**base, "processing": processing}
+
+
+def log_gap_fill_counts(transect_id, result, region_kept):
+    """Write one INFO line with a gap fill's counts: total, aligned before and after, rounds, gained, region."""
+    logging.info(f"Gap fill for model {transect_id}: {result['total']} cameras, {result['aligned_before']} aligned "
+                 f"before, {result['aligned_after']} after, {len(result['rounds'])} round(s), {result['gained']} "
+                 f"gained, region {'kept' if region_kept else 'not kept'}")
+
+
+def fill_alignment_gaps(transect_id, chunk):
+    """Run the gap fill on a freshly aligned chunk and log what it did; a failure never stops the run.
+
+    The registry row keeps the aligning stage meanwhile: the gap fill is
+    part of the alignment.
+
+    Parameters:
+        transect_id: the timepoint, for the log.
+        chunk: the chunk alignCameras just aligned.
+
+    Returns:
+        gap_fill.gap_fill_alignment's counts ({total, aligned_before, rounds,
+        aligned_after, gained}), the counts carried by a region that could not
+        be put back, or None when the gap fill raised anything else. Every
+        failure is a warning naming the transect and the error, and the
+        alignment stays as the gap fill left it. A region that was not put
+        back costs nothing here: process_transect resets the region itself
+        right after.
+    """
+    try:
+        result = gap_fill.gap_fill_alignment(chunk, gap_fill_params(PARAMS), log=logging.info,
+                                             progress=_progress_logger)
+    except gap_fill.RegionRestoreError as exc:
+        cause = exc.__cause__ if exc.__cause__ is not None else exc
+        logging.warning(f"Gap fill for model {transect_id} could not put the region back ({type(cause).__name__}: "
+                        f"{cause}); the run goes on with the alignment as it stands")
+        log_gap_fill_counts(transect_id, exc.result, region_kept=False)
+        return exc.result
+    except Exception as exc:
+        logging.warning(f"Gap fill for model {transect_id} failed ({type(exc).__name__}: {exc}); the run goes on "
+                        "with the alignment as it stands")
+        return None
+    log_gap_fill_counts(transect_id, result, region_kept=True)
+    return result
 
 
 # --- registry write-back ----------------------------------------------------
@@ -983,14 +1058,10 @@ def process_transect(transect_id, chunk, doc, psx_path):
             progress=_progress_logger(f"Aligning cameras for {transect_id}")
         )
 
-        # Attempt to align any unaligned cameras
-        unaligned_cameras = [camera for camera in chunk.cameras if not camera.transform]
-        for camera in unaligned_cameras:
-            camera.transform = None
-        chunk.alignCameras(
-            cameras=unaligned_cameras, reset_alignment=False,
-            progress=_progress_logger(f"Aligning remaining cameras for {transect_id}")
-        )
+        # Gap fill: the photos that did not align are reset and aligned again,
+        # round after round, until a round adds none (gap_fill.py). A gap
+        # fill failure is a warning and the run goes on.
+        fill_alignment_gaps(transect_id, chunk)
 
         # Fail clearly, right here, when alignment produced nothing to
         # filter (e.g. a degenerate video whose extracted frames are mostly
