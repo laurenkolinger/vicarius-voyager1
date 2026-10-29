@@ -41,6 +41,7 @@ from config import (
     DIRECTORIES,
     PROJECT_NAME,
     METASHAPE_DEFAULTS,
+    SUBDIVIDE_TASK,
     FRAMES_PER_TRANSECT,
     USE_GPU,
     PARAMS,
@@ -1157,7 +1158,7 @@ def process_transect(transect_id, chunk, doc, psx_path):
             filter_mode=getattr(Metashape, METASHAPE_DEFAULTS["depth_filter_mode"]),
             reuse_depth=False,
             max_neighbors=METASHAPE_DEFAULTS.get("max_neighbors", 16),
-            subdivide_task=True,  # Split into subtasks for better GPU utilization
+            subdivide_task=SUBDIVIDE_TASK,
             progress=_progress_logger(f"Building depth maps for {transect_id}")
         )
 
@@ -1170,7 +1171,7 @@ def process_transect(transect_id, chunk, doc, psx_path):
             face_count=getattr(Metashape, METASHAPE_DEFAULTS["face_count"]),
             interpolation=getattr(Metashape, METASHAPE_DEFAULTS["interpolation"]),
             vertex_colors=METASHAPE_DEFAULTS["vertex_colors"],
-            subdivide_task=True,  # Split into subtasks for better GPU utilization
+            subdivide_task=SUBDIVIDE_TASK,
             progress=_progress_logger(f"Building mesh for {transect_id}")
         )
 

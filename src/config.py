@@ -152,6 +152,16 @@ PROJECT_NOTES = PARAMS['project'].get('notes', '')
 
 # Metashape processing parameters
 METASHAPE_DEFAULTS = PARAMS['processing']['metashape']['defaults']
+# Whether step 1's buildDepthMaps and buildModel split their work into
+# subtasks (Metashape's fine-level task subdivision). True, the API default
+# and the value step 1 always passed, unless the parameter file sets
+# processing.metashape.defaults.subdivide_task; checked here so a bad value
+# stops the run before step 0 extracts a frame.
+SUBDIVIDE_TASK = (METASHAPE_DEFAULTS or {}).get('subdivide_task', True)
+if not isinstance(SUBDIVIDE_TASK, bool):
+    raise ValueError(
+        f"processing.metashape.defaults.subdivide_task in {YAML_PATH} must be true or false, "
+        f"got {SUBDIVIDE_TASK!r}")
 USE_GPU = PARAMS['processing']['use_gpu']
 MAX_CHUNKS_PER_PSX = PARAMS['processing'].get('max_chunks_per_psx', 4)
 
