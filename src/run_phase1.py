@@ -34,6 +34,7 @@ Usage:
 
 import argparse
 import fcntl
+import importlib
 import json
 import logging
 import os
@@ -212,16 +213,40 @@ def _confirm_proceed(args) -> None:
         sys.exit(0)
 
 
-def _naming3d():
-    """Lazy import of the shared vicarius/_METADATA/3d naming rules (same
-    sys.path convention already used by registry_client.py and videos.py)."""
+# The shared vicarius/_METADATA/3d modules this runner imports itself: the
+# naming rules, and the registry for its clock. Every registry write still
+# goes through registry_client.
+SHARED_LIBRARY_MODULES = ("naming3d", "registry")
+
+
+def _shared_library(name: str):
+    """Lazy import of one module of the shared vicarius/_METADATA/3d library
+    (same sys.path convention already used by registry_client.py and
+    videos.py).
+
+    Parameters:
+        name: one of SHARED_LIBRARY_MODULES.
+
+    Returns:
+        The imported module.
+
+    Raises:
+        ValueError: when `name` is not one of SHARED_LIBRARY_MODULES.
+    """
+    if name not in SHARED_LIBRARY_MODULES:
+        raise ValueError(
+            f"run_phase1 imports only {', '.join(SHARED_LIBRARY_MODULES)} from the shared 3D "
+            f"library, not {name!r}")
     root = os.environ.get("VICARIUS_ROOT", "/mnt/rip/vicarius_drive/vicarius")
     lib_dir = os.path.join(root, "_METADATA", "3d")
     if lib_dir not in sys.path:
         sys.path.insert(0, lib_dir)
-    import naming3d
+    return importlib.import_module(name)
 
-    return naming3d
+
+def _naming3d():
+    """The shared naming rules (naming3d)."""
+    return _shared_library("naming3d")
 
 
 # ---------------------------------------------------------------------------
@@ -1104,6 +1129,32 @@ def _warn_run_not_logged(outcome, exc):
         outcome, type(exc).__name__, exc)
 
 
+def _processing_folder_stamp(sibling_rows, readable_id: str, location: str) -> dict:
+    """The processing_location_verified cell for the folder this run just confirmed, or {}.
+
+    prepare_tcrmp_folder has just made or found `location` on this machine.
+    The stamp goes with the folder the row names: it is refreshed when the
+    row names `location` or no folder yet (the same write fills the
+    location), and left alone when the row's protected processing_location
+    names another folder. The time is registry.now() (naive AST,
+    "YYYY-MM-DD HH:MM:SS"), the clock every registry writer stamps with.
+
+    Parameters:
+        sibling_rows: the transect's registry rows as prepare_tcrmp_folder read them.
+        readable_id: the row being prepared.
+        location: the processing folder just confirmed to exist.
+
+    Returns:
+        {"processing_location_verified": stamp}, or {} when the row is not
+        among sibling_rows or names another folder.
+    """
+    named = next((r.get("processing_location") or "" for r in sibling_rows
+                  if r.get("readable_id") == readable_id), None)
+    if named is None or (named and os.path.normpath(named) != os.path.normpath(location)):
+        return {}
+    return {"processing_location_verified": _shared_library("registry").now()}
+
+
 def prepare_tcrmp_folder(row: dict, run_id=None, params_version=None, params_file=None) -> Path:
     """Ensure the processing folder for a TCRMP registry row exists as a
     SIBLING of its video's folder, has a ready .venv, and has its location
@@ -1176,13 +1227,16 @@ def prepare_tcrmp_folder(row: dict, run_id=None, params_version=None, params_fil
     # protect_operator keeps any value a person or the sync driver already
     # put in an operator cell (processing_location is one): the module fills
     # blanks and otherwise leaves the operator's word alone, which is the
-    # contract STEP2_HANDOFF holds step 2 to as well.
+    # contract STEP2_HANDOFF holds step 2 to as well. The verified stamp is
+    # not an operator cell; it goes with the folder the row names.
+    location = str(project_dir)
     registry_client.update(
         readable_id,
         protect_operator=True,
         processing_folder=project_dir.name,
-        processing_location=str(project_dir),
+        processing_location=location,
         console_log=str(project_dir / "console"),
+        **_processing_folder_stamp(sibling_rows, readable_id, location),
     )
     registry_client.stage(readable_id, 1, "starting")
     record_run_facts(readable_id, run_id, params_version, params_path=params_dst)
