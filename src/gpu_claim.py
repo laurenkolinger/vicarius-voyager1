@@ -1,6 +1,6 @@
 """GPU right-of-way client: ask VICARIUS on port 5090 whether a card is free.
 
-This file is the VICARIUS platform reference implementation for the GPU
+This file is Voyager 1's copy of vicarius_ui_os/gpu_claim_client.py, the GPU
 right-of-way helper (spec docs/superpowers/specs/2026-09-17-gpu-right-of-way-
 design.md, section "The helper (copied into modules)"): a module that starts
 GPU work copies this file verbatim under the name gpu_claim.py and calls
