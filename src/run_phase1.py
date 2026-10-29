@@ -1016,8 +1016,12 @@ def print_manual_instructions(project_dir: Path) -> None:
 
 
 def _print_builtin_manual_instructions(project_dir: Path) -> None:
-    """The checklist text as this runner printed it before the shared YAML
-    existed; the fallback when the shared reader is unavailable."""
+    """Print the checklist text exactly as manual_edit_checklist.yaml renders
+    it; the fallback when the shared reader is unavailable.
+
+    Parameters:
+        project_dir: the processing folder, printed as the PSX file location.
+    """
     banner("PHASE 1 COMPLETE - MANUAL STEP REQUIRED")
     print()
     print("  Before running Phase 2, you must manually straighten and prepare")
@@ -1042,9 +1046,9 @@ def _print_builtin_manual_instructions(project_dir: Path) -> None:
     print()
     print("  3. Save the project and quit Metashape")
     print()
-    print("  When done with all models, continue with the step 2 module for")
-    print("  automatic scaling and export (see STEP2_HANDOFF.md at the")
-    print("  module top level).")
+    print("  When done with all models, finish each transect in Start manual")
+    print("  edit to return it to the Shelf; a driver batch then runs VOYAGER 2")
+    print("  (3D_phase2) on it for the measurements and exports.")
     print()
     print("=" * 60)
 

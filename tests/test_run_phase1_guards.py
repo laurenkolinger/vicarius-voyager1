@@ -1105,11 +1105,11 @@ class Step1FactWriteTests(_StepFactHarness):
 
 
 # ---------------------------------------------------------------------------
-# print_manual_instructions reads the shared checklist; output unchanged
+# print_manual_instructions reads the shared checklist; the built-in copy matches it
 # ---------------------------------------------------------------------------
 
 MANUAL_PROJECT_DIR = Path("/data/MRS_T1_3D")
-PREVIOUS_MANUAL_TEXT = "\n".join([
+MANUAL_TEXT = "\n".join([
     "",
     "=" * 60,
     "  PHASE 1 COMPLETE - MANUAL STEP REQUIRED",
@@ -1137,9 +1137,9 @@ PREVIOUS_MANUAL_TEXT = "\n".join([
     "",
     "  3. Save the project and quit Metashape",
     "",
-    "  When done with all models, continue with the step 2 module for",
-    "  automatic scaling and export (see STEP2_HANDOFF.md at the",
-    "  module top level).",
+    "  When done with all models, finish each transect in Start manual",
+    "  edit to return it to the Shelf; a driver batch then runs VOYAGER 2",
+    "  (3D_phase2) on it for the measurements and exports.",
     "",
     "=" * 60,
 ]) + "\n"
@@ -1332,9 +1332,8 @@ class ParamsSavedAtTests(unittest.TestCase):
 
 
 class ManualInstructionTests(unittest.TestCase):
-    """The printed checklist is byte-identical to the text the runner printed
-    before manual_edit_checklist.yaml existed, whether it comes from the
-    shared reader or from the built-in fallback."""
+    """The printed checklist is byte-identical to MANUAL_TEXT, whether it
+    comes from the shared reader or from the built-in fallback."""
 
     def _capture(self):
         out = io.StringIO()
@@ -1359,15 +1358,15 @@ class ManualInstructionTests(unittest.TestCase):
         self.addCleanup(_restore)
         return mock.patch.object(run_phase1, "MANUAL_EDIT_REPO", Path(empty))
 
-    def test_output_is_byte_identical_to_the_previous_text(self):
-        self.assertEqual(self._capture(), PREVIOUS_MANUAL_TEXT)
+    def test_output_is_byte_identical_to_the_pinned_text(self):
+        self.assertEqual(self._capture(), MANUAL_TEXT)
 
     def test_output_comes_from_the_shared_checklist(self):
         with mock.patch.object(run_phase1, "_checklist_console",
                                wraps=run_phase1._checklist_console) as spy:
             text = self._capture()
         spy.assert_called_once()
-        self.assertEqual(text, PREVIOUS_MANUAL_TEXT)
+        self.assertEqual(text, MANUAL_TEXT)
         self.assertIn("manualedit.checklist", sys.modules)
 
     def test_checklist_path_is_the_clone_file(self):
@@ -1376,14 +1375,14 @@ class ManualInstructionTests(unittest.TestCase):
         self.assertTrue(run_phase1.CHECKLIST_PATH.is_file())
 
     def _assert_fallback(self, text, *fragments):
-        """One note line, then exactly the previous text (which opens with
-        the blank line banner() prints)."""
+        """One note line, then exactly MANUAL_TEXT (which opens with the
+        blank line banner() prints)."""
         note, _, rest = text.partition("\n")
         self.assertIn("built-in", note)
         self.assertIn("could not be read", note)
         for fragment in fragments:
             self.assertIn(fragment, note)
-        self.assertEqual(rest, PREVIOUS_MANUAL_TEXT)
+        self.assertEqual(rest, MANUAL_TEXT)
 
     def test_fallback_when_the_module_cannot_be_imported(self):
         with self._without_manualedit():
@@ -1407,8 +1406,8 @@ class ManualInstructionTests(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             run_phase1._print_builtin_manual_instructions(MANUAL_PROJECT_DIR)
-        self.assertEqual(out.getvalue(), PREVIOUS_MANUAL_TEXT)
-        self.assertEqual(run_phase1._checklist_console(MANUAL_PROJECT_DIR), PREVIOUS_MANUAL_TEXT)
+        self.assertEqual(out.getvalue(), MANUAL_TEXT)
+        self.assertEqual(run_phase1._checklist_console(MANUAL_PROJECT_DIR), MANUAL_TEXT)
 
 
 if __name__ == "__main__":

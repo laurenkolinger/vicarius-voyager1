@@ -5,14 +5,15 @@
 #     under `console:` around every section and step. A step's `console_text`
 #     replaces `text` in the console only, and a section without a
 #     `console_heading` prints its steps at the outer indent with no heading
-#     line. The rendered console form is byte-identical to the checklist the
-#     runner printed before this file existed.
+#     line. The rendered console form is byte-identical to the runner's
+#     built-in copy (run_phase1._print_builtin_manual_instructions), which it
+#     prints when this file or its reader cannot be read.
 #   - the manual edit module (vicarius/modules/manual_edit, manualedit/checklist.py)
 #     renders the checklist popout from `sections[].steps[]`: id, heading,
 #     step, text, hint. The `hint` is the cheat sheet line shown under a step.
 #
 # Keep step ids stable: a manual edit job stores its ticks by step id.
-# Last updated: 2026-09-04 (LO)
+# Last updated: 2026-10-29 (LO)
 
 console:
   banner: "PHASE 1 COMPLETE - MANUAL STEP REQUIRED"
@@ -22,9 +23,9 @@ console:
   location: "PSX file location: {project_dir}/"
   scope: "For each chunk in each PSX file:"
   outro:
-    - "When done with all models, continue with the step 2 module for"
-    - "automatic scaling and export (see STEP2_HANDOFF.md at the"
-    - "module top level)."
+    - "When done with all models, finish each transect in Start manual"
+    - "edit to return it to the Shelf; a driver batch then runs VOYAGER 2"
+    - "(3D_phase2) on it for the measurements and exports."
 
 sections:
   - id: straightening

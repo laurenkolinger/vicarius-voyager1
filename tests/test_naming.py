@@ -1,6 +1,7 @@
 """Tests for naming convention parsing and grouping."""
 
 import sys
+import unittest
 from pathlib import Path
 
 # Add src to path so we can import naming module
@@ -9,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from naming import parse_model_name, strip_proxy, group_multipart, check_unknown_values
 
 
-class TestStripProxy:
+class TestStripProxy(unittest.TestCase):
     def test_strips_proxy_suffix(self):
         assert strip_proxy("TCRMP20240215_3D_FLC_T5_PROXY") == "TCRMP20240215_3D_FLC_T5"
 
@@ -24,7 +25,7 @@ class TestStripProxy:
         assert strip_proxy("TCRMP20240215_3D_FLC_T5_2_PROXY") == "TCRMP20240215_3D_FLC_T5_2"
 
 
-class TestParseModelName:
+class TestParseModelName(unittest.TestCase):
     def test_standard_tcrmp(self):
         result = parse_model_name("TCRMP20240215_3D_FLC_T5")
         assert result is not None
@@ -93,7 +94,7 @@ class TestParseModelName:
         assert result["site"] == "FLC"
 
 
-class TestGroupMultipart:
+class TestGroupMultipart(unittest.TestCase):
     def test_single_files(self):
         names = [
             "TCRMP20240215_3D_FLC_T5.mov",
@@ -155,7 +156,7 @@ class TestGroupMultipart:
         assert "random_file" in groups
 
 
-class TestCheckUnknownValues:
+class TestCheckUnknownValues(unittest.TestCase):
     def test_known_project_types(self):
         names = ["TCRMP20240215_3D_FLC_T5", "RBTEST20240215_3D_BWR_T1"]
         unknowns = check_unknown_values(names)
@@ -170,3 +171,7 @@ class TestCheckUnknownValues:
         names = ["MISC20240215_3D_TST_TRY1"]
         unknowns = check_unknown_values(names)
         assert len(unknowns["project_types"]) == 0
+
+
+if __name__ == "__main__":
+    unittest.main()
