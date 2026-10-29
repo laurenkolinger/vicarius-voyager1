@@ -244,7 +244,7 @@ The API defines `max_neighbors` as the maximum number of neighbour images used f
 
 #### subdivide_task
 
-The API declares `subdivide_task` on `Chunk.buildDepthMaps` and `Chunk.buildModel` as "Enable fine-level task subdivision", default true (Python API 2.2.1, pp. 35 and 36). Step 1 reads `processing.metashape.defaults.subdivide_task` and passes the same value to both calls. Without the key step 1 passes true, the value it always passed, so no existing parameter version builds differently. A value other than `true` or `false` stops the run before step 0 extracts a frame, with a message naming the key and the file. The key exists for the depth-map failure of 2026-09-15 on `GKT_T1_2025_pbl`: the display card ran out of memory across successive depth-map groups while the second card stayed almost empty, and turning subdivision off for that model is the first measurement owed. No run has timed or measured the setting yet.
+The API declares `subdivide_task` on `Chunk.buildDepthMaps` and `Chunk.buildModel` as "Enable fine-level task subdivision", default true (Python API 2.2.2, p. 36). Step 1 reads `processing.metashape.defaults.subdivide_task` and passes the same value to both calls. Without the key step 1 passes true, the value it always passed, so no existing parameter version builds differently. A value other than `true` or `false` stops the run before step 0 extracts a frame, with a message naming the key and the file. The key exists for the depth-map failure of 2026-09-15 on `GKT_T1_2025_pbl`, where the display card ran out of memory across successive depth-map groups while the second card stayed almost empty; no run has yet measured what turning subdivision off does to memory or time.
 
 #### surface_type
 
