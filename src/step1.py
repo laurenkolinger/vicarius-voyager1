@@ -37,6 +37,7 @@ import traceback
 import fcntl
 import shutil
 import socket
+import subprocess
 from config import (
     DIRECTORIES,
     PROJECT_NAME,
@@ -99,6 +100,19 @@ DEPTH_QUALITY = {1: "UltraHigh", 2: "High", 4: "Medium", 8: "Low", 16: "Lowest"}
 # when the process exits, so a paused run frees the GPU + the lock.
 PAUSE_EXIT_CODE = 42
 PAUSE_SENTINEL = ".pause_requested"
+
+# GPU traffic (TODO T20260930-132925): Metashape ignores CUDA_VISIBLE_DEVICES,
+# so the cards a launcher pinned there (card UUIDs or nvidia-smi indexes)
+# become Metashape.app.gpu_mask by matching each enumerated device's
+# pci_bus_id to the card's PCI bus as nvidia-smi reports it.
+CUDA_VISIBLE_DEVICES_ENV = "CUDA_VISIBLE_DEVICES"
+CARD_BUS_QUERY = ("nvidia-smi", "--query-gpu=index,uuid,pci.bus_id", "--format=csv,noheader")
+CARD_BUS_TIMEOUT_S = 10
+CARD_BUS_FIELDS = 3
+# nvidia-smi's pci.bus_id, an optional hex domain then bus:device.function
+# ("00000000:A1:00.0"); the bus is the captured group, read as hex.
+PCI_BUS_ID_PATTERN = re.compile(r"^(?:[0-9A-Fa-f]{4,8}:)?([0-9A-Fa-f]{2}):[0-9A-Fa-f]{2}\.[0-7]$")
+HEX_BASE = 16
 
 
 # --- shared naming/registry library -----------------------------------------
@@ -952,15 +966,120 @@ def enumerate_gpus():
     return gpu_devices
 
 
-def setup_gpu(gpu_devices=None):
+class GpuAssignmentError(RuntimeError):
+    """A card the launcher pinned cannot be found, so Metashape would not stay on it."""
+
+
+def pci_bus_number(bus_id):
     """
-    Configure GPU processing based on available devices.
+    The PCI bus number of one nvidia-smi pci.bus_id.
+
+    Args:
+        bus_id (str): "00000000:A1:00.0"; the domain prefix may be absent.
+
+    Returns:
+        int: the bus, read as hex (161 for the example).
+
+    Raises:
+        ValueError: bus_id is not a string of that shape.
+    """
+    match = PCI_BUS_ID_PATTERN.match(bus_id.strip()) if isinstance(bus_id, str) else None
+    if match is None:
+        raise ValueError(f"{bus_id!r} is not a PCI bus id such as 00000000:A1:00.0")
+    return int(match.group(1), HEX_BASE)
+
+
+def assigned_card_buses(visible, run=None):
+    """
+    The PCI bus number of each card a CUDA_VISIBLE_DEVICES value names.
+
+    Args:
+        visible (str): the variable's value, comma separated card UUIDs
+            ("GPU-...") or nvidia-smi indexes ("1").
+        run: the command runner; None means subprocess.run, read when
+            called so a patched one is honoured. Tests pass a stand-in.
+
+    Returns:
+        list[int]: one bus number per entry, in the variable's order.
+
+    Raises:
+        GpuAssignmentError: nvidia-smi cannot be run or read, or lists no
+            card an entry names.
+    """
+    entries = [entry.strip() for entry in visible.split(",") if entry.strip()]
+    run = run if run is not None else subprocess.run
+    try:
+        done = run(list(CARD_BUS_QUERY), capture_output=True, text=True, timeout=CARD_BUS_TIMEOUT_S, check=False)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise GpuAssignmentError(f"nvidia-smi could not be asked for the cards' PCI bus ({e})") from e
+    if done.returncode != 0:
+        raise GpuAssignmentError(f"nvidia-smi exited {done.returncode} when asked for the cards' PCI bus")
+    bus_of = {}
+    for line in (done.stdout or "").splitlines():
+        fields = [field.strip() for field in line.split(",")]
+        try:
+            if len(fields) != CARD_BUS_FIELDS:
+                raise ValueError("not three fields")
+            bus_of[fields[0]] = bus_of[fields[1]] = pci_bus_number(fields[2])
+        except ValueError as e:
+            raise GpuAssignmentError(f"nvidia-smi printed a card line that does not parse ({e}): "
+                                     f"{line.strip()[:80]!r}") from e
+    missing = [entry for entry in entries if entry not in bus_of]
+    if missing:
+        raise GpuAssignmentError(f"{CUDA_VISIBLE_DEVICES_ENV} names {', '.join(missing)}, "
+                                 f"which nvidia-smi does not list")
+    return [bus_of[entry] for entry in entries]
+
+
+def metashape_gpu_mask(buses, devices):
+    """
+    The Metashape.app.gpu_mask that enables exactly the devices on `buses`.
+
+    Args:
+        buses (list[int]): the PCI bus number of each pinned card.
+        devices (list): Metashape.app.enumGPUDevices(), dicts whose
+            "pci_bus_id" is the device's bus number; any other entry never
+            matches.
+
+    Returns:
+        int: bit i set for device i when its bus is one of `buses`.
+
+    Raises:
+        GpuAssignmentError: a pinned bus matches no device Metashape lists.
+    """
+    mask = 0
+    found = set()
+    for position, device in enumerate(devices):
+        bus = device.get("pci_bus_id") if isinstance(device, dict) else None
+        if isinstance(bus, int) and not isinstance(bus, bool) and bus in buses:
+            mask |= 1 << position
+            found.add(bus)
+    missing = sorted(set(buses) - found)
+    if missing:
+        raise GpuAssignmentError(f"Metashape lists no graphics card on PCI bus {', '.join(map(str, missing))}, "
+                                 f"which {CUDA_VISIBLE_DEVICES_ENV} pins")
+    return mask
+
+
+def setup_gpu(gpu_devices=None, run=None):
+    """
+    Configure GPU processing on the cards this run may use.
+
+    Metashape ignores CUDA_VISIBLE_DEVICES, so when a launcher pinned cards
+    there, only the devices on those cards' PCI buses are enabled
+    (assigned_card_buses, metashape_gpu_mask); with no pin, every device.
 
     Args:
         gpu_devices (list, optional): List of available GPU devices
+        run: the command runner nvidia-smi is asked through; None means
+            subprocess.run (assigned_card_buses).
 
     Returns:
         bool: Whether GPU processing was successfully enabled
+
+    Raises:
+        GpuAssignmentError: a pinned card is not one both nvidia-smi and
+            Metashape list; the mask is then left as it was.
     """
     if not USE_GPU:
         logging.info("GPU processing disabled in config")
@@ -970,23 +1089,24 @@ def setup_gpu(gpu_devices=None):
     if gpu_devices is None:
         gpu_devices = enumerate_gpus()
 
-    if not gpu_devices:
+    pinned = os.environ.get(CUDA_VISIBLE_DEVICES_ENV, "").strip()
+    if pinned:
+        gpu_mask = metashape_gpu_mask(assigned_card_buses(pinned, run), gpu_devices)
+    elif not gpu_devices:
         logging.warning("GPU processing requested but no devices available")
         return False
-
-    # Set GPU mask to enable all available GPUs
-    # Each bit in the mask corresponds to a GPU
-    gpu_mask = 0
-    for i in range(len(gpu_devices)):
-        gpu_mask |= (1 << i)  # Set the corresponding bit
+    else:
+        # Each bit in the mask corresponds to a GPU: every one is enabled.
+        gpu_mask = (1 << len(gpu_devices)) - 1
 
     Metashape.app.gpu_mask = gpu_mask
 
     # Enable GPU for depth maps and mesh generation
     Metashape.app.cpu_enable = False
 
-    logging.info(f"GPU acceleration enabled with mask: {gpu_mask} (binary: {bin(gpu_mask)})")
-    logging.info(f"Using {len(gpu_devices)} GPU device(s)")
+    where = f" on the cards {CUDA_VISIBLE_DEVICES_ENV} pins ({pinned})" if pinned else ""
+    logging.info(f"GPU acceleration enabled with mask: {gpu_mask} (binary: {bin(gpu_mask)}){where}")
+    logging.info(f"Using {bin(gpu_mask).count('1')} of {len(gpu_devices)} GPU device(s)")
 
     return True
 
@@ -1796,6 +1916,14 @@ def main():
     # to a local so it is released on return / exception.
     check_temp_free_space()
     lock_fp = acquire_project_lock("step1")  # noqa: F841 -- holds the flock
+    # A card the launcher pinned must be one Metashape can be held to, or
+    # nothing starts (TODO T20260930-132925).
+    try:
+        setup_gpu()
+    except GpuAssignmentError as e:
+        logging.error(f"Step 1 refused to start: {e}")
+        print(f"ERROR: step 1 refused to start: {e}")
+        sys.exit(1)
 
     tcrmp = bool(PARAMS.get("processing", {}).get("tcrmp", False))
     registry_client.configure(PARAMS)
