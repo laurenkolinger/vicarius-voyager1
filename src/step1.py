@@ -19,9 +19,11 @@ mode). Nothing flips a status row to complete until the save has been
 reopened and verified on disk.
 
 Scale never blocks the run: PASS when at least two bars agree under the
-threshold, MANUAL_NEEDED otherwise, with the mean error recorded in both mm
-and ppm and the timepoint listed at the manual gate. The DEM is built into
-the psx and stays there - step 1 exports no raster.
+threshold, MANUAL_NEEDED otherwise, with the mean error recorded in mm, ppm
+and percent of the bar length (scale_length_m) and the timepoint listed at
+the manual gate. scale_type is written automatic, so a later manual edit
+fix (scale_type manual) can be told apart without opening the notes. The
+DEM is built into the psx and stays there - step 1 exports no raster.
 """
 
 import os
@@ -380,7 +382,7 @@ def scale_threshold_token():
 
 
 def mean_bar_length(model_cfg):
-    """Mean declared scale-bar length in metres: the ppm denominator."""
+    """Mean declared scale-bar length in metres: the ppm and percent denominator."""
     lengths = []
     for bar in model_cfg.get("scale_bars", []) or []:
         try:
@@ -392,28 +394,45 @@ def mean_bar_length(model_cfg):
     return sum(lengths) / len(lengths) if lengths else 0.0
 
 
+# What this module's own scale writes record in the registry's scale_type
+# cell (registry.SCALE_TYPES names the other value, manual, written only by
+# the manual edit module's Confirm). A plain string, not imported from the
+# registry library: registry_client talks to that library through update(),
+# never by importing its constants, so a library that fails to import still
+# lets every other function here run (registry_client's own docstring).
+SCALE_TYPE_AUTOMATIC = "automatic"
+
+
 def registry_scale_fields(status, error_m, bars, bar_length_m=None):
-    """The four registry cells a scaling attempt produces.
+    """The seven registry cells a scaling attempt produces.
 
     SENTINEL_ERROR is a "nothing was measured" marker, not a 999 metre bar,
     so it reaches the registry as blank error cells rather than 999000 mm and
     a nine-digit ppm that would sort and chart as a real reading. The status
     and the bar count are always written: MANUAL_NEEDED with no bars is the
     fact the atlas needs. status.csv keeps the sentinel itself, so the
-    operator still sees what the scaling pass returned.
+    operator still sees what the scaling pass returned. scale_type is always
+    "automatic": this function is this module's own write, never the manual
+    edit module's.
 
     bar_length_m defaults to the mean declared bar length in the loaded
-    parameters (the ppm denominator).
+    parameters (the ppm and percent denominator); scale_length_m and
+    scale_error_pct are blank whenever it is 0 or None, the same as the two
+    other error cells when nothing was measured (T20261104-170127).
     """
     if bar_length_m is None:
         bar_length_m = mean_bar_length(
             PARAMS.get("processing", {}).get("model_processing", {}) or {})
     measured = error_m is not None and float(error_m) < scale_utils.SENTINEL_ERROR
+    has_length = measured and bool(bar_length_m)
     return {
         "scale_status": status,
         "scale_error_mm": round(float(error_m) * 1000, 2) if measured else "",
         "scale_error_ppm": scale_utils.ppm(error_m, bar_length_m) if measured else "",
+        "scale_error_pct": round(float(error_m) / bar_length_m * 100, 3) if has_length else "",
         "scale_bars": bars,
+        "scale_type": SCALE_TYPE_AUTOMATIC,
+        "scale_length_m": round(float(bar_length_m), 4) if has_length else "",
     }
 
 
