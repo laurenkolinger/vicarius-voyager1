@@ -44,7 +44,9 @@ FIGURE_COLUMNS = ("tie_points", "faces_full", "faces_delivery", "texture_pages",
                   "scale_bars", "scale_type", "scale_length_m")
 NEED_WORDS = {"tie_points": "tie points", "depth_maps": "depth maps", "model": "a model",
               "elevation": "an elevation model", "no_depth_maps": "no depth maps left",
-              "delete_depth_maps": "the setting that clears the depth maps"}
+              "delete_depth_maps": "the setting that clears the depth maps",
+              "decimated": "a model already decimated to the delivery size (the texture start skips the decimating "
+                           "stage, and the model's face count does not show it was decimated)"}
 STAGE_WORDS = ("aligning", "filtering", "depth_maps", "mesh", "scaling", "dem", "delete_depth_maps",
                "decimating", "texturing")
 
@@ -169,7 +171,8 @@ def blank_answer(args, started_at):
             "chunk_key": -1, "chunk_index": -1, "start_stage": args.start_stage,
             "gap_fill": {"ran": False, "gained": 0}, "stages_run": [], "failed_stage": "", "figures": {},
             "aligned_cameras": 0, "total_cameras": 0, "report_file": "", "targets_removed": 0,
-            "bars_removed": 0, "by": args.by, "started_at": started_at, "finished_at": ""}
+            "bars_removed": 0, "by": args.by, "started_at": started_at, "finished_at": "",
+            "job": getattr(args, "job", ""), "registry_recorded": False}
 
 
 def sentence(text):
@@ -229,6 +232,25 @@ def holds_of(chunk):
             "model": model is not None,
             "elevation": getattr(chunk, "elevation", None) is not None,
             "texture": bool(model is not None and model.textures)}
+
+
+def model_decimated(chunk, row, products):
+    """rebuild_stages.model_is_decimated for the chunk's model, the registry row's full face count and the factor.
+
+    Returns:
+        True, False, or None when the chunk has no model or a figure cannot be read as a whole number.
+    """
+    import rebuild_stages
+    model = getattr(chunk, "model", None)
+    if model is None:
+        return None
+    try:
+        faces = int(model.statistics().faces)
+        full = int(float(str(row.get("faces_full", "")).strip()))
+        factor = int(products.get("decimation_factor", 10))
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return rebuild_stages.model_is_decimated(faces, full, factor)
 
 
 def is_detected_target(marker):
@@ -330,7 +352,8 @@ def plan_run(args, step1):
     plan.products_cfg = products
     plan.model_cfg = (params.get("processing") or {}).get("model_processing") or {}
     offered = rebuild_stages.offered_start_stages(
-        holds_of(plan.chunk), bool(products.get("build_dem", True)), bool(products.get("delete_depth_maps", True)))
+        holds_of(plan.chunk), bool(products.get("build_dem", True)), bool(products.get("delete_depth_maps", True)),
+        decimated=model_decimated(plan.chunk, plan.row, products))
     mine = [o for o in offered if o["stage"] == args.start_stage][0]
     if not mine["offered"]:
         missing = ", ".join(NEED_WORDS.get(m, m) for m in mine["missing"])
@@ -342,6 +365,7 @@ def plan_run(args, step1):
     if photos < cameras:
         raise Refusal("frames/%s holds %d photos but the chunk has %d cameras." % (args.chunk, photos, cameras))
     plan.run = rebuild_stages.stages_from(args.start_stage)
+    plan.notes = []        # registry notes the stages make; written only after the commit point
     plan.carried = carried_from_row(step1, plan.row, plan.run)
     return plan
 
@@ -529,8 +553,44 @@ def save_and_verify(args, step1, plan, partial):
     verify_position(step1, args, plan)
 
 
+def record_rebuilt_in_registry(client, answer):
+    """Write the rebuilt timepoint's figures, facts and snapshot to the registry from an answer file's fields.
+
+    Used by the script after it has written the answer (the commit point) and by record_answer, so the
+    write made late from the file is the same call. Writing it twice changes no cell the second time.
+
+    Parameters:
+        client: the registry client module (registry_client).
+        answer: an answer dict whose outcome is rebuilt (checked_answer_to_record has passed it).
+    """
+    folder = os.path.dirname(answer["psx"])
+    client.record_rebuild(
+        answer["readable_id"], "rebuilt", by=answer["by"], start_stage=answer["start_stage"], job=answer["job"],
+        figures=answer["figures"], snapshot_folder=folder, report_pdf=answer.get("report_file") or None,
+        params_yaml=os.path.join(folder, PARAMS_FILE))
+
+
+def write_deferred_notes(step1, plan):
+    """Write the registry notes the stages held back (the manual scale note) now that the rebuild is committed.
+
+    A note that cannot be written is reported and does not undo the rebuild: the figures it describes are
+    already in the registry (scale_status shows it too).
+    """
+    for transect_id, text in plan.notes:
+        try:
+            step1.registry_note(transect_id, text)
+        except Exception as exc:
+            print("ERROR: the note for %s could not be written to the registry: %s" % (transect_id, exc), file=sys.stderr)
+
+
 def finish_build(args, step1, plan, answer, facts):
-    """A build that ran to the end: report, save, verify, mark the row complete, record the figures."""
+    """A build that ran to the end: report, save, verify, commit the answer file, then record in the registry.
+
+    The answer file is the commit point. The project is saved and verified first; the answer, holding the
+    figures and registry_recorded false, is then written atomically; only then do the registry's cells,
+    facts and snapshot change. A stop or a kill before the answer exists writes no figure; one after it
+    leaves an answer that record_answer can finish. A registry write that raises is a failed run.
+    """
     label = args.chunk
     export_report(step1, plan.chunk, label, facts)
     save_and_verify(args, step1, plan, partial=False)
@@ -538,13 +598,18 @@ def finish_build(args, step1, plan, answer, facts):
     step1.manifest.append_event(step1.PROJECT_NAME, label, "psx", "updated", args.psx,
                                 details="rebuilt from %s, verified" % args.start_stage)
     figures = figures_of(step1, facts)
-    step1.registry_client.record_rebuild(
-        label, "rebuilt", by=args.by, start_stage=args.start_stage, job=args.job, figures=figures,
-        snapshot_folder=args.folder, report_pdf=facts.get("report_file") or None,
-        params_yaml=os.path.join(args.folder, PARAMS_FILE))
     answer.update(outcome="rebuilt", reason="", figures=figures, stages_run=list(plan.run),
-                  report_file=facts.get("report_file", ""))
+                  report_file=facts.get("report_file", ""), registry_recorded=False, finished_at=now_ast())
     note_cameras(answer, plan.chunk)
+    write_answer(args.answer, answer)                      # the commit point
+    record_rebuilt_in_registry(step1.registry_client, answer)
+    answer["registry_recorded"] = True
+    try:
+        write_answer(args.answer, answer)
+    except OSError as exc:
+        # The registry holds the figures; the answer file still says they are not. record_answer repeats the write.
+        print("ERROR: %s; the registry write is done, and --record-answer on this file marks it" % exc, file=sys.stderr)
+    write_deferred_notes(step1, plan)
     return EXIT_OK
 
 
@@ -580,7 +645,8 @@ def finish_failed(args, step1, plan, answer, tracker, exc, saved_status):
         print("ERROR: the failure of %s could not be recorded in the registry: %s" % (args.chunk, err), file=sys.stderr)
         reason = sentence("%s Also, the failure could not be recorded in the registry: %s" % (reason, err))
     stages = list(plan.run[:plan.run.index(failed_stage)]) if failed_stage else []
-    answer.update(outcome="failed", reason=reason, failed_stage=failed_stage, stages_run=stages)
+    answer.update(outcome="failed", reason=reason, failed_stage=failed_stage, stages_run=stages, figures={},
+                  report_file="", registry_recorded=False)
     return EXIT_FAILED
 
 
@@ -600,7 +666,7 @@ def run_changes(args, step1, plan, answer):
             facts = step1.run_post_alignment_stages(
                 args.chunk, plan.chunk, args.psx, datetime.datetime.now(), plan.products_cfg, plan.model_cfg,
                 start_stage=args.start_stage, carried=plan.carried or None, removable_marker=is_detected_target,
-                stop_after=args.stop_after)
+                stop_after=args.stop_after, deferred_notes=plan.notes)
             return finish_build(args, step1, plan, answer, facts)
         except step1.StopAfterStage as stop:
             return finish_partial_safely(args, step1, plan, answer, stop.stage, tracker, saved_status)
@@ -643,9 +709,93 @@ def run(args, answer):
         lock.close()
 
 
+# --- finishing a registry write from the answer file ------------------------
+
+ANSWER_MAX_BYTES = 1024 * 1024
+
+
+def checked_answer_to_record(path):
+    """Read an answer file and check it is one record_answer may write to the registry from.
+
+    Returns:
+        The answer dict.
+
+    Raises:
+        Refusal: the path is not an absolute regular file, the file is too large or does not read, or the
+            answer is not a protocol 1 answer that rebuilt a timepoint with exactly the registry figures.
+    """
+    import rebuild_stages
+    if not isinstance(path, str) or not os.path.isabs(path) or os.path.islink(path) or not os.path.isfile(path):
+        raise Refusal("The answer file must be an absolute path to a file that exists, not a link.")
+    try:
+        if os.path.getsize(path) > ANSWER_MAX_BYTES:
+            raise Refusal("The answer file %s is larger than %d MB." % (os.path.basename(path), ANSWER_MAX_BYTES // 1048576))
+        with open(path, encoding="utf-8") as fh:
+            answer = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise Refusal("The answer file %s does not read (%s)." % (os.path.basename(path), exc))
+    if not isinstance(answer, dict) or answer.get("protocol") != PROTOCOL or answer.get("outcome") != "rebuilt":
+        raise Refusal("The answer file does not say a timepoint was rebuilt (its outcome is %r), so nothing is "
+                      "written to the registry." % (answer.get("outcome") if isinstance(answer, dict) else None))
+    checks = (("readable_id", READABLE_ID), ("by", INITIALS), ("job", JOB_ID))
+    for key, pattern in checks:
+        value = answer.get(key)
+        if not isinstance(value, str) or not (pattern.fullmatch(value) or (key == "job" and value == "")):
+            raise Refusal("The answer file's %s %r does not read." % (key, str(value)[:60]))
+    psx = answer.get("psx")
+    if not isinstance(psx, str) or not os.path.isabs(psx) or not psx.endswith(".psx"):
+        raise Refusal("The answer file's project %r is not an absolute .psx path." % str(psx)[:100])
+    if answer.get("start_stage") not in rebuild_stages.START_STAGES:
+        raise Refusal("The answer file's start stage %r is not one a rebuild starts at." % str(answer.get("start_stage"))[:40])
+    figures = answer.get("figures")
+    if not isinstance(figures, dict) or sorted(figures) != sorted(FIGURE_COLUMNS):
+        raise Refusal("The answer file's figures are not exactly the registry's %d columns." % len(FIGURE_COLUMNS))
+    return answer
+
+
+def record_answer(path):
+    """Finish the registry write of a rebuilt timepoint from its answer file, then mark the file recorded.
+
+    This is what a caller runs when a rebuild's answer says rebuilt with registry_recorded false (the script
+    stopped between the answer and the registry) and the caller keeps the rebuilt project. It can be run
+    again: the same values change no cell. It needs the registry library only, not Metashape.
+
+    Parameters:
+        path: the absolute path of the answer file.
+
+    Returns:
+        (0, sentence) written; (2, sentence) refused with nothing written; (1, sentence) the registry raised.
+    """
+    import registry_client
+    try:
+        answer = checked_answer_to_record(path)
+        registry_client.configure({"processing": {"tcrmp": True}})
+        if not registry_client.enabled():
+            raise Refusal(registry_client.unavailable_reason() or "The registry library could not be read.")
+    except Refusal as refusal:
+        return EXIT_REFUSED, sentence(refusal)
+    try:
+        record_rebuilt_in_registry(registry_client, answer)
+    except Exception as exc:
+        return EXIT_FAILED, sentence("The registry write for %s failed (%s: %s)" % (answer["readable_id"], type(exc).__name__, exc))
+    answer["registry_recorded"] = True
+    try:
+        write_answer(path, answer)
+    except OSError as exc:
+        return EXIT_FAILED, sentence("The registry was written but the answer file could not be marked: %s" % exc)
+    return EXIT_OK, "The registry now holds the figures of %s." % answer["readable_id"]
+
+
 def main(argv=None):
-    """Run the rebuild; write the answer file; return the exit code (0 rebuilt or partial, 2 refused, 1 failed)."""
+    """Run the rebuild; write the answer file; return the exit code (0 rebuilt or partial, 2 refused, 1 failed).
+
+    `--record-answer <answer file>` instead finishes the registry write of a rebuilt answer (record_answer).
+    """
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--record-answer"]:
+        code, message = record_answer(argv[1] if len(argv) == 2 else "")
+        print(message)
+        return code
     started = now_ast()
     try:
         args = checked_arguments(argv)

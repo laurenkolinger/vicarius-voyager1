@@ -211,6 +211,95 @@ class CopyTests(SmokeBase):
         self.assertTrue(os.path.exists(os.path.join(self.bench, PSX[:-4] + ".files", "lock")))
 
 
+class MetashapeStartTests(SmokeBase):
+    def test_platform_offscreen_sits_straight_after_the_script_name(self):
+        started = []
+
+        class Done(object):
+            def wait(self, timeout=None):
+                return 0
+
+        def popen(command, **kwargs):
+            started.append((command, kwargs["env"]))
+            return Done()
+
+        run = smoke.run_metashape_process("metashape")
+        with mock.patch.object(smoke.subprocess, "Popen", popen):
+            run("read_before", "script.py", ["a.psx", "out.json"], {"X": "1"}, self.work)
+        command = started[0][0]
+        self.assertEqual(command[:5], ["metashape", "-r", "script.py", "-platform", "offscreen"])
+        self.assertEqual(command[5:], ["a.psx", "out.json"])
+
+    def test_the_environment_hides_cards_and_display_and_asks_for_offscreen(self):
+        env = smoke.metashape_env(self.args(), self.work)
+        self.assertEqual((env["CUDA_VISIBLE_DEVICES"], env["QT_QPA_PLATFORM"]), ("", "offscreen"))
+        self.assertNotIn("DISPLAY", env)
+        self.assertTrue(env["XDG_CONFIG_HOME"].startswith(self.work))
+
+    def test_the_tools_own_settings_hold_gpu_mask_0_before_the_rebuild_starts(self):
+        stub = FakeMetashape()
+        self.run_smoke(stub)
+        self.assertEqual([c[0] for c in stub.calls][:2], ["read_before", "rebuild"])
+
+    def test_a_settings_file_without_gpu_mask_0_stops_the_run_before_the_rebuild(self):
+        stub = FakeMetashape()
+        real_call = stub.__call__
+
+        def wipe(label, script, args, env, work):
+            result = real_call(label, script, args, env, work)
+            if label == "read_before":
+                with open(smoke.settings_path(work), "w") as fh:
+                    fh.write("[main]\n")
+            return result
+
+        with self.assertRaises(smoke.SmokeRefusal):
+            smoke.run_smoke(self.args(), self.deps(wipe), self.smoke_root)
+        self.assertNotIn("rebuild", [c[0] for c in stub.calls])
+        self.assertTrue(self.nothing_copied())
+
+
+class BenchWindowSavesTests(SmokeBase):
+    def saving_metashape(self):
+        stub = FakeMetashape()
+        psx = os.path.join(self.bench, PSX)
+
+        def call(label, script, args, env, work):
+            if label == "rebuild":
+                os.utime(psx, ns=(5, 6))        # her open window saved while the tool only read
+            return stub(label, script, args, env, work)
+        return call
+
+    def test_a_bench_project_that_changed_is_reported_apart_from_the_rebuild(self):
+        summary = self.run_smoke(self.saving_metashape())
+        self.assertTrue(summary["bench_changed"])
+        self.assertNotIn("the bench folder is exactly as it was", summary["claims"])
+        self.assertTrue(all(summary["claims"].values()), summary["claims"])
+
+    def test_main_says_run_again_and_does_not_fail_the_rebuild(self):
+        out = __import__("io").StringIO()
+        with mock.patch.object(sys, "stdout", out):
+            code = smoke.main(self.argv(self.work), deps=self.deps(self.saving_metashape()), smoke_root=self.smoke_root)
+        self.assertEqual(code, smoke.EXIT_BENCH_CHANGED)
+        self.assertIn("the bench project changed while the copy was made; run again.", out.getvalue())
+        self.assertNotIn("FAILED", out.getvalue())
+
+    def test_another_change_under_the_bench_still_fails_the_claim(self):
+        stub = FakeMetashape()
+
+        def call(label, script, args, env, work):
+            if label == "rebuild":
+                with open(os.path.join(self.bench, "stray.txt"), "w") as fh:
+                    fh.write("x")
+            return stub(label, script, args, env, work)
+
+        summary = self.run_smoke(call)
+        self.assertFalse(summary["claims"]["the bench folder is exactly as it was"])
+
+    def argv(self, work):
+        return ["--bench-folder", self.bench, "--psx", PSX, "--chunk", CHUNK, "--work", work,
+                "--vicarius-root", self.root, "--live-registry", self.live, "--summary", self.summary]
+
+
 class RunTests(SmokeBase):
     def test_a_good_run_holds_every_claim_and_removes_the_copy(self):
         stub = FakeMetashape()

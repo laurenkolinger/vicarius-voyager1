@@ -222,6 +222,23 @@ class RefusalTests(Base):
         fx = self.fixture("filtering")
         self.assert_refused(fx, fx.argv(**{"--start-stage": "texturing"}))
 
+    def test_a_texturing_start_on_a_model_that_was_not_decimated_is_refused(self):
+        # the row says the full mesh had 1000 faces and the chunk's model has 1000: the decimating stage never ran
+        fx = self.fixture("texturing", row_cells={"faces_full": str(rf.DELIVERY_FACES)})
+        self.assert_refused(fx, None, "decimated")
+        self.assertEqual(fx.project_chunks()[1][2], rf.DELIVERY_FACES)
+
+    def test_a_texturing_start_when_the_face_figures_cannot_say_is_refused(self):
+        for cell in ("", "x", "0"):
+            with self.subTest(faces_full=cell):
+                fx = self.fixture("texturing", row_cells={"faces_full": cell})
+                self.assert_refused(fx)
+
+    def test_a_texturing_start_on_a_decimated_model_is_accepted(self):
+        fx = self.fixture("texturing")            # 1000 faces against a recorded 10000 and a factor of 10
+        code, answer, log = fx.run()
+        self.assertEqual(code, 0, answer)
+
     def test_unknown_start_stages(self):
         fx = self.fixture()
         for bad in ("dem", "matching", "", "FILTERING", "filtering;x"):
@@ -447,6 +464,205 @@ class CpuOnlyTests(Base):
         self.assertEqual(rf.mutating(log), [])
 
 
+class CommitPointTests(Base):
+    """The answer file is the commit point: no figure reaches the registry before it holds the figures."""
+
+    @staticmethod
+    def killed_at_the_registry_write(fx):
+        """Run the script with the process killed as it starts the registry's rebuilt write."""
+        def record(rid, outcome, **kw):
+            if outcome == "rebuilt":
+                raise KeyboardInterrupt
+            fx.log.append(["registry_client.record_rebuild", [rid, outcome], kw])
+
+        with mock.patch.object(fx.step1.registry_client, "record_rebuild", record):
+            try:
+                fx.run()
+            except KeyboardInterrupt:
+                pass
+
+    def read_answer(self, fx):
+        with open(fx.answer, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_the_answer_holds_the_figures_before_the_registry_is_written(self):
+        fx = self.fixture("filtering")
+        seen = []
+
+        def record(rid, outcome, **kw):
+            if outcome == "rebuilt":
+                seen.append(self.read_answer(fx))
+
+        with mock.patch.object(fx.step1.registry_client, "record_rebuild", record):
+            code, answer, log = fx.run()
+        self.assertEqual(code, 0, answer)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["outcome"], "rebuilt")
+        self.assertEqual(sorted(seen[0]["figures"]), sorted(REGISTRY_FIGURES))
+        self.assertIs(seen[0]["registry_recorded"], False)
+        self.assertEqual(seen[0]["job"], "batch_rb_20261112-170000")
+        self.assertIs(answer["registry_recorded"], True)
+
+    def test_a_stop_before_the_answer_is_written_writes_no_figure(self):
+        fx = self.fixture("filtering")
+        with mock.patch("rebuild_timepoint.write_answer", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                fx.run()
+        self.assertFalse(os.path.exists(fx.answer))
+        self.assertEqual([c[1][1] for c in calls(fx.log, "registry_client.record_rebuild")], ["running"])
+
+    def test_a_stop_after_the_answer_and_before_the_registry_leaves_a_repeatable_commit(self):
+        fx = self.fixture("filtering")
+        self.killed_at_the_registry_write(fx)
+        answer = self.read_answer(fx)
+        self.assertEqual((answer["outcome"], answer["registry_recorded"]), ("rebuilt", False))
+        self.assertEqual(sorted(answer["figures"]), sorted(REGISTRY_FIGURES))
+        self.assertEqual([c[1][1] for c in calls(fx.log, "registry_client.record_rebuild")], ["running"])
+        # the caller finishes the write from the answer file, and may do it twice
+        import rebuild_timepoint
+        for _ in range(2):
+            self.assertEqual(rebuild_timepoint.record_answer(fx.answer)[0], 0)
+        recorded = calls(fx.log, "registry_client.record_rebuild")
+        self.assertEqual([c[1][1] for c in recorded], ["running", "rebuilt", "rebuilt"])
+        self.assertEqual(recorded[1][2]["figures"], answer["figures"])
+        self.assertEqual((recorded[1][2]["by"], recorded[1][2]["start_stage"], recorded[1][2]["job"]),
+                         ("LO", "filtering", "batch_rb_20261112-170000"))
+        self.assertEqual(recorded[1][2]["snapshot_folder"], "<project>")
+        self.assertEqual(recorded[1][2]["report_pdf"], answer["report_file"].replace(fx.project, "<project>"))
+        self.assertIs(self.read_answer(fx)["registry_recorded"], True)
+
+    def test_a_registry_that_fails_after_the_answer_makes_the_answer_a_failure_with_no_figures(self):
+        fx = self.fixture("filtering")
+
+        def record(rid, outcome, **kw):
+            if outcome == "rebuilt":
+                raise ValueError("figure outside the columns")
+
+        with mock.patch.object(fx.step1.registry_client, "record_rebuild", record):
+            code, answer, log = fx.run()
+        self.assertEqual(code, 1)
+        on_disk = self.read_answer(fx)
+        self.assertEqual((on_disk["outcome"], on_disk["figures"], on_disk["registry_recorded"]), ("failed", {}, False))
+        self.assertIn("figure outside the columns", on_disk["reason"])
+
+    def test_a_failure_to_mark_the_answer_recorded_keeps_the_rebuild(self):
+        fx = self.fixture("filtering")
+        import rebuild_timepoint
+        real, count = rebuild_timepoint.write_answer, []
+
+        def flaky(path, answer):
+            count.append(1)
+            if len(count) > 1:
+                raise OSError("disk full")
+            return real(path, answer)
+
+        with mock.patch("rebuild_timepoint.write_answer", flaky):
+            code, answer, log = fx.run()
+        self.assertEqual(code, 0)
+        on_disk = self.read_answer(fx)
+        self.assertEqual((on_disk["outcome"], on_disk["registry_recorded"]), ("rebuilt", False))
+        self.assertEqual([c[1][1] for c in calls(log, "registry_client.record_rebuild")], ["running", "rebuilt"])
+        self.assertEqual(rebuild_timepoint.record_answer(fx.answer)[0], 0)
+        self.assertIs(self.read_answer(fx)["registry_recorded"], True)
+
+    def test_a_stopped_after_run_and_a_failed_run_write_no_figure_and_no_commit(self):
+        fx = self.fixture("filtering")
+        code, answer, log = fx.run(fx.argv(**{"--stop-after": "mesh"}))
+        self.assertEqual(answer["outcome"], "partial")
+        self.assertEqual(answer["figures"], {})
+        self.assertIs(answer["registry_recorded"], False)
+        import rebuild_timepoint
+        code, message = rebuild_timepoint.record_answer(fx.answer)
+        self.assertEqual(code, 2)
+        self.assertIn("partial", message)
+        self.assertEqual([c[1][1] for c in calls(fx.log, "registry_client.record_rebuild")], ["running", "partial"])
+
+    def test_record_answer_refuses_an_answer_it_cannot_trust(self):
+        import rebuild_timepoint
+        fx = self.fixture("filtering")
+        fx.run()
+        good = self.read_answer(fx)
+        base = len(calls(fx.log, "registry_client.record_rebuild"))
+
+        def write(answer):
+            with open(fx.answer, "w", encoding="utf-8") as fh:
+                json.dump(answer, fh)
+
+        bad = {
+            "wrong protocol": dict(good, protocol=2),
+            "failed outcome": dict(good, outcome="failed"),
+            "unknown figure": dict(good, figures=dict(good["figures"], extra=1)),
+            "missing figure": dict(good, figures={k: v for k, v in good["figures"].items() if k != "tie_points"}),
+            "bad readable id": dict(good, readable_id="../x"),
+            "bad initials": dict(good, by="l"),
+            "bad stage": dict(good, start_stage="a;b"),
+            "relative psx": dict(good, psx="x.psx"),
+            "psx not a project": dict(good, psx="/etc/passwd"),
+            "bad job": dict(good, job="a b"),
+            "not an object": [1],
+        }
+        for name, answer in bad.items():
+            write(answer)
+            code, message = rebuild_timepoint.record_answer(fx.answer)
+            self.assertEqual(code, 2, name)
+            self.assertTrue(message.endswith("."), name)
+        with open(fx.answer, "w") as fh:
+            fh.write("{not json")
+        self.assertEqual(rebuild_timepoint.record_answer(fx.answer)[0], 2)
+        self.assertEqual(rebuild_timepoint.record_answer(os.path.join(fx.parent, "none.json"))[0], 2)
+        self.assertEqual(rebuild_timepoint.record_answer("relative.json")[0], 2)
+        self.assertEqual(len(calls(fx.log, "registry_client.record_rebuild")), base, "a refusal wrote to the registry")
+
+    def test_record_answer_is_reachable_from_the_command_line_form(self):
+        import rebuild_timepoint
+        fx = self.fixture("filtering")
+        self.killed_at_the_registry_write(fx)
+        self.assertEqual(rebuild_timepoint.main(["--record-answer", fx.answer]), 0)
+        self.assertIs(self.read_answer(fx)["registry_recorded"], True)
+        self.assertEqual(rebuild_timepoint.main(["--record-answer"]), 2)
+
+
+class ScaleNoteTests(Base):
+    """The scale stage's registry note is written only after the commit point of a rebuild."""
+
+    def note_calls(self, log):
+        return [e for e in calls(log, "registry_client.update") if "notes" in e[2]]
+
+    def test_a_failed_rebuild_leaves_no_scale_note(self):
+        fx = self.fixture("filtering")
+        fx.meta.scripts[rf.REBUILT] = standin.ChunkScript(fail_at="scaling")      # scale ends MANUAL_NEEDED
+        with mock.patch.object(fx.step1, "verify_psx_chunk", return_value=False):  # and the run fails later
+            code, answer, log = fx.run()
+        self.assertEqual(code, 1, answer)
+        self.assertEqual(self.note_calls(log), [])
+
+    def test_a_good_rebuild_writes_the_note_after_the_registry_record(self):
+        fx = self.fixture("filtering")
+        fx.meta.scripts[rf.REBUILT] = standin.ChunkScript(fail_at="scaling")
+        code, answer, log = fx.run()
+        self.assertEqual(code, 0, answer)
+        notes = self.note_calls(log)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("MANUAL SCALE NEEDED", notes[0][2]["notes"])
+        names = [e[0] + (":" + e[1][1] if e[0] == "registry_client.record_rebuild" else "") for e in log]
+        self.assertLess(names.index("registry_client.record_rebuild:rebuilt"), log.index(notes[0]))
+
+    def test_a_stopped_rebuild_leaves_no_scale_note(self):
+        fx = self.fixture("filtering")
+        fx.meta.scripts[rf.REBUILT] = standin.ChunkScript(fail_at="scaling")
+        code, answer, log = fx.run(fx.argv(**{"--stop-after": "dem"}))
+        self.assertEqual(answer["outcome"], "partial")
+        self.assertEqual(self.note_calls(log), [])
+
+    def test_a_note_that_cannot_be_written_does_not_fail_a_committed_rebuild(self):
+        fx = self.fixture("filtering")
+        fx.meta.scripts[rf.REBUILT] = standin.ChunkScript(fail_at="scaling")
+        with mock.patch.object(fx.step1, "registry_note", side_effect=OSError("registry busy")):
+            code, answer, log = fx.run()
+        self.assertEqual(code, 0, answer)
+        self.assertEqual(answer["outcome"], "rebuilt")
+
+
 class AnswerFileTests(Base):
     def test_the_answer_has_every_field(self):
         fx = self.fixture("filtering")
@@ -454,7 +670,7 @@ class AnswerFileTests(Base):
         for field in ("protocol", "outcome", "reason", "readable_id", "psx", "chunk_key", "chunk_index",
                       "start_stage", "gap_fill", "stages_run", "failed_stage", "figures", "aligned_cameras",
                       "total_cameras", "report_file", "targets_removed", "bars_removed", "by", "started_at",
-                      "finished_at"):
+                      "finished_at", "job", "registry_recorded"):
             self.assertIn(field, answer)
         self.assertEqual(answer["readable_id"], rf.REBUILT)
         self.assertEqual(answer["by"], "LO")

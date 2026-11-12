@@ -58,6 +58,11 @@ FIGURE_CELLS = ("tie_points", "faces_full", "faces_delivery", "texture_pages", "
                 "psx_file", "step1_status", "manual_edit_status")
 FORBIDDEN_CONSOLE = ("buildDepthMaps", "BuildDepthMaps", "Building depth maps", "Building model", "BuildModel",
                      "buildModel", "Building texture", "BuildTexture", "buildTexture", "Building UV", "buildUV")
+SETTINGS_FILE = ("xdg", "config", "Agisoft", "Metashape Pro.conf")
+SETTINGS_SEED = "[main]\ngpu_mask=0\n"
+GPU_OFF_LINE = "gpu_mask=0"
+BENCH_CHANGED_SENTENCE = "the bench project changed while the copy was made; run again"
+EXIT_BENCH_CHANGED = 3
 COMPARED = ("key", "label", "cameras", "aligned", "faces", "models", "textures", "transform", "region",
             "markers", "scale_bars")
 AST = datetime.timezone(datetime.timedelta(hours=-4))
@@ -325,17 +330,49 @@ def scratch_row(scratch_dir, chunk):
 # --- Metashape ------------------------------------------------------------------
 
 
+def settings_path(work):
+    """The settings file of the Metashape this tool starts, inside its own work folder."""
+    return os.path.join(work, *SETTINGS_FILE)
+
+
+def seed_settings(work):
+    """Write the tool's own Metashape settings with gpu_mask 0, so no start can take a card."""
+    path = settings_path(work)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(SETTINGS_SEED)
+
+
+def check_settings(work):
+    """Refuse unless the tool's own settings file still holds gpu_mask=0 (read again after the first Metashape run).
+
+    Raises:
+        SmokeRefusal: the file is missing, unreadable, or does not hold gpu_mask=0.
+    """
+    path = settings_path(work)
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError as exc:
+        raise SmokeRefusal("The settings file %s cannot be read (%s), so the rebuild is not started." % (path, exc.strerror or exc))
+    if GPU_OFF_LINE not in text:
+        raise SmokeRefusal("%s does not hold %s, so the rebuild is not started." % (path, GPU_OFF_LINE))
+
+
 def metashape_env(args, work):
     """The environment of every Metashape start: no card, no display, its own settings, the scratch registry."""
     env = {k: v for k, v in os.environ.items() if k != "DISPLAY"}
-    env.update(CUDA_VISIBLE_DEVICES="", XDG_CONFIG_HOME=os.path.join(work, "xdg", "config"),
+    env.update(CUDA_VISIBLE_DEVICES="", QT_QPA_PLATFORM="offscreen", XDG_CONFIG_HOME=os.path.join(work, "xdg", "config"),
                XDG_DATA_HOME=os.path.join(work, "xdg", "data"), VICARIUS_ROOT=args.vicarius_root,
                VICARIUS_3D_REGISTRY_ROOT=os.path.join(work, "registry"))
     return env
 
 
 def run_metashape_process(metashape):
-    """A function that runs `metashape -r <script> <args> -platform offscreen` and returns (exit code, console text).
+    """A function that runs `metashape -r <script> -platform offscreen <args>` and returns (exit code, console text).
+
+    Metashape reads its own `-platform offscreen` only straight after the script name; after the script's
+    arguments it would reach the script instead (the Voyager 2 export is started the same way).
 
     The process is started by this tool, waited for, and killed through its own handle if it overruns.
     """
@@ -345,7 +382,7 @@ def run_metashape_process(metashape):
         console = os.path.join(runs, label + ".console.log")
         timeout = REBUILD_TIMEOUT_S if label == "rebuild" else READ_TIMEOUT_S
         with open(console, "w", encoding="utf-8") as out:
-            process = subprocess.Popen([metashape, "-r", script, *map(str, script_args), "-platform", "offscreen"],
+            process = subprocess.Popen([metashape, "-r", script, "-platform", "offscreen", *map(str, script_args)],
                                        env=env, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
             try:
                 code = process.wait(timeout)
@@ -384,9 +421,18 @@ def run_rebuild(deps, args, psx, folder, env, work):
 # --- the claims -----------------------------------------------------------------
 
 
+def bench_project_changed(bench_before, bench_after):
+    """True when the bench project file's size or time differs between two listings (her open window saved)."""
+    return bench_before["psx"] != bench_after["psx"]
+
+
 def verdicts(chunk, before, after, code, console, answer, registry_before, registry_after,
              bench_before, bench_after):
-    """Every claim of the smoke test as {sentence: bool}."""
+    """Every claim of the smoke test as {sentence: bool}.
+
+    The claim that the bench folder is as it was is left out when the bench project itself changed: an open
+    window saving is not something this tool did, and it says nothing about the rebuild.
+    """
     index = next(i for i, c in enumerate(before) if c["label"] == chunk)
     claims = {
         "the script exited 0 and answered partial": code == 0 and bool(answer) and answer.get("outcome") == "partial",
@@ -396,8 +442,9 @@ def verdicts(chunk, before, after, code, console, answer, registry_before, regis
                                              and after[index]["label"] == chunk,
         "the aligned photo count is the one the window saved": after[index]["aligned"] == before[index]["aligned"],
         "the scratch registry gained no figure": registry_before == registry_after,
-        "the bench folder is exactly as it was": bench_before == bench_after,
     }
+    if not bench_project_changed(bench_before, bench_after):
+        claims["the bench folder is exactly as it was"] = bench_before == bench_after
     for i, (b, a) in enumerate(zip(before, after)):
         if i != index:
             claims["chunk %s is equal before and after" % b["label"]] = all(a[f] == b[f] for f in COMPARED)
@@ -439,22 +486,25 @@ def run_smoke(args, deps, smoke_root=SMOKE_ROOT):
                "copy_gb": round(need / GB, 2), "claims": {}, "removed_gb": 0.0}
     bench_before = bench_listing(bench, args.psx, args.chunk)
     os.makedirs(work, exist_ok=True)
-    made = [folder_name, "registry"]
+    made = [folder_name, "registry", "xdg"]
     try:
         scratch = os.path.join(work, "registry")
         seed_registry(args.live_registry, scratch, args.chunk, folder)
         summary["copy_attempts"] = copy_project(bench, args.psx, folder)
         link_frames(bench, folder)
         summary["locks_removed"] = remove_copied_locks(folder, args.psx)
+        seed_settings(work)
         env = metashape_env(args, work)
         psx = os.path.join(folder, args.psx)
         before = read_chunks(deps, "before", psx, env, work)
+        check_settings(work)
         reg_before = scratch_row(scratch, args.chunk)
         code, console, answer = run_rebuild(deps, args, psx, folder, env, work)
         after = read_chunks(deps, "after", psx, env, work)
+        bench_after = bench_listing(bench, args.psx, args.chunk)
+        summary["bench_changed"] = bench_project_changed(bench_before, bench_after)
         summary["claims"] = verdicts(args.chunk, before, after, code, console, answer, reg_before,
-                                     scratch_row(scratch, args.chunk), bench_before,
-                                     bench_listing(bench, args.psx, args.chunk))
+                                     scratch_row(scratch, args.chunk), bench_before, bench_after)
         summary["answer"] = answer
     finally:
         summary["removed_gb"] = round(cleanup(work, folder_name, made), 2)
@@ -484,6 +534,9 @@ def main(argv=None, deps=None, smoke_root=SMOKE_ROOT):
     for sentence, held in sorted(summary["claims"].items()):
         print("%s  %s" % ("held  " if held else "FAILED", sentence))
     print("copy removed: %s (%.1f GB); summary: %s" % (summary["removed_checked"], summary["removed_gb"], args.summary))
+    if summary.get("bench_changed"):
+        print("%s." % BENCH_CHANGED_SENTENCE)
+        return EXIT_BENCH_CHANGED if all(summary["claims"].values()) else 1
     return 0 if summary["claims"] and all(summary["claims"].values()) and summary["removed_checked"] else 1
 
 

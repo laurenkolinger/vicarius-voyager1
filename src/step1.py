@@ -1186,7 +1186,7 @@ def checked_carried_facts(run, carried):
 
 def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products_cfg, model_cfg,
                               start_stage=rebuild_stages.FIRST_STAGE, carried=None,
-                              removable_marker=None, stop_after=None):
+                              removable_marker=None, stop_after=None, deferred_notes=None):
     """
     Run the stages after the photo alignment on a chunk that holds an alignment.
 
@@ -1218,6 +1218,10 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
             careful first pass; the sound stopping points come after the
             depth maps, because a run stopped after tie point filtering and
             started again would filter the points twice)
+        deferred_notes (list): None writes the registry notes the stages make
+            (the manual scale note) as they happen, as an ordinary build does;
+            a list receives the (transect_id, text) pairs instead and writes
+            nothing, so a rebuild can write them once it has committed
 
     Returns:
         dict: the run's facts (timings, scale, counts); raises whatever a
@@ -1393,7 +1397,10 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
                 )
                 logging.warning(message)
                 print_boxed(message)
-                registry_note(transect_id, message)
+                if deferred_notes is None:
+                    registry_note(transect_id, message)
+                else:
+                    deferred_notes.append((transect_id, message))
         else:
             scale_ppm = scale_utils.ppm(scale_error, mean_bar_length(model_cfg))
     else:
