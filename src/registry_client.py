@@ -155,6 +155,31 @@ def manual_edit_rebuild_refusal(status, force):
     return rule(status, force)
 
 
+def record_rebuild(readable_id, outcome, **kwargs):
+    """Record a rebuild of one timepoint through the registry library's one function for it.
+
+    Parameters:
+        readable_id: an existing registry row.
+        outcome: one of registry.REBUILD_OUTCOMES (running, rebuilt, partial, failed, stopped, put_back).
+        **kwargs: by, start_stage, job, figures, reason, snapshot_folder, report_pdf, params_yaml,
+            exactly as registry.record_timepoint_rebuild takes them; the actor is this module's.
+
+    Returns:
+        None outside TCRMP mode; otherwise what the library returns.
+
+    Raises:
+        RuntimeError: the library is an old copy with no record_timepoint_rebuild.
+        KeyError, ValueError: from the library's own validation; nothing is written then.
+    """
+    if not enabled():
+        return None
+    record = getattr(_registry, "record_timepoint_rebuild", None)
+    if not callable(record):
+        raise RuntimeError(f"The registry library at {_library_dir()} has no record_timepoint_rebuild; "
+                           f"update it before rebuilding a timepoint.")
+    return record(readable_id, outcome, ACTOR, **kwargs)
+
+
 def all_rows():
     """Every registry row, the process box ticked or not (None outside TCRMP mode)."""
     if not enabled():

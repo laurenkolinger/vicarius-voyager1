@@ -1136,6 +1136,14 @@ CARRIED_SCALE_FACTS = ("scale_status", "scale_error_m", "scale_bars")
 CARRIED_FACES_FACT = "faces_full"
 
 
+class StopAfterStage(Exception):
+    """A run asked to end after one stage has just ended it; `stage` names it."""
+
+    def __init__(self, stage):
+        Exception.__init__(self, f"stopped after the {stage} stage, as asked")
+        self.stage = stage
+
+
 def carried_facts_needed(run):
     """The names of the facts a run needs from stages it skips.
 
@@ -1178,7 +1186,7 @@ def checked_carried_facts(run, carried):
 
 def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products_cfg, model_cfg,
                               start_stage=rebuild_stages.FIRST_STAGE, carried=None,
-                              removable_marker=None):
+                              removable_marker=None, stop_after=None):
     """
     Run the stages after the photo alignment on a chunk that holds an alignment.
 
@@ -1205,18 +1213,32 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
             remove every marker it does not list, as before; a function lets it
             remove and prune only the markers it accepts, so markers a person
             placed stay
+        stop_after (str): None runs to the end; a stage name ends the run
+            right after that stage by raising StopAfterStage (a rebuild's
+            careful first pass; the sound stopping points come after the
+            depth maps, because a run stopped after tie point filtering and
+            started again would filter the points twice)
 
     Returns:
         dict: the run's facts (timings, scale, counts); raises whatever a
         stage raises, and the caller records the failure.
 
     Raises:
-        ValueError: `start_stage` is not a stage a run may start at, or a fact
-            the skipped stages would have produced is missing from `carried`.
+        ValueError: `start_stage` is not a stage a run may start at, a fact
+            the skipped stages would have produced is missing from `carried`,
+            or `stop_after` is not one of the stages this run runs.
             Raised before any call is made on the chunk.
+        StopAfterStage: the stage named in `stop_after` has just ended.
     """
     run = rebuild_stages.stages_from(start_stage)
     carried = checked_carried_facts(run, carried)
+    if stop_after is not None and stop_after not in run:
+        raise ValueError(f"stop_after {stop_after!r} is not a stage of a run that starts at {start_stage}; "
+                         f"the stages are {', '.join(run)}")
+
+    def stop_if(stage):
+        if stop_after == stage:
+            raise StopAfterStage(stage)
 
     if "filtering" in run:
         # Reset the region
@@ -1292,6 +1314,8 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
 
         chunk.transform.matrix = S * T.inv()  # resulting chunk transformation matrix
 
+    stop_if("filtering")
+
     if "depth_maps" in run:
         # Build depth maps
         logging.info(f"Building depth maps for model {transect_id}")
@@ -1304,6 +1328,8 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
             subdivide_task=SUBDIVIDE_TASK,
             progress=_progress_logger(f"Building depth maps for {transect_id}")
         )
+
+    stop_if("depth_maps")
 
     if "mesh" in run:
         # Build model
@@ -1333,6 +1359,8 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
         # before marker work; the validated flow keeps the cleanup in the chain)
         chunk.model.removeComponents(99)
         logging.info("Removed small disconnected mesh components (fewer than 99 faces)")
+
+    stop_if("mesh")
 
     # Automatic scaling (flow item 5): after the model builds, as in the
     # validated manual KGC T2 workflow. Scale never blocks: MANUAL_NEEDED
@@ -1374,6 +1402,8 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
         scale_bars = carried["scale_bars"]
         scale_ppm = scale_utils.ppm(scale_error, mean_bar_length(model_cfg))
 
+    stop_if("scaling")
+
     # DEM (flow item 6), from the EXISTING Ultra High depth maps, before
     # they are deleted. The DEM stays in the psx: no raster export here,
     # and no orthomosaic (that is built later from this DEM, after the
@@ -1406,6 +1436,8 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
         dem_mm_per_pix = round(chunk.elevation.resolution * 1000, 3)
         notes_bits.append(f"DEM {dem_mm_per_pix:.2f} mm/pix{units_note}")
 
+    stop_if("dem")
+
     # Delete depth maps (flow item 7): ~12 GB per chunk at full res and
     # nothing downstream needs them. Removal attribute per probe_results.
     if "delete_depth_maps" in run and products_cfg.get("delete_depth_maps", True):
@@ -1426,6 +1458,8 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
             logging.info("Depth maps deleted from the chunk")
         else:
             logging.warning("Could not delete depth maps; PSX keeps them")
+
+    stop_if("delete_depth_maps")
 
     if "decimating" in run:
         # Flow items 8 to 10: decimate to the delivery mesh, smooth it,
@@ -1466,6 +1500,8 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
         faces_full = carried["faces_full"]
 
     faces_delivery = chunk.model.statistics().faces
+
+    stop_if("decimating")
 
     # Texture sizing (flow item 10): computed pages at 8192 from mesh
     # area when scaled; fixed pages when the scale needs manual work.
@@ -1537,6 +1573,8 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
             f"buildTexture completed but chunk.model.textures is empty for {transect_id}"
         )
     logging.info(f"Texture built successfully with {len(chunk.model.textures)} texture(s).")
+
+    stop_if("texturing")
 
     end_time = datetime.datetime.now()
     processing_time = (end_time - start_time).total_seconds()

@@ -176,6 +176,51 @@ class StartStageTests(unittest.TestCase):
             self.h.call("mesh", chunk=chunk)
 
 
+class StopAfterTests(unittest.TestCase):
+    """stop_after ends the run right after the named stage, with no later call made."""
+
+    def setUp(self):
+        self.h = Harness()
+        self.addCleanup(self.h.close)
+
+    @staticmethod
+    def cut_before_next_stage(stage):
+        """The golden record from the first call of the whole run to the last call of `stage`."""
+        record = golden_cut("filtering")
+        stages = rebuild_stages.POST_ALIGNMENT_STAGES
+        if stage == stages[-1]:
+            end = next(i for i, e in enumerate(record) if e[0] == "update_tracking"
+                       and e[1][1].get("Status") == BUILD_COMPLETE)
+        else:
+            nxt = stages[stages.index(stage) + 1]
+            end = record.index(["registry_client.stage", [LABEL, 1, nxt], {}])
+        return record[:end]
+
+    def test_the_calls_end_with_the_named_stage_for_every_stage(self):
+        for stage in rebuild_stages.POST_ALIGNMENT_STAGES:
+            with self.subTest(stage=stage):
+                self.h.log.clear()
+                chunk = self.h.meta.make_chunk(LABEL, cameras=CAMERAS, aligned=CAMERAS, **HOLDS["filtering"])
+                with self.assertRaises(self.h.step1.StopAfterStage) as ctx:
+                    self.h.call("filtering", chunk=chunk, stop_after=stage)
+                self.assertEqual(ctx.exception.stage, stage)
+                self.assertEqual(json.loads(json.dumps(self.h.log)), self.cut_before_next_stage(stage))
+
+    def test_a_stop_after_a_stage_before_the_start_or_an_unknown_one_is_refused_before_any_call(self):
+        for start, bad in (("mesh", "filtering"), ("scaling", "depth_maps"), ("texturing", "decimating"),
+                           ("filtering", "matching"), ("filtering", ""), ("filtering", 4), ("filtering", ["dem"])):
+            with self.subTest(start=start, stop_after=bad):
+                with self.assertRaises(ValueError):
+                    self.h.call(start, carried={"scale_status": "PASS", "scale_error_m": 0.0, "scale_bars": 2,
+                                                "faces_full": 1}, stop_after=bad)
+        self.assertEqual(self.h.log, [])
+
+    def test_a_run_without_stop_after_is_the_whole_run(self):
+        recorded, facts = self.h.call("filtering", stop_after=None)
+        self.assertEqual(recorded, golden_cut("filtering"))
+        self.assertEqual(facts["faces_delivery"], DELIVERY_FACES)
+
+
 class HandMarkersSurviveTests(unittest.TestCase):
     def setUp(self):
         self.h = Harness()

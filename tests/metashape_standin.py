@@ -217,7 +217,7 @@ class Scalebar(object):
     """A distance between two markers."""
 
     def __init__(self, start, end):
-        self.point0, self.point1 = _Obj(position=start.position), _Obj(position=end.position)
+        self.point0, self.point1 = start, end
         self.reference = _Obj(distance=None, accuracy=None, enabled=False)
 
 
@@ -362,7 +362,7 @@ class Chunk(object):
 
     def buildDem(self, **kw):
         self._call("buildDem", [], kw)
-        self.elevation = _Obj(resolution=self._script.elevation_resolution)
+        self.elevation = _Obj(kind="elevation", resolution=self._script.elevation_resolution)
 
     def remove(self, items):
         self._call("remove", [[self._describe(i) for i in items]])
@@ -371,12 +371,22 @@ class Chunk(object):
                 self.markers = [m for m in self.markers if m is not item]
             elif item is self.depth_maps:
                 self.depth_maps = None
+            elif item is self.elevation:
+                self.elevation = None
+            elif isinstance(item, Scalebar):
+                self.scalebars = [b for b in self.scalebars if b is not item]
+            elif isinstance(item, Model):
+                self.model = None
 
     @staticmethod
     def _describe(item):
         if isinstance(item, Marker):
             return "marker:" + item.label
-        return "model" if isinstance(item, Model) else "depth_maps"
+        if isinstance(item, Scalebar):
+            return "scalebar:%s-%s" % (item.point0.label, item.point1.label)
+        if isinstance(item, Model):
+            return "model"
+        return getattr(item, "kind", "unknown")
 
     def decimateModel(self, **kw):
         self._call("decimateModel", [], kw)
@@ -401,10 +411,19 @@ class Document(object):
 
     def __init__(self, standin):
         self._standin = standin
-        self.chunks, self.path = [], None
+        self.chunks, self.path, self.read_only = [], None, False
+
+    def adopt(self, chunk):
+        """Attach a chunk made by StandIn.make_chunk to this document, as if it had been added."""
+        object.__setattr__(chunk, "_doc", self)
+        self.chunks.append(chunk)
+        return chunk
 
     def open(self, path, read_only=False, ignore_lock=False):
         self._standin.rec.add("document.open", [path], {"read_only": read_only, "ignore_lock": ignore_lock})
+        if self._standin.open_fails and not read_only:
+            raise RuntimeError("Can't open project: stand-in refuses to open it")
+        self.read_only = bool(read_only or (self._standin.window_holds_project and not ignore_lock))
         try:
             with open(path, encoding="utf-8") as fh:
                 saved = self._standin.disk[json.load(fh)["id"]]
@@ -468,6 +487,8 @@ class StandIn(types.ModuleType):
         self.rec = _Recorder(log)
         self.scripts, self.default_script = {}, ChunkScript()
         self.disk, self._key = {}, 0
+        # A test sets these to make a project that will not open, or that a window holds read only.
+        self.open_fails, self.window_holds_project = False, False
         self.Document = lambda: Document(self)
         self.Matrix, self.Vector = Matrix, Vector
         self.app = _App(self.rec)
@@ -505,7 +526,7 @@ class StandIn(types.ModuleType):
             chunk.model = Model(model_faces, list(range(textures)), (script or self.default_script).area,
                                 self.rec, self.next_chunk_key())
         if elevation_resolution is not None:
-            chunk.elevation = _Obj(resolution=elevation_resolution)
+            chunk.elevation = _Obj(kind="elevation", resolution=elevation_resolution)
         chunk.markers = [Marker(m_label, pos, i + 1) for i, (m_label, pos) in enumerate(markers)]
         chunk.cameras = [Camera("camera%d.jpg" % i) for i in range(cameras)]
         for camera in chunk.cameras[:aligned]:
@@ -572,7 +593,7 @@ def record_side_effects(step1, log, project_dir, standin, registry_rows=None):
 
     patches = {"configure": lambda params: rec.add("registry_client.configure", ["<params>"]), "enabled": lambda: True,
                "stage": recorded("stage"), "update": recorded("update"), "facts": recorded("facts"),
-               "snapshot": recorded("snapshot"), "row": lambda rid: rows.get(rid, {}),
+               "snapshot": recorded("snapshot"), "record_rebuild": recorded("record_rebuild"), "row": lambda rid: rows.get(rid, {}),
                "rows_for": lambda **kw: [], "manual_edit_rebuild_refusal": lambda status, force: ""}
     for name, fn in patches.items():
         stack.enter_context(mock.patch.object(client, name, fn))
