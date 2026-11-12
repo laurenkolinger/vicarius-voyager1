@@ -1,0 +1,2327 @@
+[
+ [
+  "app.enumGPUDevices",
+  [],
+  {}
+ ],
+ [
+  "registry_client.configure",
+  [
+   "<params>"
+  ],
+  {}
+ ],
+ [
+  "document.save",
+  [
+   "<project>/TST_T1_2023_2023.psx"
+  ],
+  {}
+ ],
+ [
+  "document.addChunk",
+  [],
+  {}
+ ],
+ [
+  "registry_client.update",
+  [
+   "TST_T1_2023ann"
+  ],
+  {
+   "console_log": "<project>/console/step1_<time>.log",
+   "step1_started": "<time>",
+   "step1_status": "running"
+  }
+ ],
+ [
+  "app.enumGPUDevices",
+  [],
+  {}
+ ],
+ [
+  "chunk.label=",
+  [
+   "TST_T1_2023ann"
+  ],
+  {}
+ ],
+ [
+  "chunk.addPhotos",
+  [
+   [
+    "<project>/frames/TST_T1_2023ann/frame_000001.jpg",
+    "<project>/frames/TST_T1_2023ann/frame_000002.jpg",
+    "<project>/frames/TST_T1_2023ann/frame_000003.jpg"
+   ]
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2023ann",
+   1,
+   "matching"
+  ],
+  {}
+ ],
+ [
+  "chunk.matchPhotos",
+  [],
+  {
+   "downscale": 1,
+   "filter_stationary_points": true,
+   "generic_preselection": false,
+   "keypoint_limit": 40000,
+   "progress": "<progress>",
+   "reference_preselection": false,
+   "tiepoint_limit": 0
+  }
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2023ann",
+   1,
+   "aligning"
+  ],
+  {}
+ ],
+ [
+  "chunk.alignCameras",
+  [],
+  {
+   "adaptive_fitting": false,
+   "progress": "<progress>"
+  }
+ ],
+ [
+  "fill_alignment_gaps",
+  [
+   "TST_T1_2023ann"
+  ],
+  {}
+ ],
+ [
+  "chunk.resetRegion",
+  [],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2023ann",
+   1,
+   "filtering"
+  ],
+  {}
+ ],
+ [
+  "filter.init",
+  [
+   "TST_T1_2023ann",
+   "TiePoints.Filter.ReconstructionUncertainty"
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   15
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   15
+  ],
+  {}
+ ],
+ [
+  "tie_points.removeSelectedPoints",
+  [],
+  {}
+ ],
+ [
+  "chunk.optimizeCameras",
+  [],
+  {
+   "adaptive_fitting": false,
+   "fit_b1": false,
+   "fit_b2": false,
+   "fit_cx": true,
+   "fit_cy": true,
+   "fit_f": true,
+   "fit_k1": true,
+   "fit_k2": true,
+   "fit_k3": true,
+   "fit_k4": false,
+   "fit_p1": true,
+   "fit_p2": true
+  }
+ ],
+ [
+  "filter.init",
+  [
+   "TST_T1_2023ann",
+   "TiePoints.Filter.ProjectionAccuracy"
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   5
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   5
+  ],
+  {}
+ ],
+ [
+  "tie_points.removeSelectedPoints",
+  [],
+  {}
+ ],
+ [
+  "chunk.optimizeCameras",
+  [],
+  {
+   "adaptive_fitting": false,
+   "fit_b1": false,
+   "fit_b2": false,
+   "fit_cx": true,
+   "fit_cy": true,
+   "fit_f": true,
+   "fit_k1": true,
+   "fit_k2": true,
+   "fit_k3": true,
+   "fit_k4": false,
+   "fit_p1": true,
+   "fit_p2": true
+  }
+ ],
+ [
+  "filter.init",
+  [
+   "TST_T1_2023ann",
+   "TiePoints.Filter.ReprojectionError"
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   0.5
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   0.5
+  ],
+  {}
+ ],
+ [
+  "tie_points.removeSelectedPoints",
+  [],
+  {}
+ ],
+ [
+  "chunk.optimizeCameras",
+  [],
+  {
+   "adaptive_fitting": false,
+   "fit_b1": false,
+   "fit_b2": false,
+   "fit_cx": true,
+   "fit_cy": true,
+   "fit_f": true,
+   "fit_k1": true,
+   "fit_k2": true,
+   "fit_k3": true,
+   "fit_k4": false,
+   "fit_p1": true,
+   "fit_p2": true
+  }
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2023ann",
+   1,
+   "depth_maps"
+  ],
+  {}
+ ],
+ [
+  "chunk.buildDepthMaps",
+  [],
+  {
+   "downscale": 1,
+   "filter_mode": "MildFiltering",
+   "max_neighbors": 16,
+   "progress": "<progress>",
+   "reuse_depth": false,
+   "subdivide_task": true
+  }
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2023ann",
+   1,
+   "mesh"
+  ],
+  {}
+ ],
+ [
+  "chunk.buildModel",
+  [],
+  {
+   "face_count": "HighFaceCount",
+   "interpolation": "EnabledInterpolation",
+   "progress": "<progress>",
+   "source_data": "DepthMapsData",
+   "subdivide_task": true,
+   "surface_type": "Arbitrary",
+   "vertex_colors": false
+  }
+ ],
+ [
+  "model.removeComponents",
+  [
+   99
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2023ann",
+   1,
+   "scaling"
+  ],
+  {}
+ ],
+ [
+  "chunk.detectMarkers",
+  [],
+  {
+   "filter_mask": false,
+   "target_type": "TargetType.CircularTarget20bit",
+   "tolerance": 50
+  }
+ ],
+ [
+  "chunk.remove",
+  [
+   [
+    "marker:target 9"
+   ]
+  ],
+  {}
+ ],
+ [
+  "chunk.addScalebar",
+  [
+   "target 1000",
+   "target 1010"
+  ],
+  {}
+ ],
+ [
+  "chunk.addScalebar",
+  [
+   "target 1020",
+   "target 1030"
+  ],
+  {}
+ ],
+ [
+  "chunk.updateTransform",
+  [],
+  {}
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2023ann",
+   {
+    "Scale": "PASS",
+    "Scale Bars": "2",
+    "Scale Error (m)": "0.000000",
+    "Scale Error (ppm)": "0"
+   }
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2023ann",
+   1,
+   "dem"
+  ],
+  {}
+ ],
+ [
+  "chunk.buildDem",
+  [],
+  {
+   "interpolation": "EnabledInterpolation",
+   "progress": "<progress>",
+   "source_data": "DepthMapsData"
+  }
+ ],
+ [
+  "manifest.append_event",
+  [
+   "VOY1_PIN_3D",
+   "TST_T1_2023ann",
+   "dem",
+   "created",
+   "<project>/TST_T1_2023_2023.psx"
+  ],
+  {
+   "details": "1.200 mm/pix, kept in the project"
+  }
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2023ann",
+   1,
+   "delete_depth_maps"
+  ],
+  {}
+ ],
+ [
+  "chunk.remove",
+  [
+   [
+    "depth_maps"
+   ]
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2023ann",
+   1,
+   "decimating"
+  ],
+  {}
+ ],
+ [
+  "chunk.decimateModel",
+  [],
+  {
+   "apply_to_selection": false,
+   "face_count": 1000,
+   "replace_asset": true
+  }
+ ],
+ [
+  "chunk.smoothModel",
+  [],
+  {
+   "apply_to_selection": false,
+   "fix_borders": true,
+   "preserve_edges": false,
+   "replace_asset": true,
+   "strength": 4
+  }
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2023ann",
+   1,
+   "texturing"
+  ],
+  {}
+ ],
+ [
+  "chunk.buildUV",
+  [],
+  {
+   "mapping_mode": "GenericMapping",
+   "page_count": 1,
+   "progress": "<progress>",
+   "texture_size": 8192
+  }
+ ],
+ [
+  "app.gpu_mask=",
+  [
+   0
+  ],
+  {}
+ ],
+ [
+  "app.cpu_enable=",
+  [
+   true
+  ],
+  {}
+ ],
+ [
+  "chunk.buildTexture",
+  [],
+  {
+   "blending_mode": "MosaicBlending",
+   "fill_holes": true,
+   "ghosting_filter": true,
+   "progress": "<progress>",
+   "texture_size": 8192,
+   "texture_type": "Model.DiffuseMap"
+  }
+ ],
+ [
+  "app.gpu_mask=",
+  [
+   0
+  ],
+  {}
+ ],
+ [
+  "app.cpu_enable=",
+  [
+   true
+  ],
+  {}
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2023ann",
+   {
+    "Aligned cameras": "3",
+    "Notes": "DEM 1.20 mm/pix",
+    "Status": "Step 1 build complete (awaiting save verification)",
+    "Step 1 end time": "<time>",
+    "Step 1 processing time (s)": "<time>",
+    "Step 1 start time": "<time>",
+    "Total cameras": "3"
+   }
+  ],
+  {}
+ ],
+ [
+  "app.update",
+  [],
+  {}
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2023ann",
+   {
+    "PSX file": "<project>/TST_T1_2023_2023.psx"
+   }
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2023ann",
+   1,
+   "report"
+  ],
+  {}
+ ],
+ [
+  "chunk.exportReport",
+  [
+   "<project>/reports/TST_T1_2023ann_step1.pdf"
+  ],
+  {
+   "title": "Model TST_T1_2023ann - Step 1 Report"
+  }
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2023ann",
+   {
+    "Report file": "<project>/reports/TST_T1_2023ann_step1.pdf"
+   }
+  ],
+  {}
+ ],
+ [
+  "manifest.append_event",
+  [
+   "VOY1_PIN_3D",
+   "TST_T1_2023ann",
+   "report",
+   "created",
+   "<project>/reports/TST_T1_2023ann_step1.pdf"
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2023ann",
+   1,
+   "saving"
+  ],
+  {}
+ ],
+ [
+  "app.update",
+  [],
+  {}
+ ],
+ [
+  "document.save",
+  [
+   "<project>/TST_T1_2023_2023.psx"
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2023ann",
+   1,
+   "verifying"
+  ],
+  {}
+ ],
+ [
+  "document.open",
+  [
+   "<project>/TST_T1_2023_2023.psx"
+  ],
+  {
+   "ignore_lock": true,
+   "read_only": true
+  }
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2023ann",
+   {
+    "Status": "Step 1 complete",
+    "Step 1 complete": "True"
+   }
+  ],
+  {}
+ ],
+ [
+  "manifest.append_event",
+  [
+   "VOY1_PIN_3D",
+   "TST_T1_2023ann",
+   "psx",
+   "updated",
+   "<project>/TST_T1_2023_2023.psx"
+  ],
+  {
+   "details": "step1 complete, verified"
+  }
+ ],
+ [
+  "app.update",
+  [],
+  {}
+ ],
+ [
+  "document.save",
+  [
+   "<project>/TST_T1_2023_2023.psx"
+  ],
+  {}
+ ],
+ [
+  "registry_client.update",
+  [
+   "TST_T1_2023ann"
+  ],
+  {
+   "dem_mm_per_pix": 1.2,
+   "faces_delivery": 1000,
+   "faces_full": 10000,
+   "manual_edit_reset": "",
+   "manual_edit_status": "awaiting",
+   "params_summary": "frames=1000 match=High kp=40000 tp=0 sel=RU15/PA5/RE0.5 depth=UltraHigh decim=/10 smooth=4 tex=8192x1 scale_error_threshold=0.009m",
+   "processing_size_gb": 1.5,
+   "psx_file": "<project>/TST_T1_2023_2023.psx",
+   "scale_bars": 2,
+   "scale_error_mm": 0.0,
+   "scale_error_pct": 0.0,
+   "scale_error_ppm": 0,
+   "scale_length_m": 0.75,
+   "scale_status": "PASS",
+   "scale_type": "automatic",
+   "sizes_verified": "<time>",
+   "stage": "done",
+   "step1_finished": "<time>",
+   "step1_seconds": "<time>",
+   "step1_status": "complete",
+   "texture_pages": 1,
+   "tie_points": 190
+  }
+ ],
+ [
+  "registry_client.facts",
+  [
+   "TST_T1_2023ann",
+   "voyager1",
+   {
+    "console_log_step1": "<project>/console/step1_<time>.log",
+    "step1_report": "<project>/reports/TST_T1_2023ann_step1.pdf"
+   }
+  ],
+  {
+   "links": {
+    "console_log_step1": "<project>/console/step1_<time>.log",
+    "step1_report": "<project>/reports/TST_T1_2023ann_step1.pdf"
+   }
+  }
+ ],
+ [
+  "registry_client.snapshot",
+  [
+   "TST_T1_2023ann",
+   "<project>",
+   {
+    "dem_mm_per_pix": 1.2,
+    "faces_delivery": 1000,
+    "faces_full": 10000,
+    "params_summary": "frames=1000 match=High kp=40000 tp=0 sel=RU15/PA5/RE0.5 depth=UltraHigh decim=/10 smooth=4 tex=8192x1 scale_error_threshold=0.009m",
+    "processing_size_gb": 1.5,
+    "psx_file": "<project>/TST_T1_2023_2023.psx",
+    "scale_bars": 2,
+    "scale_error_mm": 0.0,
+    "scale_error_pct": 0.0,
+    "scale_error_ppm": 0,
+    "scale_length_m": 0.75,
+    "scale_status": "PASS",
+    "scale_type": "automatic",
+    "sizes_verified": "<time>",
+    "step1_seconds": "<time>",
+    "texture_pages": 1,
+    "tie_points": 190
+   }
+  ],
+  {
+   "params_yaml": "<project>/analysis_params.yaml",
+   "report_pdf": "<project>/reports/TST_T1_2023ann_step1.pdf"
+  }
+ ],
+ [
+  "document.open",
+  [
+   "<project>/TST_T1_2023_2023.psx"
+  ],
+  {
+   "ignore_lock": true,
+   "read_only": true
+  }
+ ],
+ [
+  "document.open",
+  [
+   "<project>/TST_T1_2023_2023.psx"
+  ],
+  {
+   "ignore_lock": true,
+   "read_only": false
+  }
+ ],
+ [
+  "document.addChunk",
+  [],
+  {}
+ ],
+ [
+  "registry_client.update",
+  [
+   "TST_T1_2024ann"
+  ],
+  {
+   "console_log": "<project>/console/step1_<time>.log",
+   "step1_started": "<time>",
+   "step1_status": "running"
+  }
+ ],
+ [
+  "app.enumGPUDevices",
+  [],
+  {}
+ ],
+ [
+  "chunk.label=",
+  [
+   "TST_T1_2024ann"
+  ],
+  {}
+ ],
+ [
+  "chunk.addPhotos",
+  [
+   [
+    "<project>/frames/TST_T1_2024ann/frame_000001.jpg",
+    "<project>/frames/TST_T1_2024ann/frame_000002.jpg",
+    "<project>/frames/TST_T1_2024ann/frame_000003.jpg"
+   ]
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2024ann",
+   1,
+   "matching"
+  ],
+  {}
+ ],
+ [
+  "chunk.matchPhotos",
+  [],
+  {
+   "downscale": 1,
+   "filter_stationary_points": true,
+   "generic_preselection": false,
+   "keypoint_limit": 40000,
+   "progress": "<progress>",
+   "reference_preselection": false,
+   "tiepoint_limit": 0
+  }
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2024ann",
+   1,
+   "aligning"
+  ],
+  {}
+ ],
+ [
+  "chunk.alignCameras",
+  [],
+  {
+   "adaptive_fitting": false,
+   "progress": "<progress>"
+  }
+ ],
+ [
+  "fill_alignment_gaps",
+  [
+   "TST_T1_2024ann"
+  ],
+  {}
+ ],
+ [
+  "chunk.resetRegion",
+  [],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2024ann",
+   1,
+   "filtering"
+  ],
+  {}
+ ],
+ [
+  "filter.init",
+  [
+   "TST_T1_2024ann",
+   "TiePoints.Filter.ReconstructionUncertainty"
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   15
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   15
+  ],
+  {}
+ ],
+ [
+  "tie_points.removeSelectedPoints",
+  [],
+  {}
+ ],
+ [
+  "chunk.optimizeCameras",
+  [],
+  {
+   "adaptive_fitting": false,
+   "fit_b1": false,
+   "fit_b2": false,
+   "fit_cx": true,
+   "fit_cy": true,
+   "fit_f": true,
+   "fit_k1": true,
+   "fit_k2": true,
+   "fit_k3": true,
+   "fit_k4": false,
+   "fit_p1": true,
+   "fit_p2": true
+  }
+ ],
+ [
+  "filter.init",
+  [
+   "TST_T1_2024ann",
+   "TiePoints.Filter.ProjectionAccuracy"
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   5
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   5
+  ],
+  {}
+ ],
+ [
+  "tie_points.removeSelectedPoints",
+  [],
+  {}
+ ],
+ [
+  "chunk.optimizeCameras",
+  [],
+  {
+   "adaptive_fitting": false,
+   "fit_b1": false,
+   "fit_b2": false,
+   "fit_cx": true,
+   "fit_cy": true,
+   "fit_f": true,
+   "fit_k1": true,
+   "fit_k2": true,
+   "fit_k3": true,
+   "fit_k4": false,
+   "fit_p1": true,
+   "fit_p2": true
+  }
+ ],
+ [
+  "filter.init",
+  [
+   "TST_T1_2024ann",
+   "TiePoints.Filter.ReprojectionError"
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   0.5
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   0.5
+  ],
+  {}
+ ],
+ [
+  "tie_points.removeSelectedPoints",
+  [],
+  {}
+ ],
+ [
+  "chunk.optimizeCameras",
+  [],
+  {
+   "adaptive_fitting": false,
+   "fit_b1": false,
+   "fit_b2": false,
+   "fit_cx": true,
+   "fit_cy": true,
+   "fit_f": true,
+   "fit_k1": true,
+   "fit_k2": true,
+   "fit_k3": true,
+   "fit_k4": false,
+   "fit_p1": true,
+   "fit_p2": true
+  }
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2024ann",
+   1,
+   "depth_maps"
+  ],
+  {}
+ ],
+ [
+  "chunk.buildDepthMaps",
+  [],
+  {
+   "downscale": 1,
+   "filter_mode": "MildFiltering",
+   "max_neighbors": 16,
+   "progress": "<progress>",
+   "reuse_depth": false,
+   "subdivide_task": true
+  }
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2024ann",
+   1,
+   "mesh"
+  ],
+  {}
+ ],
+ [
+  "chunk.buildModel",
+  [],
+  {
+   "face_count": "HighFaceCount",
+   "interpolation": "EnabledInterpolation",
+   "progress": "<progress>",
+   "source_data": "DepthMapsData",
+   "subdivide_task": true,
+   "surface_type": "Arbitrary",
+   "vertex_colors": false
+  }
+ ],
+ [
+  "model.removeComponents",
+  [
+   99
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2024ann",
+   1,
+   "scaling"
+  ],
+  {}
+ ],
+ [
+  "chunk.detectMarkers",
+  [],
+  {
+   "filter_mask": false,
+   "target_type": "TargetType.CircularTarget20bit",
+   "tolerance": 50
+  }
+ ],
+ [
+  "chunk.remove",
+  [
+   [
+    "marker:target 9"
+   ]
+  ],
+  {}
+ ],
+ [
+  "chunk.addScalebar",
+  [
+   "target 1000",
+   "target 1010"
+  ],
+  {}
+ ],
+ [
+  "chunk.addScalebar",
+  [
+   "target 1020",
+   "target 1030"
+  ],
+  {}
+ ],
+ [
+  "chunk.updateTransform",
+  [],
+  {}
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2024ann",
+   {
+    "Scale": "PASS",
+    "Scale Bars": "2",
+    "Scale Error (m)": "0.000000",
+    "Scale Error (ppm)": "0"
+   }
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2024ann",
+   1,
+   "dem"
+  ],
+  {}
+ ],
+ [
+  "chunk.buildDem",
+  [],
+  {
+   "interpolation": "EnabledInterpolation",
+   "progress": "<progress>",
+   "source_data": "DepthMapsData"
+  }
+ ],
+ [
+  "manifest.append_event",
+  [
+   "VOY1_PIN_3D",
+   "TST_T1_2024ann",
+   "dem",
+   "created",
+   "<project>/TST_T1_2023_2023.psx"
+  ],
+  {
+   "details": "1.200 mm/pix, kept in the project"
+  }
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2024ann",
+   1,
+   "delete_depth_maps"
+  ],
+  {}
+ ],
+ [
+  "chunk.remove",
+  [
+   [
+    "depth_maps"
+   ]
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2024ann",
+   1,
+   "decimating"
+  ],
+  {}
+ ],
+ [
+  "chunk.decimateModel",
+  [],
+  {
+   "apply_to_selection": false,
+   "face_count": 1000,
+   "replace_asset": true
+  }
+ ],
+ [
+  "chunk.smoothModel",
+  [],
+  {
+   "apply_to_selection": false,
+   "fix_borders": true,
+   "preserve_edges": false,
+   "replace_asset": true,
+   "strength": 4
+  }
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2024ann",
+   1,
+   "texturing"
+  ],
+  {}
+ ],
+ [
+  "chunk.buildUV",
+  [],
+  {
+   "mapping_mode": "GenericMapping",
+   "page_count": 1,
+   "progress": "<progress>",
+   "texture_size": 8192
+  }
+ ],
+ [
+  "app.gpu_mask=",
+  [
+   0
+  ],
+  {}
+ ],
+ [
+  "app.cpu_enable=",
+  [
+   true
+  ],
+  {}
+ ],
+ [
+  "chunk.buildTexture",
+  [],
+  {
+   "blending_mode": "MosaicBlending",
+   "fill_holes": true,
+   "ghosting_filter": true,
+   "progress": "<progress>",
+   "texture_size": 8192,
+   "texture_type": "Model.DiffuseMap"
+  }
+ ],
+ [
+  "app.gpu_mask=",
+  [
+   0
+  ],
+  {}
+ ],
+ [
+  "app.cpu_enable=",
+  [
+   true
+  ],
+  {}
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2024ann",
+   {
+    "Aligned cameras": "3",
+    "Notes": "DEM 1.20 mm/pix",
+    "Status": "Step 1 build complete (awaiting save verification)",
+    "Step 1 end time": "<time>",
+    "Step 1 processing time (s)": "<time>",
+    "Step 1 start time": "<time>",
+    "Total cameras": "3"
+   }
+  ],
+  {}
+ ],
+ [
+  "app.update",
+  [],
+  {}
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2024ann",
+   {
+    "PSX file": "<project>/TST_T1_2023_2023.psx"
+   }
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2024ann",
+   1,
+   "report"
+  ],
+  {}
+ ],
+ [
+  "chunk.exportReport",
+  [
+   "<project>/reports/TST_T1_2024ann_step1.pdf"
+  ],
+  {
+   "title": "Model TST_T1_2024ann - Step 1 Report"
+  }
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2024ann",
+   {
+    "Report file": "<project>/reports/TST_T1_2024ann_step1.pdf"
+   }
+  ],
+  {}
+ ],
+ [
+  "manifest.append_event",
+  [
+   "VOY1_PIN_3D",
+   "TST_T1_2024ann",
+   "report",
+   "created",
+   "<project>/reports/TST_T1_2024ann_step1.pdf"
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2024ann",
+   1,
+   "saving"
+  ],
+  {}
+ ],
+ [
+  "app.update",
+  [],
+  {}
+ ],
+ [
+  "document.save",
+  [
+   "<project>/TST_T1_2023_2023.psx"
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2024ann",
+   1,
+   "verifying"
+  ],
+  {}
+ ],
+ [
+  "document.open",
+  [
+   "<project>/TST_T1_2023_2023.psx"
+  ],
+  {
+   "ignore_lock": true,
+   "read_only": true
+  }
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2024ann",
+   {
+    "Status": "Step 1 complete",
+    "Step 1 complete": "True"
+   }
+  ],
+  {}
+ ],
+ [
+  "manifest.append_event",
+  [
+   "VOY1_PIN_3D",
+   "TST_T1_2024ann",
+   "psx",
+   "updated",
+   "<project>/TST_T1_2023_2023.psx"
+  ],
+  {
+   "details": "step1 complete, verified"
+  }
+ ],
+ [
+  "app.update",
+  [],
+  {}
+ ],
+ [
+  "document.save",
+  [
+   "<project>/TST_T1_2023_2023.psx"
+  ],
+  {}
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2023ann",
+   {
+    "PSX file": "<project>/TST_T1_2023_2024.psx"
+   }
+  ],
+  {}
+ ],
+ [
+  "registry_client.update",
+  [
+   "TST_T1_2023ann"
+  ],
+  {
+   "psx_file": "<project>/TST_T1_2023_2024.psx"
+  }
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2024ann",
+   {
+    "PSX file": "<project>/TST_T1_2023_2024.psx"
+   }
+  ],
+  {}
+ ],
+ [
+  "registry_client.update",
+  [
+   "TST_T1_2024ann"
+  ],
+  {
+   "psx_file": "<project>/TST_T1_2023_2024.psx"
+  }
+ ],
+ [
+  "manifest.append_event",
+  [
+   "VOY1_PIN_3D",
+   "TST_T1_2023ann, TST_T1_2024ann",
+   "psx",
+   "renamed",
+   "<project>/TST_T1_2023_2024.psx"
+  ],
+  {
+   "details": "was TST_T1_2023_2023.psx"
+  }
+ ],
+ [
+  "registry_client.update",
+  [
+   "TST_T1_2024ann"
+  ],
+  {
+   "dem_mm_per_pix": 1.2,
+   "faces_delivery": 1000,
+   "faces_full": 10000,
+   "manual_edit_reset": "",
+   "manual_edit_status": "awaiting",
+   "params_summary": "frames=1000 match=High kp=40000 tp=0 sel=RU15/PA5/RE0.5 depth=UltraHigh decim=/10 smooth=4 tex=8192x1 scale_error_threshold=0.009m",
+   "processing_size_gb": 1.5,
+   "psx_file": "<project>/TST_T1_2023_2024.psx",
+   "scale_bars": 2,
+   "scale_error_mm": 0.0,
+   "scale_error_pct": 0.0,
+   "scale_error_ppm": 0,
+   "scale_length_m": 0.75,
+   "scale_status": "PASS",
+   "scale_type": "automatic",
+   "sizes_verified": "<time>",
+   "stage": "done",
+   "step1_finished": "<time>",
+   "step1_seconds": "<time>",
+   "step1_status": "complete",
+   "texture_pages": 1,
+   "tie_points": 190
+  }
+ ],
+ [
+  "registry_client.facts",
+  [
+   "TST_T1_2024ann",
+   "voyager1",
+   {
+    "console_log_step1": "<project>/console/step1_<time>.log",
+    "step1_report": "<project>/reports/TST_T1_2024ann_step1.pdf"
+   }
+  ],
+  {
+   "links": {
+    "console_log_step1": "<project>/console/step1_<time>.log",
+    "step1_report": "<project>/reports/TST_T1_2024ann_step1.pdf"
+   }
+  }
+ ],
+ [
+  "registry_client.snapshot",
+  [
+   "TST_T1_2024ann",
+   "<project>",
+   {
+    "dem_mm_per_pix": 1.2,
+    "faces_delivery": 1000,
+    "faces_full": 10000,
+    "params_summary": "frames=1000 match=High kp=40000 tp=0 sel=RU15/PA5/RE0.5 depth=UltraHigh decim=/10 smooth=4 tex=8192x1 scale_error_threshold=0.009m",
+    "processing_size_gb": 1.5,
+    "psx_file": "<project>/TST_T1_2023_2024.psx",
+    "scale_bars": 2,
+    "scale_error_mm": 0.0,
+    "scale_error_pct": 0.0,
+    "scale_error_ppm": 0,
+    "scale_length_m": 0.75,
+    "scale_status": "PASS",
+    "scale_type": "automatic",
+    "sizes_verified": "<time>",
+    "step1_seconds": "<time>",
+    "texture_pages": 1,
+    "tie_points": 190
+   }
+  ],
+  {
+   "params_yaml": "<project>/analysis_params.yaml",
+   "report_pdf": "<project>/reports/TST_T1_2024ann_step1.pdf"
+  }
+ ],
+ [
+  "document.open",
+  [
+   "<project>/TST_T1_2023_2024.psx"
+  ],
+  {
+   "ignore_lock": true,
+   "read_only": true
+  }
+ ],
+ [
+  "document.open",
+  [
+   "<project>/TST_T1_2023_2024.psx"
+  ],
+  {
+   "ignore_lock": true,
+   "read_only": false
+  }
+ ],
+ [
+  "document.addChunk",
+  [],
+  {}
+ ],
+ [
+  "registry_client.update",
+  [
+   "TST_T1_2025ann"
+  ],
+  {
+   "console_log": "<project>/console/step1_<time>.log",
+   "step1_started": "<time>",
+   "step1_status": "running"
+  }
+ ],
+ [
+  "app.enumGPUDevices",
+  [],
+  {}
+ ],
+ [
+  "chunk.label=",
+  [
+   "TST_T1_2025ann"
+  ],
+  {}
+ ],
+ [
+  "chunk.addPhotos",
+  [
+   [
+    "<project>/frames/TST_T1_2025ann/frame_000001.jpg",
+    "<project>/frames/TST_T1_2025ann/frame_000002.jpg",
+    "<project>/frames/TST_T1_2025ann/frame_000003.jpg"
+   ]
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2025ann",
+   1,
+   "matching"
+  ],
+  {}
+ ],
+ [
+  "chunk.matchPhotos",
+  [],
+  {
+   "downscale": 1,
+   "filter_stationary_points": true,
+   "generic_preselection": false,
+   "keypoint_limit": 40000,
+   "progress": "<progress>",
+   "reference_preselection": false,
+   "tiepoint_limit": 0
+  }
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2025ann",
+   1,
+   "aligning"
+  ],
+  {}
+ ],
+ [
+  "chunk.alignCameras",
+  [],
+  {
+   "adaptive_fitting": false,
+   "progress": "<progress>"
+  }
+ ],
+ [
+  "fill_alignment_gaps",
+  [
+   "TST_T1_2025ann"
+  ],
+  {}
+ ],
+ [
+  "chunk.resetRegion",
+  [],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2025ann",
+   1,
+   "filtering"
+  ],
+  {}
+ ],
+ [
+  "filter.init",
+  [
+   "TST_T1_2025ann",
+   "TiePoints.Filter.ReconstructionUncertainty"
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   15
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   15
+  ],
+  {}
+ ],
+ [
+  "tie_points.removeSelectedPoints",
+  [],
+  {}
+ ],
+ [
+  "chunk.optimizeCameras",
+  [],
+  {
+   "adaptive_fitting": false,
+   "fit_b1": false,
+   "fit_b2": false,
+   "fit_cx": true,
+   "fit_cy": true,
+   "fit_f": true,
+   "fit_k1": true,
+   "fit_k2": true,
+   "fit_k3": true,
+   "fit_k4": false,
+   "fit_p1": true,
+   "fit_p2": true
+  }
+ ],
+ [
+  "filter.init",
+  [
+   "TST_T1_2025ann",
+   "TiePoints.Filter.ProjectionAccuracy"
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   5
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   5
+  ],
+  {}
+ ],
+ [
+  "tie_points.removeSelectedPoints",
+  [],
+  {}
+ ],
+ [
+  "chunk.optimizeCameras",
+  [],
+  {
+   "adaptive_fitting": false,
+   "fit_b1": false,
+   "fit_b2": false,
+   "fit_cx": true,
+   "fit_cy": true,
+   "fit_f": true,
+   "fit_k1": true,
+   "fit_k2": true,
+   "fit_k3": true,
+   "fit_k4": false,
+   "fit_p1": true,
+   "fit_p2": true
+  }
+ ],
+ [
+  "filter.init",
+  [
+   "TST_T1_2025ann",
+   "TiePoints.Filter.ReprojectionError"
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   0.5
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   0.5
+  ],
+  {}
+ ],
+ [
+  "tie_points.removeSelectedPoints",
+  [],
+  {}
+ ],
+ [
+  "chunk.optimizeCameras",
+  [],
+  {
+   "adaptive_fitting": false,
+   "fit_b1": false,
+   "fit_b2": false,
+   "fit_cx": true,
+   "fit_cy": true,
+   "fit_f": true,
+   "fit_k1": true,
+   "fit_k2": true,
+   "fit_k3": true,
+   "fit_k4": false,
+   "fit_p1": true,
+   "fit_p2": true
+  }
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2025ann",
+   1,
+   "depth_maps"
+  ],
+  {}
+ ],
+ [
+  "chunk.buildDepthMaps",
+  [],
+  {
+   "downscale": 1,
+   "filter_mode": "MildFiltering",
+   "max_neighbors": 16,
+   "progress": "<progress>",
+   "reuse_depth": false,
+   "subdivide_task": true
+  }
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2025ann",
+   1,
+   "mesh"
+  ],
+  {}
+ ],
+ [
+  "chunk.buildModel",
+  [],
+  {
+   "face_count": "HighFaceCount",
+   "interpolation": "EnabledInterpolation",
+   "progress": "<progress>",
+   "source_data": "DepthMapsData",
+   "subdivide_task": true,
+   "surface_type": "Arbitrary",
+   "vertex_colors": false
+  }
+ ],
+ [
+  "model.removeComponents",
+  [
+   99
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2025ann",
+   1,
+   "scaling"
+  ],
+  {}
+ ],
+ [
+  "chunk.detectMarkers",
+  [],
+  {
+   "filter_mask": false,
+   "target_type": "TargetType.CircularTarget20bit",
+   "tolerance": 50
+  }
+ ],
+ [
+  "chunk.remove",
+  [
+   [
+    "marker:target 9"
+   ]
+  ],
+  {}
+ ],
+ [
+  "chunk.addScalebar",
+  [
+   "target 1000",
+   "target 1010"
+  ],
+  {}
+ ],
+ [
+  "chunk.addScalebar",
+  [
+   "target 1020",
+   "target 1030"
+  ],
+  {}
+ ],
+ [
+  "chunk.updateTransform",
+  [],
+  {}
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2025ann",
+   {
+    "Scale": "PASS",
+    "Scale Bars": "2",
+    "Scale Error (m)": "0.000000",
+    "Scale Error (ppm)": "0"
+   }
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2025ann",
+   1,
+   "dem"
+  ],
+  {}
+ ],
+ [
+  "chunk.buildDem",
+  [],
+  {
+   "interpolation": "EnabledInterpolation",
+   "progress": "<progress>",
+   "source_data": "DepthMapsData"
+  }
+ ],
+ [
+  "manifest.append_event",
+  [
+   "VOY1_PIN_3D",
+   "TST_T1_2025ann",
+   "dem",
+   "created",
+   "<project>/TST_T1_2023_2024.psx"
+  ],
+  {
+   "details": "1.200 mm/pix, kept in the project"
+  }
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2025ann",
+   1,
+   "delete_depth_maps"
+  ],
+  {}
+ ],
+ [
+  "chunk.remove",
+  [
+   [
+    "depth_maps"
+   ]
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2025ann",
+   1,
+   "decimating"
+  ],
+  {}
+ ],
+ [
+  "chunk.decimateModel",
+  [],
+  {
+   "apply_to_selection": false,
+   "face_count": 1000,
+   "replace_asset": true
+  }
+ ],
+ [
+  "chunk.smoothModel",
+  [],
+  {
+   "apply_to_selection": false,
+   "fix_borders": true,
+   "preserve_edges": false,
+   "replace_asset": true,
+   "strength": 4
+  }
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2025ann",
+   1,
+   "texturing"
+  ],
+  {}
+ ],
+ [
+  "chunk.buildUV",
+  [],
+  {
+   "mapping_mode": "GenericMapping",
+   "page_count": 1,
+   "progress": "<progress>",
+   "texture_size": 8192
+  }
+ ],
+ [
+  "app.gpu_mask=",
+  [
+   0
+  ],
+  {}
+ ],
+ [
+  "app.cpu_enable=",
+  [
+   true
+  ],
+  {}
+ ],
+ [
+  "chunk.buildTexture",
+  [],
+  {
+   "blending_mode": "MosaicBlending",
+   "fill_holes": true,
+   "ghosting_filter": true,
+   "progress": "<progress>",
+   "texture_size": 8192,
+   "texture_type": "Model.DiffuseMap"
+  }
+ ],
+ [
+  "app.gpu_mask=",
+  [
+   0
+  ],
+  {}
+ ],
+ [
+  "app.cpu_enable=",
+  [
+   true
+  ],
+  {}
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2025ann",
+   {
+    "Aligned cameras": "3",
+    "Notes": "DEM 1.20 mm/pix",
+    "Status": "Step 1 build complete (awaiting save verification)",
+    "Step 1 end time": "<time>",
+    "Step 1 processing time (s)": "<time>",
+    "Step 1 start time": "<time>",
+    "Total cameras": "3"
+   }
+  ],
+  {}
+ ],
+ [
+  "app.update",
+  [],
+  {}
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2025ann",
+   {
+    "PSX file": "<project>/TST_T1_2023_2024.psx"
+   }
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2025ann",
+   1,
+   "report"
+  ],
+  {}
+ ],
+ [
+  "chunk.exportReport",
+  [
+   "<project>/reports/TST_T1_2025ann_step1.pdf"
+  ],
+  {
+   "title": "Model TST_T1_2025ann - Step 1 Report"
+  }
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2025ann",
+   {
+    "Report file": "<project>/reports/TST_T1_2025ann_step1.pdf"
+   }
+  ],
+  {}
+ ],
+ [
+  "manifest.append_event",
+  [
+   "VOY1_PIN_3D",
+   "TST_T1_2025ann",
+   "report",
+   "created",
+   "<project>/reports/TST_T1_2025ann_step1.pdf"
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2025ann",
+   1,
+   "saving"
+  ],
+  {}
+ ],
+ [
+  "app.update",
+  [],
+  {}
+ ],
+ [
+  "document.save",
+  [
+   "<project>/TST_T1_2023_2024.psx"
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2025ann",
+   1,
+   "verifying"
+  ],
+  {}
+ ],
+ [
+  "document.open",
+  [
+   "<project>/TST_T1_2023_2024.psx"
+  ],
+  {
+   "ignore_lock": true,
+   "read_only": true
+  }
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2025ann",
+   {
+    "Status": "Step 1 complete",
+    "Step 1 complete": "True"
+   }
+  ],
+  {}
+ ],
+ [
+  "manifest.append_event",
+  [
+   "VOY1_PIN_3D",
+   "TST_T1_2025ann",
+   "psx",
+   "updated",
+   "<project>/TST_T1_2023_2024.psx"
+  ],
+  {
+   "details": "step1 complete, verified"
+  }
+ ],
+ [
+  "app.update",
+  [],
+  {}
+ ],
+ [
+  "document.save",
+  [
+   "<project>/TST_T1_2023_2024.psx"
+  ],
+  {}
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2023ann",
+   {
+    "PSX file": "<project>/TST_T1_2023_2025.psx"
+   }
+  ],
+  {}
+ ],
+ [
+  "registry_client.update",
+  [
+   "TST_T1_2023ann"
+  ],
+  {
+   "psx_file": "<project>/TST_T1_2023_2025.psx"
+  }
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2024ann",
+   {
+    "PSX file": "<project>/TST_T1_2023_2025.psx"
+   }
+  ],
+  {}
+ ],
+ [
+  "registry_client.update",
+  [
+   "TST_T1_2024ann"
+  ],
+  {
+   "psx_file": "<project>/TST_T1_2023_2025.psx"
+  }
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2025ann",
+   {
+    "PSX file": "<project>/TST_T1_2023_2025.psx"
+   }
+  ],
+  {}
+ ],
+ [
+  "registry_client.update",
+  [
+   "TST_T1_2025ann"
+  ],
+  {
+   "psx_file": "<project>/TST_T1_2023_2025.psx"
+  }
+ ],
+ [
+  "manifest.append_event",
+  [
+   "VOY1_PIN_3D",
+   "TST_T1_2023ann, TST_T1_2024ann, TST_T1_2025ann",
+   "psx",
+   "renamed",
+   "<project>/TST_T1_2023_2025.psx"
+  ],
+  {
+   "details": "was TST_T1_2023_2024.psx"
+  }
+ ],
+ [
+  "registry_client.update",
+  [
+   "TST_T1_2025ann"
+  ],
+  {
+   "dem_mm_per_pix": 1.2,
+   "faces_delivery": 1000,
+   "faces_full": 10000,
+   "manual_edit_reset": "",
+   "manual_edit_status": "awaiting",
+   "params_summary": "frames=1000 match=High kp=40000 tp=0 sel=RU15/PA5/RE0.5 depth=UltraHigh decim=/10 smooth=4 tex=8192x1 scale_error_threshold=0.009m",
+   "processing_size_gb": 1.5,
+   "psx_file": "<project>/TST_T1_2023_2025.psx",
+   "scale_bars": 2,
+   "scale_error_mm": 0.0,
+   "scale_error_pct": 0.0,
+   "scale_error_ppm": 0,
+   "scale_length_m": 0.75,
+   "scale_status": "PASS",
+   "scale_type": "automatic",
+   "sizes_verified": "<time>",
+   "stage": "done",
+   "step1_finished": "<time>",
+   "step1_seconds": "<time>",
+   "step1_status": "complete",
+   "texture_pages": 1,
+   "tie_points": 190
+  }
+ ],
+ [
+  "registry_client.facts",
+  [
+   "TST_T1_2025ann",
+   "voyager1",
+   {
+    "console_log_step1": "<project>/console/step1_<time>.log",
+    "step1_report": "<project>/reports/TST_T1_2025ann_step1.pdf"
+   }
+  ],
+  {
+   "links": {
+    "console_log_step1": "<project>/console/step1_<time>.log",
+    "step1_report": "<project>/reports/TST_T1_2025ann_step1.pdf"
+   }
+  }
+ ],
+ [
+  "registry_client.snapshot",
+  [
+   "TST_T1_2025ann",
+   "<project>",
+   {
+    "dem_mm_per_pix": 1.2,
+    "faces_delivery": 1000,
+    "faces_full": 10000,
+    "params_summary": "frames=1000 match=High kp=40000 tp=0 sel=RU15/PA5/RE0.5 depth=UltraHigh decim=/10 smooth=4 tex=8192x1 scale_error_threshold=0.009m",
+    "processing_size_gb": 1.5,
+    "psx_file": "<project>/TST_T1_2023_2025.psx",
+    "scale_bars": 2,
+    "scale_error_mm": 0.0,
+    "scale_error_pct": 0.0,
+    "scale_error_ppm": 0,
+    "scale_length_m": 0.75,
+    "scale_status": "PASS",
+    "scale_type": "automatic",
+    "sizes_verified": "<time>",
+    "step1_seconds": "<time>",
+    "texture_pages": 1,
+    "tie_points": 190
+   }
+  ],
+  {
+   "params_yaml": "<project>/analysis_params.yaml",
+   "report_pdf": "<project>/reports/TST_T1_2025ann_step1.pdf"
+  }
+ ],
+ [
+  "document.open",
+  [
+   "<project>/TST_T1_2023_2025.psx"
+  ],
+  {
+   "ignore_lock": true,
+   "read_only": true
+  }
+ ],
+ [
+  "document.open",
+  [
+   "<project>/TST_T1_2023_2025.psx"
+  ],
+  {
+   "ignore_lock": true,
+   "read_only": true
+  }
+ ],
+ [
+  "document.open",
+  [
+   "<project>/TST_T1_2023_2025.psx"
+  ],
+  {
+   "ignore_lock": true,
+   "read_only": true
+  }
+ ]
+]

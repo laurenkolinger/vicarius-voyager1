@@ -1,0 +1,361 @@
+[
+ [
+  "app.enumGPUDevices",
+  [],
+  {}
+ ],
+ [
+  "registry_client.configure",
+  [
+   "<params>"
+  ],
+  {}
+ ],
+ [
+  "document.save",
+  [
+   "<project>/TST_T1_2023_2023.psx"
+  ],
+  {}
+ ],
+ [
+  "document.addChunk",
+  [],
+  {}
+ ],
+ [
+  "registry_client.update",
+  [
+   "TST_T1_2023ann"
+  ],
+  {
+   "console_log": "<project>/console/step1_<time>.log",
+   "step1_started": "<time>",
+   "step1_status": "running"
+  }
+ ],
+ [
+  "app.enumGPUDevices",
+  [],
+  {}
+ ],
+ [
+  "chunk.label=",
+  [
+   "TST_T1_2023ann"
+  ],
+  {}
+ ],
+ [
+  "chunk.addPhotos",
+  [
+   [
+    "<project>/frames/TST_T1_2023ann/frame_000001.jpg",
+    "<project>/frames/TST_T1_2023ann/frame_000002.jpg",
+    "<project>/frames/TST_T1_2023ann/frame_000003.jpg"
+   ]
+  ],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2023ann",
+   1,
+   "matching"
+  ],
+  {}
+ ],
+ [
+  "chunk.matchPhotos",
+  [],
+  {
+   "downscale": 1,
+   "filter_stationary_points": true,
+   "generic_preselection": false,
+   "keypoint_limit": 40000,
+   "progress": "<progress>",
+   "reference_preselection": false,
+   "tiepoint_limit": 0
+  }
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2023ann",
+   1,
+   "aligning"
+  ],
+  {}
+ ],
+ [
+  "chunk.alignCameras",
+  [],
+  {
+   "adaptive_fitting": false,
+   "progress": "<progress>"
+  }
+ ],
+ [
+  "fill_alignment_gaps",
+  [
+   "TST_T1_2023ann"
+  ],
+  {}
+ ],
+ [
+  "chunk.resetRegion",
+  [],
+  {}
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2023ann",
+   1,
+   "filtering"
+  ],
+  {}
+ ],
+ [
+  "filter.init",
+  [
+   "TST_T1_2023ann",
+   "TiePoints.Filter.ReconstructionUncertainty"
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   15
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   15
+  ],
+  {}
+ ],
+ [
+  "tie_points.removeSelectedPoints",
+  [],
+  {}
+ ],
+ [
+  "chunk.optimizeCameras",
+  [],
+  {
+   "adaptive_fitting": false,
+   "fit_b1": false,
+   "fit_b2": false,
+   "fit_cx": true,
+   "fit_cy": true,
+   "fit_f": true,
+   "fit_k1": true,
+   "fit_k2": true,
+   "fit_k3": true,
+   "fit_k4": false,
+   "fit_p1": true,
+   "fit_p2": true
+  }
+ ],
+ [
+  "filter.init",
+  [
+   "TST_T1_2023ann",
+   "TiePoints.Filter.ProjectionAccuracy"
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   5
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   5
+  ],
+  {}
+ ],
+ [
+  "tie_points.removeSelectedPoints",
+  [],
+  {}
+ ],
+ [
+  "chunk.optimizeCameras",
+  [],
+  {
+   "adaptive_fitting": false,
+   "fit_b1": false,
+   "fit_b2": false,
+   "fit_cx": true,
+   "fit_cy": true,
+   "fit_f": true,
+   "fit_k1": true,
+   "fit_k2": true,
+   "fit_k3": true,
+   "fit_k4": false,
+   "fit_p1": true,
+   "fit_p2": true
+  }
+ ],
+ [
+  "filter.init",
+  [
+   "TST_T1_2023ann",
+   "TiePoints.Filter.ReprojectionError"
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   0.5
+  ],
+  {}
+ ],
+ [
+  "filter.selectPoints",
+  [
+   0.5
+  ],
+  {}
+ ],
+ [
+  "tie_points.removeSelectedPoints",
+  [],
+  {}
+ ],
+ [
+  "chunk.optimizeCameras",
+  [],
+  {
+   "adaptive_fitting": false,
+   "fit_b1": false,
+   "fit_b2": false,
+   "fit_cx": true,
+   "fit_cy": true,
+   "fit_f": true,
+   "fit_k1": true,
+   "fit_k2": true,
+   "fit_k3": true,
+   "fit_k4": false,
+   "fit_p1": true,
+   "fit_p2": true
+  }
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2023ann",
+   1,
+   "depth_maps"
+  ],
+  {}
+ ],
+ [
+  "chunk.buildDepthMaps",
+  [],
+  {
+   "downscale": 1,
+   "filter_mode": "MildFiltering",
+   "max_neighbors": 16,
+   "progress": "<progress>",
+   "reuse_depth": false,
+   "subdivide_task": true
+  }
+ ],
+ [
+  "registry_client.stage",
+  [
+   "TST_T1_2023ann",
+   1,
+   "mesh"
+  ],
+  {}
+ ],
+ [
+  "chunk.buildModel",
+  [],
+  {
+   "face_count": "HighFaceCount",
+   "interpolation": "EnabledInterpolation",
+   "progress": "<progress>",
+   "source_data": "DepthMapsData",
+   "subdivide_task": true,
+   "surface_type": "Arbitrary",
+   "vertex_colors": false
+  }
+ ],
+ [
+  "update_tracking",
+  [
+   "TST_T1_2023ann",
+   {
+    "Notes": "Error processing model TST_T1_2023ann: buildModel returned but chunk.model is None for TST_T1_2023ann. Treating as failed and refusing to advance.",
+    "Status": "Error in Step 1",
+    "Step 1 complete": "False",
+    "Step 1 error time": "<time>"
+   }
+  ],
+  {}
+ ],
+ [
+  "registry_client.update",
+  [
+   "TST_T1_2023ann"
+  ],
+  {
+   "stage": "failed",
+   "step1_status": "failed"
+  }
+ ],
+ [
+  "registry_client.update",
+  [
+   "TST_T1_2023ann"
+  ],
+  {
+   "notes": "Error processing model TST_T1_2023ann: buildModel returned but chunk.model is None for TST_T1_2023ann. Treating as failed and refusing to advance."
+  }
+ ],
+ [
+  "app.update",
+  [],
+  {}
+ ],
+ [
+  "document.save",
+  [
+   "<project>/TST_T1_2023_2023.psx"
+  ],
+  {}
+ ],
+ [
+  "app.update",
+  [],
+  {}
+ ],
+ [
+  "document.save",
+  [
+   "<project>/TST_T1_2023_2023.psx"
+  ],
+  {}
+ ],
+ [
+  "exit",
+  [
+   1
+  ],
+  {}
+ ]
+]
