@@ -1130,6 +1130,374 @@ def setup_gpu(gpu_devices=None, run=None):
     return True
 
 
+def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products_cfg, model_cfg):
+    """
+    Run the stages after the photo alignment on a chunk that holds an alignment.
+
+    Reset the region, filter the tie points, rotate the coordinate system,
+    build the depth maps, the mesh, the scale, the elevation model, clear the
+    depth maps, decimate, smooth and texture the mesh. process_transect calls
+    this right after the tie point guard; the stages and their order are
+    exactly the ones an ordinary build runs.
+
+    Args:
+        transect_id (str): The timepoint identifier (chunk label)
+        chunk (Metashape.Chunk): The chunk that holds the alignment
+        psx_path (str): The path the document is saved to (recorded in events)
+        start_time (datetime.datetime): when the run of this timepoint began
+        products_cfg (dict): processing.step1_products from the parameters
+        model_cfg (dict): processing.model_processing from the parameters
+
+    Returns:
+        dict: the run's facts (timings, scale, counts); raises whatever a
+        stage raises, and the caller records the failure.
+    """
+    # Reset the region
+    chunk.resetRegion()
+
+    # Filter points and optimize cameras. "legacy" is the original
+    # RU -> optimize -> RE -> PA sequence, byte-identical to before.
+    # "capped" runs the capped iterative gradual-selection scheme
+    # (RU -> PA -> RE, each capped and re-optimized) from
+    # selection_utils; it is activated via
+    # products_cfg.gradual_selection_mode. The pre-rename config token
+    # is also accepted here (same branch), for back-compat with
+    # existing analysis_params.yaml files.
+    registry_client.stage(transect_id, 1, "filtering")
+    gradual_selection_mode = products_cfg.get("gradual_selection_mode", "legacy")
+    if gradual_selection_mode in ("capped", "noaa"):
+        logging.info("Filtering points and optimizing cameras (capped iterative selection)")
+
+        def capped_optimize():
+            chunk.optimizeCameras(
+                fit_f=True, fit_cx=True, fit_cy=True,
+                fit_b1=False, fit_b2=False,
+                fit_k1=True, fit_k2=True, fit_k3=True, fit_k4=False,
+                fit_p1=True, fit_p2=True,
+                adaptive_fitting=False,
+            )
+
+        selection_utils.capped_gradual_selection(
+            Metashape, chunk, METASHAPE_DEFAULTS, logging.info, capped_optimize
+        )
+    else:
+        logging.info("Filtering points and optimizing cameras")
+        f1 = Metashape.TiePoints.Filter()
+        f1.init(chunk, Metashape.TiePoints.Filter.ReconstructionUncertainty)
+        f1.removePoints(METASHAPE_DEFAULTS["reconstruction_uncertainty"])
+
+        chunk.optimizeCameras(
+            fit_k4=METASHAPE_DEFAULTS["fit_k4"],
+            adaptive_fitting=METASHAPE_DEFAULTS["adaptive_fitting"]
+        )
+
+        f2 = Metashape.TiePoints.Filter()
+        f2.init(chunk, Metashape.TiePoints.Filter.ReprojectionError)
+        f2.removePoints(METASHAPE_DEFAULTS["reprojection_error"])
+
+        f3 = Metashape.TiePoints.Filter()
+        f3.init(chunk, Metashape.TiePoints.Filter.ProjectionAccuracy)
+        f3.removePoints(METASHAPE_DEFAULTS["projection_accuracy"])
+
+    try:
+        tie_points = len(chunk.tie_points.points)
+    except (AttributeError, TypeError) as exc:
+        logging.warning(f"Could not count tie points for {transect_id}: {exc}")
+        tie_points = 0
+
+    # Rotate coordinate system to bounding box
+    logging.info("Rotating coordinate system to bounding box")
+    R = chunk.region.rot     # Bounding box rotation matrix
+    C = chunk.region.center  # Bounding box center vector
+
+    if chunk.transform.matrix:
+        T = chunk.transform.matrix
+        s = math.sqrt(T[0, 0] ** 2 + T[0, 1] ** 2 + T[0, 2] ** 2)  # scaling
+        S = Metashape.Matrix().Diag([s, s, s, 1])                  # scale matrix
+    else:
+        S = Metashape.Matrix().Diag([1, 1, 1, 1])
+
+    T = Metashape.Matrix([[R[0, 0], R[0, 1], R[0, 2], C[0]],
+                         [R[1, 0], R[1, 1], R[1, 2], C[1]],
+                         [R[2, 0], R[2, 1], R[2, 2], C[2]],
+                         [     0,      0,      0,    1]])
+
+    chunk.transform.matrix = S * T.inv()  # resulting chunk transformation matrix
+
+    # Build depth maps
+    logging.info(f"Building depth maps for model {transect_id}")
+    registry_client.stage(transect_id, 1, "depth_maps")
+    chunk.buildDepthMaps(
+        downscale=METASHAPE_DEFAULTS["depth_downscale"],
+        filter_mode=getattr(Metashape, METASHAPE_DEFAULTS["depth_filter_mode"]),
+        reuse_depth=False,
+        max_neighbors=METASHAPE_DEFAULTS.get("max_neighbors", 16),
+        subdivide_task=SUBDIVIDE_TASK,
+        progress=_progress_logger(f"Building depth maps for {transect_id}")
+    )
+
+    # Build model
+    logging.info(f"Building model for {transect_id}")
+    registry_client.stage(transect_id, 1, "mesh")
+    chunk.buildModel(
+        source_data=Metashape.DepthMapsData,
+        surface_type=getattr(Metashape, METASHAPE_DEFAULTS["surface_type"]),
+        face_count=getattr(Metashape, METASHAPE_DEFAULTS["face_count"]),
+        interpolation=getattr(Metashape, METASHAPE_DEFAULTS["interpolation"]),
+        vertex_colors=METASHAPE_DEFAULTS["vertex_colors"],
+        subdivide_task=SUBDIVIDE_TASK,
+        progress=_progress_logger(f"Building mesh for {transect_id}")
+    )
+
+    # Verify model exists. We raise here (rather than just logging)
+    # because the old "log and continue" path let step 1 mark a chunk
+    # as complete with no usable mesh. See the 2026-05 FLC T6 incident.
+    if not chunk.model:
+        raise RuntimeError(
+            f"buildModel returned but chunk.model is None for {transect_id}. "
+            f"Treating as failed and refusing to advance."
+        )
+    logging.info(f"Model built successfully with {len(chunk.model.faces)} faces.")
+
+    # Remove small disconnected mesh components (Phase 2 step2 did this
+    # before marker work; the validated flow keeps the cleanup in the chain)
+    chunk.model.removeComponents(99)
+    logging.info("Removed small disconnected mesh components (fewer than 99 faces)")
+
+    # Automatic scaling (flow item 5): after the model builds, as in the
+    # validated manual KGC T2 workflow. Scale never blocks: MANUAL_NEEDED
+    # continues the build with the unscaled branches applied downstream
+    # and the timepoint listed at the manual gate.
+    scale_status = scale_utils.MANUAL_NEEDED
+    scale_error = scale_utils.SENTINEL_ERROR
+    scale_bars = 0
+    if products_cfg.get("scale_in_step1", True):
+        logging.info(f"Scaling {transect_id} from coded targets")
+        registry_client.stage(transect_id, 1, "scaling")
+        try:
+            scale_status, scale_error, scale_bars = scale_utils.apply_scale(
+                Metashape, chunk, model_cfg, logging.info)
+        except Exception as exc:
+            logging.warning(f"Scaling raised {exc}; continuing without verified scale")
+        scale_ppm = scale_utils.ppm(scale_error, mean_bar_length(model_cfg))
+        update_tracking(transect_id, {
+            "Scale": scale_status,
+            "Scale Error (m)": f"{scale_error:.6f}",
+            "Scale Error (ppm)": str(scale_ppm),
+            "Scale Bars": str(scale_bars),
+        })
+        if scale_status != scale_utils.PASS:
+            bar_word = "bar" if scale_bars == 1 else "bars"
+            message = (
+                f"MANUAL SCALE NEEDED for {transect_id}: {scale_bars} {bar_word} found, "
+                f"error {scale_error:.3f}"
+            )
+            logging.warning(message)
+            print_boxed(message)
+            registry_note(transect_id, message)
+    else:
+        scale_ppm = scale_utils.ppm(scale_error, mean_bar_length(model_cfg))
+
+    # DEM (flow item 6), from the EXISTING Ultra High depth maps, before
+    # they are deleted. The DEM stays in the psx: no raster export here,
+    # and no orthomosaic (that is built later from this DEM, after the
+    # manual edits).
+    notes_bits = []
+    dem_mm_per_pix = ""
+    if products_cfg.get("build_dem", True):
+        units_note = "" if scale_status == scale_utils.PASS else " (unscaled units)"
+        logging.info("Building DEM from depth maps")
+        registry_client.stage(transect_id, 1, "dem")
+        dem_kwargs = {
+            "source_data": Metashape.DepthMapsData,
+            "interpolation": Metashape.EnabledInterpolation,
+            "progress": _progress_logger(f"Building DEM for {transect_id}"),
+        }
+        dem_resolution = float(products_cfg.get("dem_resolution", 0))
+        if dem_resolution > 0:
+            dem_kwargs["resolution"] = dem_resolution
+        chunk.buildDem(**dem_kwargs)
+        if chunk.elevation is None:
+            raise RuntimeError(f"DEM build produced no elevation for {transect_id}")
+        dem_mm_per_pix = round(chunk.elevation.resolution * 1000, 3)
+        logging.info(f"DEM built in the project at {dem_mm_per_pix:.3f} mm/pix{units_note}")
+        notes_bits.append(f"DEM {dem_mm_per_pix:.2f} mm/pix{units_note}")
+        manifest.append_event(PROJECT_NAME, transect_id, "dem", "created", psx_path,
+                              details=f"{dem_mm_per_pix:.3f} mm/pix{units_note}, kept in the project")
+
+    # Delete depth maps (flow item 7): ~12 GB per chunk at full res and
+    # nothing downstream needs them. Removal attribute per probe_results.
+    if products_cfg.get("delete_depth_maps", True):
+        logging.info(f"Deleting depth maps for model {transect_id}")
+        registry_client.stage(transect_id, 1, "delete_depth_maps")
+        removed = False
+        for attr in ("depth_maps_sets", "depth_maps"):
+            assets = getattr(chunk, attr, None)
+            if not assets:
+                continue
+            try:
+                chunk.remove(assets if isinstance(assets, list) else [assets])
+                removed = True
+                break
+            except (AttributeError, TypeError) as exc:
+                logging.warning(f"Depth-map removal via {attr} failed: {exc}")
+        if removed:
+            logging.info("Depth maps deleted from the chunk")
+        else:
+            logging.warning("Could not delete depth maps; PSX keeps them")
+
+    # Flow items 8 to 10: decimate to the delivery mesh, smooth it,
+    # texture it. Exactly one mesh asset must remain in the chunk.
+    faces_full = chunk.model.statistics().faces
+    decimation_factor = int(products_cfg.get("decimation_factor", 10))
+    if decimation_factor > 1:
+        registry_client.stage(transect_id, 1, "decimating")
+        target_faces = max(1, faces_full // decimation_factor)
+        logging.info(f"Decimating mesh {faces_full:,} to {target_faces:,} faces (factor {decimation_factor})")
+        chunk.decimateModel(
+            face_count=target_faces,
+            apply_to_selection=False,
+            replace_asset=True,
+        )
+        logging.info(f"Active mesh now {chunk.model.statistics().faces:,} faces")
+
+    smooth_strength = int(products_cfg.get("smooth_strength", 4))
+    logging.info(f"Smoothing delivery mesh at strength {smooth_strength}")
+    chunk.smoothModel(
+        strength=smooth_strength,
+        apply_to_selection=False,
+        fix_borders=METASHAPE_DEFAULTS.get("fix_borders", True),
+        preserve_edges=METASHAPE_DEFAULTS.get("preserve_edges", False),
+        replace_asset=True,
+    )
+
+    # Second-mesh guard: remove any non-active mesh assets regardless of
+    # what replace_asset did.
+    try:
+        stale = [m for m in chunk.models if m.key != chunk.model.key]
+        if stale:
+            chunk.remove(stale)
+            logging.info(f"Removed {len(stale)} stale mesh asset(s)")
+    except (AttributeError, TypeError) as exc:
+        logging.warning(f"Could not check for stale mesh assets: {exc}")
+
+    faces_delivery = chunk.model.statistics().faces
+
+    # Texture sizing (flow item 10): computed pages at 8192 from mesh
+    # area when scaled; fixed pages when the scale needs manual work.
+    registry_client.stage(transect_id, 1, "texturing")
+    try:
+        area_m2 = float(chunk.model.area())
+    except Exception as exc:
+        # A zero area is not a neutral default: the texture page count is
+        # computed from it, so silence here quietly changes what the run
+        # produces. Say so and carry on with the fallback.
+        logging.warning("The mesh area of %s could not be read (%s: %s), so the texture page "
+                        "count falls back to the fixed figure instead of being computed.",
+                        transect_id, type(exc).__name__, exc)
+        area_m2 = 0.0
+    page_count = scale_utils.compute_texture_pages(
+        area_m2,
+        float(products_cfg.get("texture_pixel_size", 0.0005)),
+        8192,
+        scale_status == scale_utils.PASS,
+        int(products_cfg.get("unscaled_page_count", 4)),
+    )
+    logging.info(f"Building UV and texture: {page_count} page(s) of 8192 (area {area_m2:.1f})")
+    chunk.buildUV(
+        mapping_mode=getattr(Metashape, METASHAPE_DEFAULTS["mapping_mode"]),
+        texture_size=8192,
+        page_count=page_count,
+        progress=_progress_logger(f"Building UV for {transect_id}"),
+    )
+
+    # Build texture
+    logging.info(f"Building texture for model {transect_id}")
+
+    # Check if we should use GPU for texture generation
+    enable_texture_gpu = METASHAPE_DEFAULTS.get("enable_texture_gpu", False)
+
+    if not enable_texture_gpu:
+        # Save current GPU state
+        saved_gpu_mask = Metashape.app.gpu_mask
+        saved_cpu_enable = Metashape.app.cpu_enable
+
+        # Temporarily disable GPU for texture building
+        Metashape.app.gpu_mask = 0
+        Metashape.app.cpu_enable = True
+        logging.info("GPU disabled for texture building (using CPU only)")
+
+    # Build texture without gpu_mask parameter
+    chunk.buildTexture(
+        texture_size=8192,
+        texture_type=getattr(Metashape.Model, METASHAPE_DEFAULTS["texture_type"]),
+        blending_mode=getattr(Metashape, METASHAPE_DEFAULTS["blending_mode"]),
+        ghosting_filter=METASHAPE_DEFAULTS.get("ghosting_filter", True),
+        fill_holes=METASHAPE_DEFAULTS.get("fill_holes", True),
+        progress=_progress_logger(f"Building texture for {transect_id}")
+    )
+
+    if not enable_texture_gpu:
+        # Restore GPU state for subsequent operations
+        Metashape.app.gpu_mask = saved_gpu_mask
+        Metashape.app.cpu_enable = saved_cpu_enable
+        logging.info("GPU re-enabled after texture building")
+
+    # Verify texture exists. Same reasoning as the model check above:
+    # a textureless chunk is not a usable Step 1 output. Raise rather
+    # than silently marking Step 1 complete.
+    if not chunk.model:
+        raise RuntimeError(f"Texture build skipped: model missing for {transect_id}")
+    if not chunk.model.textures:
+        raise RuntimeError(
+            f"buildTexture completed but chunk.model.textures is empty for {transect_id}"
+        )
+    logging.info(f"Texture built successfully with {len(chunk.model.textures)} texture(s).")
+
+    end_time = datetime.datetime.now()
+    processing_time = (end_time - start_time).total_seconds()
+
+    # Record the build-time facts now, but DO NOT mark Step 1 complete
+    # here: that flag flips only after the PSX save is verified on disk
+    # (see process_model). The 2026-05 FLC T6 incident wrote complete=True
+    # before doc.save() landed, leaving an unrecoverable orphan chunk.
+    tracking_data = {
+        "Status": "Step 1 build complete (awaiting save verification)",
+        "Step 1 start time": start_time.strftime("%Y-%m-%d %H:%M:%S"),
+        "Step 1 end time": end_time.strftime("%Y-%m-%d %H:%M:%S"),
+        "Step 1 processing time (s)": str(processing_time),
+        "Aligned cameras": str(len([c for c in chunk.cameras if c.transform])),
+        "Total cameras": str(len(chunk.cameras))
+    }
+    if notes_bits:
+        tracking_data["Notes"] = "; ".join(notes_bits)
+    update_tracking(transect_id, tracking_data)
+
+    logging.info(f"Successfully processed model {transect_id} in {processing_time:.1f} seconds")
+    Metashape.app.update()  # Added update after model build
+    return {
+        # started_at stays a datetime: process_model restamps end_time
+        # and seconds once the save, the verification and the psx rename
+        # are done, so the registry carries the timepoint's wall time
+        # rather than the reconstruction time alone.
+        "started_at": start_time,
+        "start_time": start_time.strftime("%Y-%m-%d %H:%M:%S"),
+        "end_time": end_time.strftime("%Y-%m-%d %H:%M:%S"),
+        "seconds": round(processing_time, 1),
+        "scale_status": scale_status,
+        "scale_error_m": scale_error,
+        "scale_error_ppm": scale_ppm,
+        "scale_bars": scale_bars,
+        "tie_points": tie_points,
+        "faces_full": faces_full,
+        "faces_delivery": faces_delivery,
+        "texture_pages": page_count,
+        "dem_mm_per_pix": dem_mm_per_pix,
+        "params_summary": params_summary(page_count),
+        "report_file": "",
+    }
+
+
 def process_transect(transect_id, chunk, doc, psx_path):
     """
     Process a single timepoint through initial 3D reconstruction.
@@ -1217,350 +1585,7 @@ def process_transect(transect_id, chunk, doc, psx_path):
                 "and the video is longer than frames_per_transect / extraction rate"
             )
 
-        # Reset the region
-        chunk.resetRegion()
-
-        # Filter points and optimize cameras. "legacy" is the original
-        # RU -> optimize -> RE -> PA sequence, byte-identical to before.
-        # "capped" runs the capped iterative gradual-selection scheme
-        # (RU -> PA -> RE, each capped and re-optimized) from
-        # selection_utils; it is activated via
-        # products_cfg.gradual_selection_mode. The pre-rename config token
-        # is also accepted here (same branch), for back-compat with
-        # existing analysis_params.yaml files.
-        registry_client.stage(transect_id, 1, "filtering")
-        gradual_selection_mode = products_cfg.get("gradual_selection_mode", "legacy")
-        if gradual_selection_mode in ("capped", "noaa"):
-            logging.info("Filtering points and optimizing cameras (capped iterative selection)")
-
-            def capped_optimize():
-                chunk.optimizeCameras(
-                    fit_f=True, fit_cx=True, fit_cy=True,
-                    fit_b1=False, fit_b2=False,
-                    fit_k1=True, fit_k2=True, fit_k3=True, fit_k4=False,
-                    fit_p1=True, fit_p2=True,
-                    adaptive_fitting=False,
-                )
-
-            selection_utils.capped_gradual_selection(
-                Metashape, chunk, METASHAPE_DEFAULTS, logging.info, capped_optimize
-            )
-        else:
-            logging.info("Filtering points and optimizing cameras")
-            f1 = Metashape.TiePoints.Filter()
-            f1.init(chunk, Metashape.TiePoints.Filter.ReconstructionUncertainty)
-            f1.removePoints(METASHAPE_DEFAULTS["reconstruction_uncertainty"])
-
-            chunk.optimizeCameras(
-                fit_k4=METASHAPE_DEFAULTS["fit_k4"],
-                adaptive_fitting=METASHAPE_DEFAULTS["adaptive_fitting"]
-            )
-
-            f2 = Metashape.TiePoints.Filter()
-            f2.init(chunk, Metashape.TiePoints.Filter.ReprojectionError)
-            f2.removePoints(METASHAPE_DEFAULTS["reprojection_error"])
-
-            f3 = Metashape.TiePoints.Filter()
-            f3.init(chunk, Metashape.TiePoints.Filter.ProjectionAccuracy)
-            f3.removePoints(METASHAPE_DEFAULTS["projection_accuracy"])
-
-        try:
-            tie_points = len(chunk.tie_points.points)
-        except (AttributeError, TypeError) as exc:
-            logging.warning(f"Could not count tie points for {transect_id}: {exc}")
-            tie_points = 0
-
-        # Rotate coordinate system to bounding box
-        logging.info("Rotating coordinate system to bounding box")
-        R = chunk.region.rot     # Bounding box rotation matrix
-        C = chunk.region.center  # Bounding box center vector
-
-        if chunk.transform.matrix:
-            T = chunk.transform.matrix
-            s = math.sqrt(T[0, 0] ** 2 + T[0, 1] ** 2 + T[0, 2] ** 2)  # scaling
-            S = Metashape.Matrix().Diag([s, s, s, 1])                  # scale matrix
-        else:
-            S = Metashape.Matrix().Diag([1, 1, 1, 1])
-
-        T = Metashape.Matrix([[R[0, 0], R[0, 1], R[0, 2], C[0]],
-                             [R[1, 0], R[1, 1], R[1, 2], C[1]],
-                             [R[2, 0], R[2, 1], R[2, 2], C[2]],
-                             [     0,      0,      0,    1]])
-
-        chunk.transform.matrix = S * T.inv()  # resulting chunk transformation matrix
-
-        # Build depth maps
-        logging.info(f"Building depth maps for model {transect_id}")
-        registry_client.stage(transect_id, 1, "depth_maps")
-        chunk.buildDepthMaps(
-            downscale=METASHAPE_DEFAULTS["depth_downscale"],
-            filter_mode=getattr(Metashape, METASHAPE_DEFAULTS["depth_filter_mode"]),
-            reuse_depth=False,
-            max_neighbors=METASHAPE_DEFAULTS.get("max_neighbors", 16),
-            subdivide_task=SUBDIVIDE_TASK,
-            progress=_progress_logger(f"Building depth maps for {transect_id}")
-        )
-
-        # Build model
-        logging.info(f"Building model for {transect_id}")
-        registry_client.stage(transect_id, 1, "mesh")
-        chunk.buildModel(
-            source_data=Metashape.DepthMapsData,
-            surface_type=getattr(Metashape, METASHAPE_DEFAULTS["surface_type"]),
-            face_count=getattr(Metashape, METASHAPE_DEFAULTS["face_count"]),
-            interpolation=getattr(Metashape, METASHAPE_DEFAULTS["interpolation"]),
-            vertex_colors=METASHAPE_DEFAULTS["vertex_colors"],
-            subdivide_task=SUBDIVIDE_TASK,
-            progress=_progress_logger(f"Building mesh for {transect_id}")
-        )
-
-        # Verify model exists. We raise here (rather than just logging)
-        # because the old "log and continue" path let step 1 mark a chunk
-        # as complete with no usable mesh. See the 2026-05 FLC T6 incident.
-        if not chunk.model:
-            raise RuntimeError(
-                f"buildModel returned but chunk.model is None for {transect_id}. "
-                f"Treating as failed and refusing to advance."
-            )
-        logging.info(f"Model built successfully with {len(chunk.model.faces)} faces.")
-
-        # Remove small disconnected mesh components (Phase 2 step2 did this
-        # before marker work; the validated flow keeps the cleanup in the chain)
-        chunk.model.removeComponents(99)
-        logging.info("Removed small disconnected mesh components (fewer than 99 faces)")
-
-        # Automatic scaling (flow item 5): after the model builds, as in the
-        # validated manual KGC T2 workflow. Scale never blocks: MANUAL_NEEDED
-        # continues the build with the unscaled branches applied downstream
-        # and the timepoint listed at the manual gate.
-        scale_status = scale_utils.MANUAL_NEEDED
-        scale_error = scale_utils.SENTINEL_ERROR
-        scale_bars = 0
-        if products_cfg.get("scale_in_step1", True):
-            logging.info(f"Scaling {transect_id} from coded targets")
-            registry_client.stage(transect_id, 1, "scaling")
-            try:
-                scale_status, scale_error, scale_bars = scale_utils.apply_scale(
-                    Metashape, chunk, model_cfg, logging.info)
-            except Exception as exc:
-                logging.warning(f"Scaling raised {exc}; continuing without verified scale")
-            scale_ppm = scale_utils.ppm(scale_error, mean_bar_length(model_cfg))
-            update_tracking(transect_id, {
-                "Scale": scale_status,
-                "Scale Error (m)": f"{scale_error:.6f}",
-                "Scale Error (ppm)": str(scale_ppm),
-                "Scale Bars": str(scale_bars),
-            })
-            if scale_status != scale_utils.PASS:
-                bar_word = "bar" if scale_bars == 1 else "bars"
-                message = (
-                    f"MANUAL SCALE NEEDED for {transect_id}: {scale_bars} {bar_word} found, "
-                    f"error {scale_error:.3f}"
-                )
-                logging.warning(message)
-                print_boxed(message)
-                registry_note(transect_id, message)
-        else:
-            scale_ppm = scale_utils.ppm(scale_error, mean_bar_length(model_cfg))
-
-        # DEM (flow item 6), from the EXISTING Ultra High depth maps, before
-        # they are deleted. The DEM stays in the psx: no raster export here,
-        # and no orthomosaic (that is built later from this DEM, after the
-        # manual edits).
-        notes_bits = []
-        dem_mm_per_pix = ""
-        if products_cfg.get("build_dem", True):
-            units_note = "" if scale_status == scale_utils.PASS else " (unscaled units)"
-            logging.info("Building DEM from depth maps")
-            registry_client.stage(transect_id, 1, "dem")
-            dem_kwargs = {
-                "source_data": Metashape.DepthMapsData,
-                "interpolation": Metashape.EnabledInterpolation,
-                "progress": _progress_logger(f"Building DEM for {transect_id}"),
-            }
-            dem_resolution = float(products_cfg.get("dem_resolution", 0))
-            if dem_resolution > 0:
-                dem_kwargs["resolution"] = dem_resolution
-            chunk.buildDem(**dem_kwargs)
-            if chunk.elevation is None:
-                raise RuntimeError(f"DEM build produced no elevation for {transect_id}")
-            dem_mm_per_pix = round(chunk.elevation.resolution * 1000, 3)
-            logging.info(f"DEM built in the project at {dem_mm_per_pix:.3f} mm/pix{units_note}")
-            notes_bits.append(f"DEM {dem_mm_per_pix:.2f} mm/pix{units_note}")
-            manifest.append_event(PROJECT_NAME, transect_id, "dem", "created", psx_path,
-                                  details=f"{dem_mm_per_pix:.3f} mm/pix{units_note}, kept in the project")
-
-        # Delete depth maps (flow item 7): ~12 GB per chunk at full res and
-        # nothing downstream needs them. Removal attribute per probe_results.
-        if products_cfg.get("delete_depth_maps", True):
-            logging.info(f"Deleting depth maps for model {transect_id}")
-            registry_client.stage(transect_id, 1, "delete_depth_maps")
-            removed = False
-            for attr in ("depth_maps_sets", "depth_maps"):
-                assets = getattr(chunk, attr, None)
-                if not assets:
-                    continue
-                try:
-                    chunk.remove(assets if isinstance(assets, list) else [assets])
-                    removed = True
-                    break
-                except (AttributeError, TypeError) as exc:
-                    logging.warning(f"Depth-map removal via {attr} failed: {exc}")
-            if removed:
-                logging.info("Depth maps deleted from the chunk")
-            else:
-                logging.warning("Could not delete depth maps; PSX keeps them")
-
-        # Flow items 8 to 10: decimate to the delivery mesh, smooth it,
-        # texture it. Exactly one mesh asset must remain in the chunk.
-        faces_full = chunk.model.statistics().faces
-        decimation_factor = int(products_cfg.get("decimation_factor", 10))
-        if decimation_factor > 1:
-            registry_client.stage(transect_id, 1, "decimating")
-            target_faces = max(1, faces_full // decimation_factor)
-            logging.info(f"Decimating mesh {faces_full:,} to {target_faces:,} faces (factor {decimation_factor})")
-            chunk.decimateModel(
-                face_count=target_faces,
-                apply_to_selection=False,
-                replace_asset=True,
-            )
-            logging.info(f"Active mesh now {chunk.model.statistics().faces:,} faces")
-
-        smooth_strength = int(products_cfg.get("smooth_strength", 4))
-        logging.info(f"Smoothing delivery mesh at strength {smooth_strength}")
-        chunk.smoothModel(
-            strength=smooth_strength,
-            apply_to_selection=False,
-            fix_borders=METASHAPE_DEFAULTS.get("fix_borders", True),
-            preserve_edges=METASHAPE_DEFAULTS.get("preserve_edges", False),
-            replace_asset=True,
-        )
-
-        # Second-mesh guard: remove any non-active mesh assets regardless of
-        # what replace_asset did.
-        try:
-            stale = [m for m in chunk.models if m.key != chunk.model.key]
-            if stale:
-                chunk.remove(stale)
-                logging.info(f"Removed {len(stale)} stale mesh asset(s)")
-        except (AttributeError, TypeError) as exc:
-            logging.warning(f"Could not check for stale mesh assets: {exc}")
-
-        faces_delivery = chunk.model.statistics().faces
-
-        # Texture sizing (flow item 10): computed pages at 8192 from mesh
-        # area when scaled; fixed pages when the scale needs manual work.
-        registry_client.stage(transect_id, 1, "texturing")
-        try:
-            area_m2 = float(chunk.model.area())
-        except Exception as exc:
-            # A zero area is not a neutral default: the texture page count is
-            # computed from it, so silence here quietly changes what the run
-            # produces. Say so and carry on with the fallback.
-            logging.warning("The mesh area of %s could not be read (%s: %s), so the texture page "
-                            "count falls back to the fixed figure instead of being computed.",
-                            transect_id, type(exc).__name__, exc)
-            area_m2 = 0.0
-        page_count = scale_utils.compute_texture_pages(
-            area_m2,
-            float(products_cfg.get("texture_pixel_size", 0.0005)),
-            8192,
-            scale_status == scale_utils.PASS,
-            int(products_cfg.get("unscaled_page_count", 4)),
-        )
-        logging.info(f"Building UV and texture: {page_count} page(s) of 8192 (area {area_m2:.1f})")
-        chunk.buildUV(
-            mapping_mode=getattr(Metashape, METASHAPE_DEFAULTS["mapping_mode"]),
-            texture_size=8192,
-            page_count=page_count,
-            progress=_progress_logger(f"Building UV for {transect_id}"),
-        )
-
-        # Build texture
-        logging.info(f"Building texture for model {transect_id}")
-
-        # Check if we should use GPU for texture generation
-        enable_texture_gpu = METASHAPE_DEFAULTS.get("enable_texture_gpu", False)
-
-        if not enable_texture_gpu:
-            # Save current GPU state
-            saved_gpu_mask = Metashape.app.gpu_mask
-            saved_cpu_enable = Metashape.app.cpu_enable
-
-            # Temporarily disable GPU for texture building
-            Metashape.app.gpu_mask = 0
-            Metashape.app.cpu_enable = True
-            logging.info("GPU disabled for texture building (using CPU only)")
-
-        # Build texture without gpu_mask parameter
-        chunk.buildTexture(
-            texture_size=8192,
-            texture_type=getattr(Metashape.Model, METASHAPE_DEFAULTS["texture_type"]),
-            blending_mode=getattr(Metashape, METASHAPE_DEFAULTS["blending_mode"]),
-            ghosting_filter=METASHAPE_DEFAULTS.get("ghosting_filter", True),
-            fill_holes=METASHAPE_DEFAULTS.get("fill_holes", True),
-            progress=_progress_logger(f"Building texture for {transect_id}")
-        )
-
-        if not enable_texture_gpu:
-            # Restore GPU state for subsequent operations
-            Metashape.app.gpu_mask = saved_gpu_mask
-            Metashape.app.cpu_enable = saved_cpu_enable
-            logging.info("GPU re-enabled after texture building")
-
-        # Verify texture exists. Same reasoning as the model check above:
-        # a textureless chunk is not a usable Step 1 output. Raise rather
-        # than silently marking Step 1 complete.
-        if not chunk.model:
-            raise RuntimeError(f"Texture build skipped: model missing for {transect_id}")
-        if not chunk.model.textures:
-            raise RuntimeError(
-                f"buildTexture completed but chunk.model.textures is empty for {transect_id}"
-            )
-        logging.info(f"Texture built successfully with {len(chunk.model.textures)} texture(s).")
-
-        end_time = datetime.datetime.now()
-        processing_time = (end_time - start_time).total_seconds()
-
-        # Record the build-time facts now, but DO NOT mark Step 1 complete
-        # here: that flag flips only after the PSX save is verified on disk
-        # (see process_model). The 2026-05 FLC T6 incident wrote complete=True
-        # before doc.save() landed, leaving an unrecoverable orphan chunk.
-        tracking_data = {
-            "Status": "Step 1 build complete (awaiting save verification)",
-            "Step 1 start time": start_time.strftime("%Y-%m-%d %H:%M:%S"),
-            "Step 1 end time": end_time.strftime("%Y-%m-%d %H:%M:%S"),
-            "Step 1 processing time (s)": str(processing_time),
-            "Aligned cameras": str(len([c for c in chunk.cameras if c.transform])),
-            "Total cameras": str(len(chunk.cameras))
-        }
-        if notes_bits:
-            tracking_data["Notes"] = "; ".join(notes_bits)
-        update_tracking(transect_id, tracking_data)
-
-        logging.info(f"Successfully processed model {transect_id} in {processing_time:.1f} seconds")
-        Metashape.app.update()  # Added update after model build
-        return {
-            # started_at stays a datetime: process_model restamps end_time
-            # and seconds once the save, the verification and the psx rename
-            # are done, so the registry carries the timepoint's wall time
-            # rather than the reconstruction time alone.
-            "started_at": start_time,
-            "start_time": start_time.strftime("%Y-%m-%d %H:%M:%S"),
-            "end_time": end_time.strftime("%Y-%m-%d %H:%M:%S"),
-            "seconds": round(processing_time, 1),
-            "scale_status": scale_status,
-            "scale_error_m": scale_error,
-            "scale_error_ppm": scale_ppm,
-            "scale_bars": scale_bars,
-            "tie_points": tie_points,
-            "faces_full": faces_full,
-            "faces_delivery": faces_delivery,
-            "texture_pages": page_count,
-            "dem_mm_per_pix": dem_mm_per_pix,
-            "params_summary": params_summary(page_count),
-            "report_file": "",
-        }
+        return run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products_cfg, model_cfg)
 
     except Exception as e:
         error_time = now_stamp()
