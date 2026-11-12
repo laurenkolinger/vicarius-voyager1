@@ -56,6 +56,7 @@ from config import (
 import registry_client
 import scale_utils
 import selection_utils
+import rebuild_stages
 import manifest
 import gap_fill
 
@@ -1130,15 +1131,64 @@ def setup_gpu(gpu_devices=None, run=None):
     return True
 
 
-def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products_cfg, model_cfg):
+# The facts a skipped stage would have produced, which a run that starts later is given.
+CARRIED_SCALE_FACTS = ("scale_status", "scale_error_m", "scale_bars")
+CARRIED_FACES_FACT = "faces_full"
+
+
+def carried_facts_needed(run):
+    """The names of the facts a run needs from stages it skips.
+
+    Parameters:
+        run: the stages the run will run (rebuild_stages.stages_from).
+
+    Returns:
+        A tuple of fact names: the scale facts when the scaling stage is skipped,
+        faces_full when the decimating stage is skipped, otherwise empty.
+    """
+    needed = ()
+    if "scaling" not in run:
+        needed += CARRIED_SCALE_FACTS
+    if "decimating" not in run:
+        needed += (CARRIED_FACES_FACT,)
+    return needed
+
+
+def checked_carried_facts(run, carried):
+    """The carried facts for a run, or ValueError naming the first one missing.
+
+    Parameters:
+        run: the stages the run will run.
+        carried: {fact name: value} or None.
+
+    Returns:
+        `carried` itself (an empty dict when the run needs none and got None).
+
+    Raises:
+        ValueError: a fact the skipped stages would have produced is missing.
+    """
+    carried = carried if carried is not None else {}
+    for name in carried_facts_needed(run):
+        if name not in carried:
+            raise ValueError(
+                f"A run that starts at {run[0]} needs the fact {name} from the stages it skips, "
+                f"and none was given")
+    return carried
+
+
+def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products_cfg, model_cfg,
+                              start_stage=rebuild_stages.FIRST_STAGE, carried=None,
+                              removable_marker=None):
     """
     Run the stages after the photo alignment on a chunk that holds an alignment.
 
     Reset the region, filter the tie points, rotate the coordinate system,
     build the depth maps, the mesh, the scale, the elevation model, clear the
     depth maps, decimate, smooth and texture the mesh. process_transect calls
-    this right after the tie point guard; the stages and their order are
-    exactly the ones an ordinary build runs.
+    this right after the tie point guard with the defaults, so the stages and
+    their order are exactly the ones an ordinary build runs. A rebuild starts
+    later (rebuild_stages.START_STAGES) on a chunk that already holds what the
+    earlier stages made.
 
     Args:
         transect_id (str): The timepoint identifier (chunk label)
@@ -1147,57 +1197,74 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
         start_time (datetime.datetime): when the run of this timepoint began
         products_cfg (dict): processing.step1_products from the parameters
         model_cfg (dict): processing.model_processing from the parameters
+        start_stage (str): the stage to start at (rebuild_stages.START_STAGES);
+            the default runs every stage
+        carried (dict): the facts of the stages a later start skips
+            (scale_status, scale_error_m, scale_bars, faces_full); None for a full run
+        removable_marker (callable): marker -> bool; None lets the scale stage
+            remove every marker it does not list, as before; a function lets it
+            remove and prune only the markers it accepts, so markers a person
+            placed stay
 
     Returns:
         dict: the run's facts (timings, scale, counts); raises whatever a
         stage raises, and the caller records the failure.
+
+    Raises:
+        ValueError: `start_stage` is not a stage a run may start at, or a fact
+            the skipped stages would have produced is missing from `carried`.
+            Raised before any call is made on the chunk.
     """
-    # Reset the region
-    chunk.resetRegion()
+    run = rebuild_stages.stages_from(start_stage)
+    carried = checked_carried_facts(run, carried)
 
-    # Filter points and optimize cameras. "legacy" is the original
-    # RU -> optimize -> RE -> PA sequence, byte-identical to before.
-    # "capped" runs the capped iterative gradual-selection scheme
-    # (RU -> PA -> RE, each capped and re-optimized) from
-    # selection_utils; it is activated via
-    # products_cfg.gradual_selection_mode. The pre-rename config token
-    # is also accepted here (same branch), for back-compat with
-    # existing analysis_params.yaml files.
-    registry_client.stage(transect_id, 1, "filtering")
-    gradual_selection_mode = products_cfg.get("gradual_selection_mode", "legacy")
-    if gradual_selection_mode in ("capped", "noaa"):
-        logging.info("Filtering points and optimizing cameras (capped iterative selection)")
+    if "filtering" in run:
+        # Reset the region
+        chunk.resetRegion()
 
-        def capped_optimize():
+        # Filter points and optimize cameras. "legacy" is the original
+        # RU -> optimize -> RE -> PA sequence, byte-identical to before.
+        # "capped" runs the capped iterative gradual-selection scheme
+        # (RU -> PA -> RE, each capped and re-optimized) from
+        # selection_utils; it is activated via
+        # products_cfg.gradual_selection_mode. The pre-rename config token
+        # is also accepted here (same branch), for back-compat with
+        # existing analysis_params.yaml files.
+        registry_client.stage(transect_id, 1, "filtering")
+        gradual_selection_mode = products_cfg.get("gradual_selection_mode", "legacy")
+        if gradual_selection_mode in ("capped", "noaa"):
+            logging.info("Filtering points and optimizing cameras (capped iterative selection)")
+
+            def capped_optimize():
+                chunk.optimizeCameras(
+                    fit_f=True, fit_cx=True, fit_cy=True,
+                    fit_b1=False, fit_b2=False,
+                    fit_k1=True, fit_k2=True, fit_k3=True, fit_k4=False,
+                    fit_p1=True, fit_p2=True,
+                    adaptive_fitting=False,
+                )
+
+            selection_utils.capped_gradual_selection(
+                Metashape, chunk, METASHAPE_DEFAULTS, logging.info, capped_optimize
+            )
+        else:
+            logging.info("Filtering points and optimizing cameras")
+            f1 = Metashape.TiePoints.Filter()
+            f1.init(chunk, Metashape.TiePoints.Filter.ReconstructionUncertainty)
+            f1.removePoints(METASHAPE_DEFAULTS["reconstruction_uncertainty"])
+
             chunk.optimizeCameras(
-                fit_f=True, fit_cx=True, fit_cy=True,
-                fit_b1=False, fit_b2=False,
-                fit_k1=True, fit_k2=True, fit_k3=True, fit_k4=False,
-                fit_p1=True, fit_p2=True,
-                adaptive_fitting=False,
+                fit_k4=METASHAPE_DEFAULTS["fit_k4"],
+                adaptive_fitting=METASHAPE_DEFAULTS["adaptive_fitting"]
             )
 
-        selection_utils.capped_gradual_selection(
-            Metashape, chunk, METASHAPE_DEFAULTS, logging.info, capped_optimize
-        )
-    else:
-        logging.info("Filtering points and optimizing cameras")
-        f1 = Metashape.TiePoints.Filter()
-        f1.init(chunk, Metashape.TiePoints.Filter.ReconstructionUncertainty)
-        f1.removePoints(METASHAPE_DEFAULTS["reconstruction_uncertainty"])
+            f2 = Metashape.TiePoints.Filter()
+            f2.init(chunk, Metashape.TiePoints.Filter.ReprojectionError)
+            f2.removePoints(METASHAPE_DEFAULTS["reprojection_error"])
 
-        chunk.optimizeCameras(
-            fit_k4=METASHAPE_DEFAULTS["fit_k4"],
-            adaptive_fitting=METASHAPE_DEFAULTS["adaptive_fitting"]
-        )
-
-        f2 = Metashape.TiePoints.Filter()
-        f2.init(chunk, Metashape.TiePoints.Filter.ReprojectionError)
-        f2.removePoints(METASHAPE_DEFAULTS["reprojection_error"])
-
-        f3 = Metashape.TiePoints.Filter()
-        f3.init(chunk, Metashape.TiePoints.Filter.ProjectionAccuracy)
-        f3.removePoints(METASHAPE_DEFAULTS["projection_accuracy"])
+            f3 = Metashape.TiePoints.Filter()
+            f3.init(chunk, Metashape.TiePoints.Filter.ProjectionAccuracy)
+            f3.removePoints(METASHAPE_DEFAULTS["projection_accuracy"])
 
     try:
         tie_points = len(chunk.tie_points.points)
@@ -1205,64 +1272,67 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
         logging.warning(f"Could not count tie points for {transect_id}: {exc}")
         tie_points = 0
 
-    # Rotate coordinate system to bounding box
-    logging.info("Rotating coordinate system to bounding box")
-    R = chunk.region.rot     # Bounding box rotation matrix
-    C = chunk.region.center  # Bounding box center vector
+    if "filtering" in run:
+        # Rotate coordinate system to bounding box
+        logging.info("Rotating coordinate system to bounding box")
+        R = chunk.region.rot     # Bounding box rotation matrix
+        C = chunk.region.center  # Bounding box center vector
 
-    if chunk.transform.matrix:
-        T = chunk.transform.matrix
-        s = math.sqrt(T[0, 0] ** 2 + T[0, 1] ** 2 + T[0, 2] ** 2)  # scaling
-        S = Metashape.Matrix().Diag([s, s, s, 1])                  # scale matrix
-    else:
-        S = Metashape.Matrix().Diag([1, 1, 1, 1])
+        if chunk.transform.matrix:
+            T = chunk.transform.matrix
+            s = math.sqrt(T[0, 0] ** 2 + T[0, 1] ** 2 + T[0, 2] ** 2)  # scaling
+            S = Metashape.Matrix().Diag([s, s, s, 1])                  # scale matrix
+        else:
+            S = Metashape.Matrix().Diag([1, 1, 1, 1])
 
-    T = Metashape.Matrix([[R[0, 0], R[0, 1], R[0, 2], C[0]],
-                         [R[1, 0], R[1, 1], R[1, 2], C[1]],
-                         [R[2, 0], R[2, 1], R[2, 2], C[2]],
-                         [     0,      0,      0,    1]])
+        T = Metashape.Matrix([[R[0, 0], R[0, 1], R[0, 2], C[0]],
+                             [R[1, 0], R[1, 1], R[1, 2], C[1]],
+                             [R[2, 0], R[2, 1], R[2, 2], C[2]],
+                             [     0,      0,      0,    1]])
 
-    chunk.transform.matrix = S * T.inv()  # resulting chunk transformation matrix
+        chunk.transform.matrix = S * T.inv()  # resulting chunk transformation matrix
 
-    # Build depth maps
-    logging.info(f"Building depth maps for model {transect_id}")
-    registry_client.stage(transect_id, 1, "depth_maps")
-    chunk.buildDepthMaps(
-        downscale=METASHAPE_DEFAULTS["depth_downscale"],
-        filter_mode=getattr(Metashape, METASHAPE_DEFAULTS["depth_filter_mode"]),
-        reuse_depth=False,
-        max_neighbors=METASHAPE_DEFAULTS.get("max_neighbors", 16),
-        subdivide_task=SUBDIVIDE_TASK,
-        progress=_progress_logger(f"Building depth maps for {transect_id}")
-    )
-
-    # Build model
-    logging.info(f"Building model for {transect_id}")
-    registry_client.stage(transect_id, 1, "mesh")
-    chunk.buildModel(
-        source_data=Metashape.DepthMapsData,
-        surface_type=getattr(Metashape, METASHAPE_DEFAULTS["surface_type"]),
-        face_count=getattr(Metashape, METASHAPE_DEFAULTS["face_count"]),
-        interpolation=getattr(Metashape, METASHAPE_DEFAULTS["interpolation"]),
-        vertex_colors=METASHAPE_DEFAULTS["vertex_colors"],
-        subdivide_task=SUBDIVIDE_TASK,
-        progress=_progress_logger(f"Building mesh for {transect_id}")
-    )
-
-    # Verify model exists. We raise here (rather than just logging)
-    # because the old "log and continue" path let step 1 mark a chunk
-    # as complete with no usable mesh. See the 2026-05 FLC T6 incident.
-    if not chunk.model:
-        raise RuntimeError(
-            f"buildModel returned but chunk.model is None for {transect_id}. "
-            f"Treating as failed and refusing to advance."
+    if "depth_maps" in run:
+        # Build depth maps
+        logging.info(f"Building depth maps for model {transect_id}")
+        registry_client.stage(transect_id, 1, "depth_maps")
+        chunk.buildDepthMaps(
+            downscale=METASHAPE_DEFAULTS["depth_downscale"],
+            filter_mode=getattr(Metashape, METASHAPE_DEFAULTS["depth_filter_mode"]),
+            reuse_depth=False,
+            max_neighbors=METASHAPE_DEFAULTS.get("max_neighbors", 16),
+            subdivide_task=SUBDIVIDE_TASK,
+            progress=_progress_logger(f"Building depth maps for {transect_id}")
         )
-    logging.info(f"Model built successfully with {len(chunk.model.faces)} faces.")
 
-    # Remove small disconnected mesh components (Phase 2 step2 did this
-    # before marker work; the validated flow keeps the cleanup in the chain)
-    chunk.model.removeComponents(99)
-    logging.info("Removed small disconnected mesh components (fewer than 99 faces)")
+    if "mesh" in run:
+        # Build model
+        logging.info(f"Building model for {transect_id}")
+        registry_client.stage(transect_id, 1, "mesh")
+        chunk.buildModel(
+            source_data=Metashape.DepthMapsData,
+            surface_type=getattr(Metashape, METASHAPE_DEFAULTS["surface_type"]),
+            face_count=getattr(Metashape, METASHAPE_DEFAULTS["face_count"]),
+            interpolation=getattr(Metashape, METASHAPE_DEFAULTS["interpolation"]),
+            vertex_colors=METASHAPE_DEFAULTS["vertex_colors"],
+            subdivide_task=SUBDIVIDE_TASK,
+            progress=_progress_logger(f"Building mesh for {transect_id}")
+        )
+
+        # Verify model exists. We raise here (rather than just logging)
+        # because the old "log and continue" path let step 1 mark a chunk
+        # as complete with no usable mesh. See the 2026-05 FLC T6 incident.
+        if not chunk.model:
+            raise RuntimeError(
+                f"buildModel returned but chunk.model is None for {transect_id}. "
+                f"Treating as failed and refusing to advance."
+            )
+        logging.info(f"Model built successfully with {len(chunk.model.faces)} faces.")
+
+        # Remove small disconnected mesh components (Phase 2 step2 did this
+        # before marker work; the validated flow keeps the cleanup in the chain)
+        chunk.model.removeComponents(99)
+        logging.info("Removed small disconnected mesh components (fewer than 99 faces)")
 
     # Automatic scaling (flow item 5): after the model builds, as in the
     # validated manual KGC T2 workflow. Scale never blocks: MANUAL_NEEDED
@@ -1271,31 +1341,37 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
     scale_status = scale_utils.MANUAL_NEEDED
     scale_error = scale_utils.SENTINEL_ERROR
     scale_bars = 0
-    if products_cfg.get("scale_in_step1", True):
-        logging.info(f"Scaling {transect_id} from coded targets")
-        registry_client.stage(transect_id, 1, "scaling")
-        try:
-            scale_status, scale_error, scale_bars = scale_utils.apply_scale(
-                Metashape, chunk, model_cfg, logging.info)
-        except Exception as exc:
-            logging.warning(f"Scaling raised {exc}; continuing without verified scale")
-        scale_ppm = scale_utils.ppm(scale_error, mean_bar_length(model_cfg))
-        update_tracking(transect_id, {
-            "Scale": scale_status,
-            "Scale Error (m)": f"{scale_error:.6f}",
-            "Scale Error (ppm)": str(scale_ppm),
-            "Scale Bars": str(scale_bars),
-        })
-        if scale_status != scale_utils.PASS:
-            bar_word = "bar" if scale_bars == 1 else "bars"
-            message = (
-                f"MANUAL SCALE NEEDED for {transect_id}: {scale_bars} {bar_word} found, "
-                f"error {scale_error:.3f}"
-            )
-            logging.warning(message)
-            print_boxed(message)
-            registry_note(transect_id, message)
+    if "scaling" in run:
+        if products_cfg.get("scale_in_step1", True):
+            logging.info(f"Scaling {transect_id} from coded targets")
+            registry_client.stage(transect_id, 1, "scaling")
+            try:
+                scale_status, scale_error, scale_bars = scale_utils.apply_scale(
+                    Metashape, chunk, model_cfg, logging.info, removable=removable_marker)
+            except Exception as exc:
+                logging.warning(f"Scaling raised {exc}; continuing without verified scale")
+            scale_ppm = scale_utils.ppm(scale_error, mean_bar_length(model_cfg))
+            update_tracking(transect_id, {
+                "Scale": scale_status,
+                "Scale Error (m)": f"{scale_error:.6f}",
+                "Scale Error (ppm)": str(scale_ppm),
+                "Scale Bars": str(scale_bars),
+            })
+            if scale_status != scale_utils.PASS:
+                bar_word = "bar" if scale_bars == 1 else "bars"
+                message = (
+                    f"MANUAL SCALE NEEDED for {transect_id}: {scale_bars} {bar_word} found, "
+                    f"error {scale_error:.3f}"
+                )
+                logging.warning(message)
+                print_boxed(message)
+                registry_note(transect_id, message)
+        else:
+            scale_ppm = scale_utils.ppm(scale_error, mean_bar_length(model_cfg))
     else:
+        scale_status = carried["scale_status"]
+        scale_error = carried["scale_error_m"]
+        scale_bars = carried["scale_bars"]
         scale_ppm = scale_utils.ppm(scale_error, mean_bar_length(model_cfg))
 
     # DEM (flow item 6), from the EXISTING Ultra High depth maps, before
@@ -1304,7 +1380,7 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
     # manual edits).
     notes_bits = []
     dem_mm_per_pix = ""
-    if products_cfg.get("build_dem", True):
+    if "dem" in run and products_cfg.get("build_dem", True):
         units_note = "" if scale_status == scale_utils.PASS else " (unscaled units)"
         logging.info("Building DEM from depth maps")
         registry_client.stage(transect_id, 1, "dem")
@@ -1324,10 +1400,15 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
         notes_bits.append(f"DEM {dem_mm_per_pix:.2f} mm/pix{units_note}")
         manifest.append_event(PROJECT_NAME, transect_id, "dem", "created", psx_path,
                               details=f"{dem_mm_per_pix:.3f} mm/pix{units_note}, kept in the project")
+    elif products_cfg.get("build_dem", True) and chunk.elevation is not None:
+        # The elevation model is already in the project: report its figure as a build would.
+        units_note = "" if scale_status == scale_utils.PASS else " (unscaled units)"
+        dem_mm_per_pix = round(chunk.elevation.resolution * 1000, 3)
+        notes_bits.append(f"DEM {dem_mm_per_pix:.2f} mm/pix{units_note}")
 
     # Delete depth maps (flow item 7): ~12 GB per chunk at full res and
     # nothing downstream needs them. Removal attribute per probe_results.
-    if products_cfg.get("delete_depth_maps", True):
+    if "delete_depth_maps" in run and products_cfg.get("delete_depth_maps", True):
         logging.info(f"Deleting depth maps for model {transect_id}")
         registry_client.stage(transect_id, 1, "delete_depth_maps")
         removed = False
@@ -1346,40 +1427,43 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
         else:
             logging.warning("Could not delete depth maps; PSX keeps them")
 
-    # Flow items 8 to 10: decimate to the delivery mesh, smooth it,
-    # texture it. Exactly one mesh asset must remain in the chunk.
-    faces_full = chunk.model.statistics().faces
-    decimation_factor = int(products_cfg.get("decimation_factor", 10))
-    if decimation_factor > 1:
-        registry_client.stage(transect_id, 1, "decimating")
-        target_faces = max(1, faces_full // decimation_factor)
-        logging.info(f"Decimating mesh {faces_full:,} to {target_faces:,} faces (factor {decimation_factor})")
-        chunk.decimateModel(
-            face_count=target_faces,
+    if "decimating" in run:
+        # Flow items 8 to 10: decimate to the delivery mesh, smooth it,
+        # texture it. Exactly one mesh asset must remain in the chunk.
+        faces_full = chunk.model.statistics().faces
+        decimation_factor = int(products_cfg.get("decimation_factor", 10))
+        if decimation_factor > 1:
+            registry_client.stage(transect_id, 1, "decimating")
+            target_faces = max(1, faces_full // decimation_factor)
+            logging.info(f"Decimating mesh {faces_full:,} to {target_faces:,} faces (factor {decimation_factor})")
+            chunk.decimateModel(
+                face_count=target_faces,
+                apply_to_selection=False,
+                replace_asset=True,
+            )
+            logging.info(f"Active mesh now {chunk.model.statistics().faces:,} faces")
+
+        smooth_strength = int(products_cfg.get("smooth_strength", 4))
+        logging.info(f"Smoothing delivery mesh at strength {smooth_strength}")
+        chunk.smoothModel(
+            strength=smooth_strength,
             apply_to_selection=False,
+            fix_borders=METASHAPE_DEFAULTS.get("fix_borders", True),
+            preserve_edges=METASHAPE_DEFAULTS.get("preserve_edges", False),
             replace_asset=True,
         )
-        logging.info(f"Active mesh now {chunk.model.statistics().faces:,} faces")
 
-    smooth_strength = int(products_cfg.get("smooth_strength", 4))
-    logging.info(f"Smoothing delivery mesh at strength {smooth_strength}")
-    chunk.smoothModel(
-        strength=smooth_strength,
-        apply_to_selection=False,
-        fix_borders=METASHAPE_DEFAULTS.get("fix_borders", True),
-        preserve_edges=METASHAPE_DEFAULTS.get("preserve_edges", False),
-        replace_asset=True,
-    )
-
-    # Second-mesh guard: remove any non-active mesh assets regardless of
-    # what replace_asset did.
-    try:
-        stale = [m for m in chunk.models if m.key != chunk.model.key]
-        if stale:
-            chunk.remove(stale)
-            logging.info(f"Removed {len(stale)} stale mesh asset(s)")
-    except (AttributeError, TypeError) as exc:
-        logging.warning(f"Could not check for stale mesh assets: {exc}")
+        # Second-mesh guard: remove any non-active mesh assets regardless of
+        # what replace_asset did.
+        try:
+            stale = [m for m in chunk.models if m.key != chunk.model.key]
+            if stale:
+                chunk.remove(stale)
+                logging.info(f"Removed {len(stale)} stale mesh asset(s)")
+        except (AttributeError, TypeError) as exc:
+            logging.warning(f"Could not check for stale mesh assets: {exc}")
+    else:
+        faces_full = carried["faces_full"]
 
     faces_delivery = chunk.model.statistics().faces
 

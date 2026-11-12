@@ -348,7 +348,8 @@ class Chunk(object):
 
     def detectMarkers(self, **kw):
         self._call("detectMarkers", [], kw)
-        self.markers = [Marker(label, pos, i + 1) for i, (label, pos) in enumerate(self._script.markers)]
+        found = [Marker(label, pos, len(self.markers) + i + 1) for i, (label, pos) in enumerate(self._script.markers)]
+        self.markers = self.markers + found
 
     def addScalebar(self, start, end):
         self._call("addScalebar", [start.label, end.label])
@@ -473,6 +474,43 @@ class StandIn(types.ModuleType):
         self.TiePoints = _tie_points_class(self.rec)
         for ns in ("Model", "TargetType"):
             setattr(self, ns, _ConstMeta(ns, (object,), {"_prefix": ns}))
+
+    def make_chunk(self, label, tie_points=0, depth_maps=False, model_faces=0, textures=0,
+                   elevation_resolution=None, markers=(), script=None, cameras=0, aligned=0):
+        """A chunk that already holds products, as a rebuild finds one; no call is recorded.
+
+        Parameters:
+            label: the chunk label (also the key of its script).
+            tie_points: points in the sparse cloud (0 leaves it None).
+            depth_maps: True when the chunk holds depth maps.
+            model_faces: faces of the model (0 for no model).
+            textures: textures on the model.
+            elevation_resolution: metres per pixel of an elevation model, or None for none.
+            markers: (label, (x, y, z)) pairs already placed on the chunk.
+            cameras: photos in the chunk; the first `aligned` of them carry a transform.
+            script: the ChunkScript later calls follow; the default script when None.
+
+        Returns:
+            The chunk, not attached to any document.
+        """
+        if script is not None:
+            self.scripts[label] = script
+        chunk = Chunk(self, None)
+        object.__setattr__(chunk, "label", label)
+        if tie_points:
+            chunk.tie_points = TiePoints(tie_points, self.rec)
+        if depth_maps:
+            chunk.depth_maps = _Obj(kind="depth_maps")
+        if model_faces:
+            chunk.model = Model(model_faces, list(range(textures)), (script or self.default_script).area,
+                                self.rec, self.next_chunk_key())
+        if elevation_resolution is not None:
+            chunk.elevation = _Obj(resolution=elevation_resolution)
+        chunk.markers = [Marker(m_label, pos, i + 1) for i, (m_label, pos) in enumerate(markers)]
+        chunk.cameras = [Camera("camera%d.jpg" % i) for i in range(cameras)]
+        for camera in chunk.cameras[:aligned]:
+            camera.transform = Matrix()
+        return chunk
 
     def next_chunk_key(self):
         self._key += 1
