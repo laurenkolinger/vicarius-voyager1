@@ -320,12 +320,13 @@ ui:
   output_label: "Project workspace directory (non-TCRMP mode only)"
   output_help: |
     Non-TCRMP mode only (see the tcrmp parameter above); TCRMP mode leaves
-    this blank and derives one project directory per timepoint beside its
-    own video's folder. Will be created if it does not exist. This is the workspace
+    this blank and uses one processing folder per site and transect, beside
+    the folder of its videos. Will be created if it does not exist. This is the workspace
     that Phase 1 populates: frames/{MODEL_ID}/, reports/, console/, .venv/,
     analysis_params.yaml, status.csv, and the psx bundle at the top level.
-    Phase 2 takes this same directory as its input. Not an "output dir" in
-    the usual sense: it is the project root.
+    It is the project root rather than an output folder in the usual sense.
+    VOYAGER 2 (3D_phase2) works on registry transects only and does not
+    read this workspace.
 
 # ------------------------------------------------------------------------------
 # NAMING CONVENTIONS
@@ -351,8 +352,9 @@ notes: |
   - Video frame extraction (step 0) using FFmpeg with hardware acceleration
   - Initial 3D reconstruction (step 1) using Agisoft Metashape API
 
-  After Phase 1, the user must manually straighten and crop models in
-  the Metashape GUI before running Phase 2 (automatic scaling and export).
+  After Phase 1, an operator straightens and crops each model in the
+  Metashape GUI (the manual_edit module) before VOYAGER 2 (3D_phase2)
+  exports the products; scaling already runs in step 1.
 
   This module wraps the first half of the 3D_vicarius pipeline
   (github.com/laurenkolinger/3D_vicarius) into the VICARIUS module system.
