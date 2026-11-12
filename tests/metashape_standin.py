@@ -42,8 +42,9 @@ DEFAULT_MARKERS = (
 # A stage name (rebuild_stages.POST_ALIGNMENT_STAGES) to the first Metashape call it makes.
 STAGE_FIRST_CALL = {
     "filtering": "optimizeCameras", "depth_maps": "buildDepthMaps", "mesh": "buildModel",
-    "scaling": "detectMarkers", "dem": "buildDem", "delete_depth_maps": "remove",
+    "scaling": "detectMarkers", "dem": "buildDem", "delete_depth_maps": "remove:depth_maps",
     "decimating": "decimateModel", "texturing": "buildTexture"}
+# "remove:<item>" fails only the call that removes that item (a clear before the stages also calls remove).
 
 
 class Const(str):
@@ -365,7 +366,10 @@ class Chunk(object):
         self.elevation = _Obj(kind="elevation", resolution=self._script.elevation_resolution)
 
     def remove(self, items):
-        self._call("remove", [[self._describe(i) for i in items]])
+        described = [self._describe(i) for i in items]
+        self._call("remove", [described])
+        if any(self._script.fail_at == "remove:" + d for d in described):
+            raise RuntimeError("stand-in failure at remove")
         for item in items:
             if isinstance(item, Marker):
                 self.markers = [m for m in self.markers if m is not item]
@@ -489,6 +493,8 @@ class StandIn(types.ModuleType):
         self.disk, self._key = {}, 0
         # A test sets these to make a project that will not open, or that a window holds read only.
         self.open_fails, self.window_holds_project = False, False
+        # What the stood-in gap fill reports (gap_fill.gap_fill_alignment's counts).
+        self.gap_fill_result = {"total": 3, "aligned_before": 3, "rounds": [], "aligned_after": 3, "gained": 0}
         self.Document = lambda: Document(self)
         self.Matrix, self.Vector = Matrix, Vector
         self.app = _App(self.rec)
@@ -599,8 +605,11 @@ def record_side_effects(step1, log, project_dir, standin, registry_rows=None):
         stack.enter_context(mock.patch.object(client, name, fn))
     stack.enter_context(mock.patch.object(step1, "update_tracking", update_tracking))
     stack.enter_context(mock.patch.object(step1.manifest, "append_event", append_event))
-    stack.enter_context(mock.patch.object(step1, "fill_alignment_gaps",
-                                          lambda tid, chunk: rec.add("fill_alignment_gaps", [tid])))
+    def fill_alignment_gaps(tid, chunk):
+        rec.add("fill_alignment_gaps", [tid])
+        return standin.gap_fill_result
+
+    stack.enter_context(mock.patch.object(step1, "fill_alignment_gaps", fill_alignment_gaps))
     stack.enter_context(mock.patch.object(step1, "registry",
                                           lambda: _Obj(tally_size_gb=lambda folder: 1.5)))
     return stack
