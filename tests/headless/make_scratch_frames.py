@@ -2,10 +2,10 @@
 """
 Module:  tests/headless/make_scratch_frames.py
 Purpose: Make the frames folder the real rebuild check reads: `count` consecutive frames from the middle of
-         a folder of jpg frames, reduced to a quarter of their size, written into a scratch folder.
-Inputs:  --source <folder of jpg frames, read only> --dest <new or empty scratch folder>
+         a folder of jpg or tiff frames, reduced to a quarter of their size, written into a scratch folder.
+Inputs:  --source <folder of jpg or tiff frames, read only> --dest <new or empty scratch folder>
          [--count 60] [--scale 0.25]
-Outputs: `count` jpg files in <dest>, with the source frames' names. Nothing is written into the source.
+Outputs: `count` jpg files in <dest>, named for the source frames, always with the jpg ending. Nothing is written into the source.
          Pillow does the resizing when /usr/bin/python3 has it; otherwise ImageMagick's `convert`.
          Exit 0 made, 2 refused (a dest under a refused root, a dest that is not empty, too few frames).
 
@@ -21,7 +21,8 @@ from pathlib import Path
 REFUSED_ROOTS = ("/mnt/rip/driver_staging", "/mnt/rip/vicarius_drive", "/mnt/tear", "/volume")
 DEFAULT_COUNT = 60
 DEFAULT_SCALE = 0.25
-JPG_SUFFIXES = (".jpg", ".jpeg")
+# Voyager 1 frames on the edit bench are tiff; a reduced copy is always written as jpg.
+FRAME_SUFFIXES = (".jpg", ".jpeg", ".tif", ".tiff")
 CONVERT_TIMEOUT_S = 120
 EXIT_OK, EXIT_REFUSED = 0, 2
 
@@ -31,17 +32,17 @@ class Refused(Exception):
 
 
 def middle_frames(source, count):
-    """`count` consecutive jpg files from the middle of the sorted list in folder `source`.
+    """`count` consecutive jpg or tiff files from the middle of the sorted list in folder `source`.
 
     Raises:
-        Refused: the source is not a folder or holds fewer than `count` jpg files.
+        Refused: the source is not a folder or holds fewer than `count` frames.
     """
     folder = Path(source)
     if not folder.is_dir():
         raise Refused("The source %s is not a folder." % source)
-    files = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in JPG_SUFFIXES)
+    files = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in FRAME_SUFFIXES)
     if len(files) < count:
-        raise Refused("The source %s holds %d jpg frames, fewer than the %d asked for." % (source, len(files), count))
+        raise Refused("The source %s holds %d jpg or tiff frames, fewer than the %d asked for." % (source, len(files), count))
     start = (len(files) - count) // 2
     return files[start:start + count]
 
@@ -71,7 +72,7 @@ def resizer():
 
 
 def write_resized(tool, source, target, scale):
-    """Write a copy of jpg `source` at `scale` times its size to `target` with `tool`."""
+    """Write a jpg copy of image `source` at `scale` times its size to `target` with `tool`."""
     if tool == "pillow":
         from PIL import Image
         with Image.open(source) as image:
@@ -98,7 +99,7 @@ def make_frames(source, dest, count=DEFAULT_COUNT, scale=DEFAULT_SCALE):
     target.mkdir(parents=True, exist_ok=True)
     written = []
     for frame in frames:
-        out = target / frame.name
+        out = target / (frame.stem + ".jpg")
         write_resized(tool, frame, out, scale)
         written.append(out)
     return written, tool

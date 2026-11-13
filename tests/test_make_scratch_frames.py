@@ -44,6 +44,22 @@ class FramesTests(unittest.TestCase):
             self.assertEqual(image.size, (10, 5))
         self.assertIn(tool, ("pillow", "convert"))
 
+    def test_tiff_frames_are_read_and_written_as_jpg(self):
+        """Edit bench frames are tiff; the reduced copies carry the jpg ending and are jpg inside."""
+        from PIL import Image
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base, True)
+        source, dest = os.path.join(base, "src"), os.path.join(base, "out")
+        os.mkdir(source)
+        for index in range(6):
+            Image.new("RGB", SIZE, (0, index, 0)).save(os.path.join(source, "frame_%03d.tiff" % index))
+        written, _tool = msf.make_frames(source, dest, count=4, scale=0.5)
+        self.assertEqual([os.path.basename(str(w)) for w in written],
+                         ["frame_001.jpg", "frame_002.jpg", "frame_003.jpg", "frame_004.jpg"])
+        with Image.open(str(written[0])) as image:
+            self.assertEqual((image.format, image.size), ("JPEG", (20, 10)))
+
+
     def test_the_source_is_never_written(self):
         before = sorted((n, os.stat(os.path.join(self.source, n)).st_mtime_ns) for n in os.listdir(self.source))
         msf.make_frames(self.source, self.dest, count=4)
