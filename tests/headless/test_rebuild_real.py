@@ -14,27 +14,36 @@ Inputs:  VOYAGER1_REBUILD_REAL=1 to run at all (skipped otherwise);
          REBUILD_REAL_WORK for the scratch folder (default: a new folder under
          /mnt/rip/chain_build/rebuild-20261112/scratch); METASHAPE_PATH for the binary;
          REBUILD_REAL_VICARIUS_ROOT for a VICARIUS root whose registry library has
-         record_timepoint_rebuild (default: the build root's harness worktree).
-Outputs: unittest results; every start's GPU reading in <work>/starts.log; each Metashape's console
-         in <work>/runs; the answer file <work>/rebuild_answer.json. The scratch folder is removed
-         at the end unless REBUILD_REAL_WORK names it.
+         record_timepoint_rebuild (default: /mnt/rip/vicarius_drive/vicarius; the library is only
+         imported, the registry root is the scratch one);
+         REBUILD_REAL_BESIDE_A_BUILD=1 to run beside a live Voyager run or another Metashape;
+         REBUILD_REAL_MEMORY_FLOOR_GB for the rebuild launcher's memory floor (default 60).
+Outputs: unittest results; every start's GPU and memory reading in <work>/starts.log; each
+         Metashape's console in <work>/runs; the answer file <work>/rebuild_answer.json; the
+         rebuild's graphics-card samples (every 10 s) in <work>/gpu_samples.log and its priorities
+         in <work>/priority.json. The scratch folder is removed at the end unless
+         REBUILD_REAL_WORK names it.
 
-Every Metashape here starts only after the GPU right-of-way reading, and never while a Voyager run
-or another Metashape (not started by this test) is live. It runs on the processor only
-(CUDA_VISIBLE_DEVICES empty, gpu_mask 0, --cpu-only), offscreen, with its own XDG_CONFIG_HOME and
-XDG_DATA_HOME, and never on a live, bench, Workbench or network path. Only a process this test
+Every Metashape here starts only after the GPU right-of-way reading. Without
+REBUILD_REAL_BESIDE_A_BUILD=1 it never starts while a Voyager run or another Metashape (not started
+by this test) is live; with it the reading is still taken and logged but the live run does not stop
+the test. Every Metashape runs on the processor only (CUDA_VISIBLE_DEVICES empty, gpu_mask 0),
+offscreen, at nice 19 and oom_score_adj 1000, with its own XDG_CONFIG_HOME and XDG_DATA_HOME, and
+never on a live, bench, Workbench or network path. The rebuild starts through src/run_rebuild.py
+with --cpu-only --give-way --memory-floor-gb, as manual edit starts it. Only a process this test
 started is ever ended by it, through its own handle. The registry is a scratch registry root.
 
-Run it from the clone root (the lead runs it after the GPU reading):
-    VOYAGER1_REBUILD_REAL=1 REBUILD_REAL_FRAMES=/path/to/frames /usr/bin/python3 tests/headless/test_rebuild_real.py
+Run it from the clone root; tests/headless/README.md has the full command.
 """
 import json
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -42,15 +51,25 @@ HERE = pathlib.Path(__file__).resolve().parent
 CLONE = HERE.parent.parent
 TESTS = HERE.parent
 sys.path.insert(0, str(TESTS))
+sys.path.insert(0, str(HERE))
+
+from make_scratch_frames import REFUSED_ROOTS  # noqa: E402
 
 ENABLE_ENV = "VOYAGER1_REBUILD_REAL"
 FRAMES_ENV = "REBUILD_REAL_FRAMES"
 WORK_ENV = "REBUILD_REAL_WORK"
 VICARIUS_ROOT_ENV = "REBUILD_REAL_VICARIUS_ROOT"
-DEFAULT_ROOT = "/mnt/rip/chain_build/rebuild-20261112/harness/vicarius"
+DEFAULT_ROOT = "/mnt/rip/vicarius_drive/vicarius"
+BESIDE_ENV = "REBUILD_REAL_BESIDE_A_BUILD"
+FLOOR_ENV = "REBUILD_REAL_MEMORY_FLOOR_GB"
+DEFAULT_FLOOR_GB = "60"
+SAMPLE_INTERVAL_S = 10
+FIND_INTERVAL_S = 1
+GIVE_WAY_NICE = 19
+GIVE_WAY_OOM = 1000
+NVIDIA_PIDS = ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"]
 SCRATCH_PARENT = "/mnt/rip/chain_build/rebuild-20261112/scratch"
 METASHAPE_DEFAULT = "/home/bizon/applications/metashape-pro_2_2_2_amd64/metashape-pro/metashape"
-REFUSED_ROOTS = ("/mnt/rip/driver_staging", "/mnt/rip/vicarius_drive", "/mnt/tear", "/volume")
 NETWORK_FS = ("nfs", "nfs4", "cifs", "smb", "smb2", "smb3", "fuse.sshfs", "fuse.cifs", "ceph")
 LABELS = ("TST_T1_2023ann", "TST_T1_2024ann", "TST_T1_2025ann")
 MIDDLE = LABELS[1]
@@ -60,6 +79,7 @@ MAKE_TIMEOUT_S = 3600
 READ_TIMEOUT_S = 600
 REBUILD_TIMEOUT_S = 4 * 3600
 END_TIMEOUT_S = 10
+LAUNCHER_END_S = 40
 NVIDIA_APPS = ["nvidia-smi", "--query-compute-apps=pid,gpu_uuid,used_memory", "--format=csv,noheader"]
 LIVE_PATTERN = "metashape|run_phase1"
 COMPARED = ("key", "label", "cameras", "aligned", "faces", "models", "textures", "transform", "region",
@@ -72,6 +92,105 @@ def fs_type(path):
     """The file system type name of the folder holding `path` (stat -f), or "" when unknown."""
     done = subprocess.run(["stat", "-f", "-c", "%T", str(path)], capture_output=True, text=True)
     return done.stdout.strip()
+
+
+def nice_and_oom(pid):
+    """(nice value, oom_score_adj) of process `pid` read from /proc, or None when it is gone."""
+    try:
+        with open("/proc/%d/stat" % pid) as fh:
+            nice = int(fh.read().rsplit(")", 1)[1].split()[16])
+        with open("/proc/%d/oom_score_adj" % pid) as fh:
+            return nice, int(fh.read())
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def descendants(root_pid):
+    """The pids of every process below `root_pid` (children, their children, and so on)."""
+    parents = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % name) as fh:
+                parents[int(name)] = int(fh.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+    found, frontier = set(), {root_pid}
+    while frontier:
+        frontier = {pid for pid, ppid in parents.items() if ppid in frontier and pid not in found}
+        found |= frontier
+    return found
+
+
+def memory_available_gb():
+    """MemAvailable from /proc/meminfo in GiB, or None."""
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return round(int(line.split()[1]) / 1048576, 1)
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def give_way_in_child():
+    """Between fork and exec: nice 19 and oom_score_adj 1000 for a Metashape this test starts."""
+    os.nice(GIVE_WAY_NICE)
+    with open("/proc/self/oom_score_adj", "w") as fh:
+        fh.write(str(GIVE_WAY_OOM))
+
+
+class RebuildWatch(threading.Thread):
+    """While the rebuild runs: record its Metashape's priorities and sample the cards every SAMPLE_INTERVAL_S."""
+
+    def __init__(self, launcher_pid, work):
+        """Watch the process tree below `launcher_pid`, writing into folder `work`."""
+        super().__init__(daemon=True)
+        self.launcher_pid, self.work = launcher_pid, pathlib.Path(work)
+        self.stop_event, self.priority, self.violations, self.samples = threading.Event(), None, [], 0
+
+    def metashape_pid(self):
+        """The pid of the rebuild's Metashape (a descendant whose command is named metashape), or None."""
+        for pid in sorted(descendants(self.launcher_pid)):
+            try:
+                with open("/proc/%d/cmdline" % pid, "rb") as fh:
+                    first = fh.read().split(b"\0")[0].decode(errors="replace")
+            except OSError:
+                continue
+            if os.path.basename(first).lower().startswith("metashape"):
+                return pid
+        return None
+
+    def sample(self):
+        """One card sample: the pids nvidia-smi lists against the launcher's descendants; log it."""
+        done = subprocess.run(NVIDIA_PIDS, capture_output=True, text=True, timeout=30)
+        listed = {int(x) for x in done.stdout.split() if x.strip().isdigit()}
+        mine = descendants(self.launcher_pid) | {self.launcher_pid}
+        clash = sorted(listed & mine)
+        if clash:
+            self.violations.append(clash)
+        self.samples += 1
+        with open(self.work / "gpu_samples.log", "a", encoding="utf-8") as log:
+            log.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "listed": sorted(listed),
+                                  "rebuild_pids": sorted(mine), "clash": clash, "rc": done.returncode}) + "\n")
+
+    def run(self):
+        """Find the Metashape and read its priorities once, then sample the cards until stopped."""
+        while not self.stop_event.is_set():
+            pid = self.metashape_pid() if self.priority is None else None
+            if pid is not None:
+                values = nice_and_oom(pid)
+                if values:
+                    self.priority = {"pid": pid, "nice": values[0], "oom_score_adj": values[1]}
+                    (self.work / "priority.json").write_text(json.dumps(self.priority), encoding="utf-8")
+            try:
+                self.sample()
+            except (OSError, subprocess.SubprocessError) as exc:
+                with open(self.work / "gpu_samples.log", "a", encoding="utf-8") as log:
+                    log.write(json.dumps({"error": str(exc)}) + "\n")
+            self.stop_event.wait(FIND_INTERVAL_S if self.priority is None else SAMPLE_INTERVAL_S)
 
 
 def files_listing(folder):
@@ -100,7 +219,10 @@ class RebuildRealRun(unittest.TestCase):
         cls.metashape = os.environ.get("METASHAPE_PATH", METASHAPE_DEFAULT)
         cls.frames = pathlib.Path(os.environ.get(FRAMES_ENV, ""))
         cls.root = pathlib.Path(os.environ.get(VICARIUS_ROOT_ENV, DEFAULT_ROOT))
+        cls.beside = os.environ.get(BESIDE_ENV) == "1"
+        cls.watch = None
         cls.guard()
+        cls.live_registry_before = cls.live_registry_listing()
         cls.project = cls.work / FOLDER_NAME
         cls.psx = cls.project / PSX_NAME
         cls.run_make()
@@ -108,16 +230,23 @@ class RebuildRealRun(unittest.TestCase):
         cls.listing_before = files_listing(str(cls.psx.with_suffix(".files")))
         cls.seed_registry()
         cls.exit_code = cls.run_rebuild()
+        cls.live_registry_after = cls.live_registry_listing()
         cls.after = cls.read_chunks("after")
         cls.listing_after = files_listing(str(cls.psx.with_suffix(".files")))
 
     @classmethod
     def tearDownClass(cls):
         """End anything this test started that still runs (by its own handle) and remove the scratch folder."""
+        if cls.watch is not None:
+            cls.watch.stop_event.set()
         for process in cls.started:
             if process.poll() is None:
-                process.kill()
-                process.wait(END_TIMEOUT_S)
+                process.terminate()          # a launcher ends its own Metashape group on SIGTERM
+                try:
+                    process.wait(LAUNCHER_END_S)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(END_TIMEOUT_S)
         if not cls.keep:
             shutil.rmtree(cls.work, ignore_errors=True)
             print("scratch folder removed: %s (exists: %s)" % (cls.work, cls.work.exists()))
@@ -131,7 +260,7 @@ class RebuildRealRun(unittest.TestCase):
 
     @classmethod
     def guard(cls):
-        """Refuse a work folder on a live, bench, Workbench or network path, a missing input, or a live run."""
+        """Refuse a work folder on a live, bench, Workbench or network path, a missing input, or (unless beside a build) a live run."""
         work = str(cls.work.resolve())
         if work.startswith(REFUSED_ROOTS) or fs_type(work) in NETWORK_FS:
             raise RuntimeError("%s is a live, bench, Workbench or network path; the real run is scratch only" % work)
@@ -154,41 +283,64 @@ class RebuildRealRun(unittest.TestCase):
 
     @classmethod
     def reading(cls, label):
-        """Write the GPU right-of-way reading for one start; refuse when a run that is not ours is live."""
+        """Write the GPU and memory reading for one start; refuse a live run that is not ours unless beside a build."""
         apps = subprocess.run(NVIDIA_APPS, capture_output=True, text=True, timeout=30).stdout.strip().splitlines()
         live = cls.live_processes()
         with open(cls.work / "starts.log", "a", encoding="utf-8") as log:
-            log.write(json.dumps({"label": label, "compute_apps": apps, "live": live}) + "\n")
-        if live:
+            log.write(json.dumps({"label": label, "compute_apps": apps, "live": live,
+                                  "beside_a_build": cls.beside, "mem_available_gb": memory_available_gb()}) + "\n")
+        if live and not cls.beside:
             raise RuntimeError("a Metashape or Voyager 1 run is live (%s); this test stands aside" % live[0][:120])
 
     @classmethod
     def environment(cls, extra=None):
         """The environment of every start: no card, no display, its own settings folders, the scratch registry."""
         env = {k: v for k, v in os.environ.items() if k != "DISPLAY"}
-        env.update(CUDA_VISIBLE_DEVICES="", XDG_CONFIG_HOME=str(cls.work / "xdg" / "config"),
+        env.update(CUDA_VISIBLE_DEVICES="", QT_QPA_PLATFORM="offscreen", XDG_CONFIG_HOME=str(cls.work / "xdg" / "config"),
                    XDG_DATA_HOME=str(cls.work / "xdg" / "data"), VICARIUS_ROOT=str(cls.root),
                    VICARIUS_3D_REGISTRY_ROOT=str(cls.work / "registry"))
         env.update(extra or {})
         return env
 
     @classmethod
-    def run_metashape(cls, label, arguments, timeout):
-        """Start one Metashape after the reading, wait for it, return its exit code."""
+    def run_command(cls, label, command, timeout, extra_env=None, watch=False):
+        """Start one process after the reading at nice 19 and oom_score_adj 1000, wait for it, return its exit code."""
         cls.reading(label)
         runs = cls.work / "runs"
         runs.mkdir(exist_ok=True)
         with open(runs / (label + ".console.log"), "w", encoding="utf-8") as console:
-            process = subprocess.Popen([cls.metashape, *map(str, arguments), "-platform", "offscreen"],
-                                       env=cls.environment(), stdout=console, stderr=subprocess.STDOUT,
-                                       start_new_session=True)
+            process = subprocess.Popen(command, env=cls.environment(extra_env), stdout=console,
+                                       stderr=subprocess.STDOUT, start_new_session=True,
+                                       preexec_fn=give_way_in_child)
             cls.started.append(process)
+            if watch:
+                cls.watch = RebuildWatch(process.pid, cls.work)
+                cls.watch.start()
             try:
                 return process.wait(timeout)
             except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(END_TIMEOUT_S)
+                process.terminate()
+                try:
+                    process.wait(LAUNCHER_END_S)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(END_TIMEOUT_S)
                 raise RuntimeError("%s did not end within %d s; see %s" % (label, timeout, runs))
+            finally:
+                if cls.watch is not None:
+                    cls.watch.stop_event.set()
+                    cls.watch.join(60)
+
+    @classmethod
+    def run_metashape(cls, label, arguments, timeout):
+        """Start one Metashape (scratch maker or reader), wait for it, return its exit code."""
+        return cls.run_command(label, [cls.metashape, *map(str, arguments), "-platform", "offscreen"], timeout)
+
+    @classmethod
+    def live_registry_listing(cls):
+        """{path: (size, mtime_ns)} of the live registry library folder's data files, to show none was written."""
+        folder = cls.root / "_METADATA" / "3d"
+        return {p.name: (p.stat().st_size, p.stat().st_mtime_ns) for p in folder.glob("*.csv")}
 
     @classmethod
     def run_make(cls):
@@ -230,11 +382,15 @@ class RebuildRealRun(unittest.TestCase):
 
     @classmethod
     def run_rebuild(cls):
-        """The rebuild script on the middle chunk from filtering, through every stage, on the processor."""
+        """The rebuild through src/run_rebuild.py, as manual edit starts it, from filtering through every stage."""
         answer = cls.work / "rebuild_answer.json"
-        arguments = ["-r", CLONE / "src" / "rebuild_timepoint.py", cls.project, "--psx", cls.psx, "--chunk", MIDDLE,
-                     "--start-stage", "filtering", "--answer", answer, "--by", "LO", "--cpu-only"]
-        return cls.run_metashape("rebuild", arguments, REBUILD_TIMEOUT_S)
+        tmp = cls.work / "tmp"
+        floor = os.environ.get(FLOOR_ENV, DEFAULT_FLOOR_GB)
+        command = ["/usr/bin/python3", CLONE / "src" / "run_rebuild.py", cls.project, "--psx", cls.psx,
+                   "--chunk", MIDDLE, "--start-stage", "filtering", "--answer", answer, "--by", "LO",
+                   "--cpu-only", "--give-way", "--memory-floor-gb", floor]
+        extra = {"METASHAPE_PATH": cls.metashape, "TMPDIR": str(tmp)}
+        return cls.run_command("rebuild", [str(c) for c in command], REBUILD_TIMEOUT_S, extra, watch=True)
 
     # -- the claims ---------------------------------------------------------------
 
@@ -245,6 +401,22 @@ class RebuildRealRun(unittest.TestCase):
     def test_the_script_rebuilt_the_middle_timepoint(self):
         self.assertEqual(self.exit_code, 0, self.answer())
         self.assertEqual(self.answer()["outcome"], "rebuilt")
+
+    def test_the_rebuild_never_held_a_graphics_card(self):
+        """nvidia-smi never listed the rebuild's Metashape or any descendant of its launcher."""
+        self.assertIsNotNone(self.watch, "the rebuild was not watched")
+        self.assertGreaterEqual(self.watch.samples, 1)
+        self.assertEqual(self.watch.violations, [])
+
+    def test_the_rebuilds_metashape_ran_at_nice_19_and_oom_1000(self):
+        priority = self.watch.priority if self.watch else None
+        self.assertIsNotNone(priority, "the rebuild's Metashape was never seen running")
+        self.assertEqual((priority["nice"], priority["oom_score_adj"]), (GIVE_WAY_NICE, GIVE_WAY_OOM))
+
+    def test_the_registry_was_the_scratch_one_and_the_live_one_did_not_change(self):
+        self.assertEqual(os.path.realpath(self.registry.ROOT), os.path.realpath(self.work / "registry"))
+        self.assertEqual(self.live_registry_after, self.live_registry_before)
+        self.assertTrue((self.work / "registry").is_dir())
 
     def test_three_chunks_with_the_same_keys_in_the_same_order(self):
         self.assertEqual([(c["key"], c["label"]) for c in self.after], [(c["key"], c["label"]) for c in self.before])
