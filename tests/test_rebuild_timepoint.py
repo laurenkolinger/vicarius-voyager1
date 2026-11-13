@@ -565,6 +565,25 @@ class CommitPointTests(Base):
         self.assertEqual(rebuild_timepoint.record_answer(fx.answer)[0], 0)
         self.assertIs(self.read_answer(fx)["registry_recorded"], True)
 
+    def test_a_registry_error_in_record_answer_is_said_on_stderr_and_exits_1(self):
+        fx = self.fixture("filtering")
+        self.killed_at_the_registry_write(fx)
+        import contextlib
+        import io
+        import rebuild_timepoint
+
+        def record(rid, outcome, **kw):
+            raise ValueError("figure outside the columns")
+
+        err = io.StringIO()
+        with mock.patch.object(fx.step1.registry_client, "record_rebuild", record), contextlib.redirect_stderr(err):
+            code, message = rebuild_timepoint.record_answer(fx.answer)
+        self.assertEqual(code, 1)
+        self.assertIn("figure outside the columns", message)
+        self.assertIn("ValueError", err.getvalue())
+        self.assertIn(fx.answer, err.getvalue())
+        self.assertIs(self.read_answer(fx)["registry_recorded"], False)
+
     def test_a_stopped_after_run_and_a_failed_run_write_no_figure_and_no_commit(self):
         fx = self.fixture("filtering")
         code, answer, log = fx.run(fx.argv(**{"--stop-after": "mesh"}))

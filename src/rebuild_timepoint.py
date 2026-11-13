@@ -777,7 +777,9 @@ def record_answer(path):
     try:
         record_rebuilt_in_registry(registry_client, answer)
     except Exception as exc:
-        return EXIT_FAILED, sentence("The registry write for %s failed (%s: %s)" % (answer["readable_id"], type(exc).__name__, exc))
+        failure = sentence("The registry write for %s failed (%s: %s)" % (answer["readable_id"], type(exc).__name__, exc))
+        print("record_answer: %s [answer file %s]" % (failure, path), file=sys.stderr)
+        return EXIT_FAILED, failure
     answer["registry_recorded"] = True
     try:
         write_answer(path, answer)
