@@ -26,8 +26,15 @@ ARGV = ["/bench/BID_T2_3D", "--psx", "/bench/BID_T2_3D/x.psx", "--chunk", "BID_T
 
 
 class Done(object):
+    """A process stand-in that has already ended."""
+
+    pid = 0
+
     def __init__(self, returncode):
         self.returncode = returncode
+
+    def poll(self):
+        return self.returncode
 
 
 class RunnerSpy(object):
@@ -44,7 +51,7 @@ class RunnerSpy(object):
 class LauncherTests(unittest.TestCase):
     def test_the_metashape_command_is_the_exact_list(self):
         spy = RunnerSpy()
-        run_rebuild.main(ARGV, finder=lambda: "/opt/ms/metashape", runner=spy)
+        run_rebuild.main(ARGV, finder=lambda: "/opt/ms/metashape", popen=spy)
         command, kwargs = spy.calls[0]
         self.assertEqual(command, ["/opt/ms/metashape", "-r", str(run_rebuild.REBUILD_SCRIPT)] + ARGV)
         self.assertTrue(str(run_rebuild.REBUILD_SCRIPT).endswith("src/rebuild_timepoint.py"))
@@ -54,15 +61,15 @@ class LauncherTests(unittest.TestCase):
     def test_the_exit_code_is_passed_through(self):
         for code in (0, 1, 2, 42):
             with self.subTest(code=code):
-                self.assertEqual(run_rebuild.main(ARGV, finder=lambda: "m", runner=RunnerSpy(code)), code)
+                self.assertEqual(run_rebuild.main(ARGV, finder=lambda: "m", popen=RunnerSpy(code)), code)
 
     def test_a_process_ended_by_a_signal_is_a_failure(self):
-        self.assertEqual(run_rebuild.main(ARGV, finder=lambda: "m", runner=RunnerSpy(-9)), 1)
+        self.assertEqual(run_rebuild.main(ARGV, finder=lambda: "m", popen=RunnerSpy(-9)), 1)
 
     def test_hostile_arguments_stay_single_list_items(self):
         hostile = ARGV + ["--job", "a b; rm -rf /; $(x) `y` \n'\""]
         spy = RunnerSpy()
-        run_rebuild.main(hostile, finder=lambda: "m", runner=spy)
+        run_rebuild.main(hostile, finder=lambda: "m", popen=spy)
         self.assertEqual(spy.calls[0][0][-1], "a b; rm -rf /; $(x) `y` \n'\"")
         self.assertIsInstance(spy.calls[0][0], list)
 
@@ -75,7 +82,7 @@ class LauncherTests(unittest.TestCase):
                 raise RuntimeError("Metashape Pro not found")
 
             spy = RunnerSpy()
-            self.assertEqual(run_rebuild.main(argv, finder=missing, runner=spy), 2)
+            self.assertEqual(run_rebuild.main(argv, finder=missing, popen=spy), 2)
             self.assertEqual(spy.calls, [])
             with open(answer, encoding="utf-8") as fh:
                 data = json.load(fh)
@@ -85,11 +92,11 @@ class LauncherTests(unittest.TestCase):
 
     def test_a_metashape_that_cannot_start_is_a_refusal(self):
         spy = RunnerSpy(error=OSError(13, "Permission denied"))
-        self.assertEqual(run_rebuild.main(ARGV, finder=lambda: "m", runner=spy), 2)
+        self.assertEqual(run_rebuild.main(ARGV, finder=lambda: "m", popen=spy), 2)
 
     def test_no_arguments_is_a_refusal(self):
         spy = RunnerSpy()
-        self.assertEqual(run_rebuild.main([], finder=lambda: "m", runner=spy), 2)
+        self.assertEqual(run_rebuild.main([], finder=lambda: "m", popen=spy), 2)
         self.assertEqual(spy.calls, [])
 
     def test_the_source_never_uses_a_shell(self):
