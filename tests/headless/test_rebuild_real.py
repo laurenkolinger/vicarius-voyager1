@@ -254,6 +254,9 @@ class RebuildRealRun(unittest.TestCase):
         cls.beside = os.environ.get(BESIDE_ENV) == "1"
         cls.use_cards = os.environ.get(USE_CARDS_ENV) == "1"
         cls.by = os.environ.get(BY_ENV, DEFAULT_BY)
+        # The scratch registry root is set before anything imports the registry library: loading the
+        # manual edit gate imports it, and registry.py reads its root once, at import.
+        os.environ["VICARIUS_3D_REGISTRY_ROOT"] = str(cls.work / "registry")
         cls.gate = real_gpu.load_gate() if cls.use_cards else None
         cls.watch = None
         cls.guard()
@@ -430,9 +433,15 @@ class RebuildRealRun(unittest.TestCase):
     @classmethod
     def seed_registry(cls):
         """Three rows in review in a scratch registry root, their processing location the scratch folder."""
-        os.environ["VICARIUS_3D_REGISTRY_ROOT"] = str(cls.work / "registry")
+        scratch_root = (cls.work / "registry").resolve()
+        os.environ["VICARIUS_3D_REGISTRY_ROOT"] = str(scratch_root)
         sys.path.insert(0, str(cls.root / "_METADATA" / "3d"))
+        import importlib
         import registry
+        registry = importlib.reload(registry)
+        if pathlib.Path(registry.ROOT).resolve() != scratch_root:
+            raise RuntimeError("the registry library points at %s, not the scratch root %s, so nothing is "
+                               "seeded" % (registry.ROOT, scratch_root))
         from status_seed import seed_status
         cls.registry = registry
         for label in LABELS:
