@@ -405,9 +405,17 @@ class RebuildRealRun(unittest.TestCase):
 
     @classmethod
     def live_registry_listing(cls):
-        """{path: (size, mtime_ns)} of the live registry library folder's data files, to show none was written."""
+        """{file name: lines naming a scratch label} in the live registry library folder's data files.
+
+        A Voyager build running beside the check writes these files too, so their sizes and times change; only
+        a line naming one of the check's own labels would be this check's write.
+        """
         folder = cls.root / "_METADATA" / "3d"
-        return {p.name: (p.stat().st_size, p.stat().st_mtime_ns) for p in folder.glob("*.csv")}
+        listing = {}
+        for path in sorted(folder.glob("*.csv")):
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                listing[path.name] = [line for line in fh if any(label in line for label in LABELS)]
+        return listing
 
     @classmethod
     def run_make(cls):
