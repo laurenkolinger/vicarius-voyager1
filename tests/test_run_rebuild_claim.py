@@ -12,7 +12,12 @@ Run from github_repo:  python3 tests/test_run_rebuild_claim.py
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
+
+# The live gate imports the registry library, which reads its root once at import: point it at a throwaway
+# folder before anything here can import it, so no test of this file can write the live registry.
+os.environ["VICARIUS_3D_REGISTRY_ROOT"] = tempfile.mkdtemp(prefix="claimtest-registry-")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "headless"))
