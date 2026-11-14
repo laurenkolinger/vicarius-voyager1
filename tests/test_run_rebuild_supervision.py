@@ -146,6 +146,17 @@ class FloorTests(Base):
         self.assertEqual(code, 0)
         self.assertEqual(self.answer_data()["outcome"], "rebuilt")
 
+    def test_the_childs_finished_answer_decides_the_exit_code(self):
+        """Metashape ended with 1 after the script answered rebuilt: the launcher exits 0, as the answer says."""
+        os.environ["STANDIN_MODE"] = "answer_exit1"
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.answer_data()["outcome"], "rebuilt")
+
+    def test_no_answer_keeps_the_childs_exit_code(self):
+        """With no finished answer the child's own exit code stands."""
+        os.environ["STANDIN_MODE"] = "ok"
+        self.assertEqual(self.run_main(), 0)
+
     def test_a_bad_floor_is_a_refusal(self):
         for value in ("abc", "-1", "0", "nan", "inf"):
             with self.subTest(value=value):

@@ -3,7 +3,7 @@
 Module:  tests/standin_metashape.py
 Purpose: A stand-in for the Metashape executable, used by the launcher's tests. The launcher runs it as
          `standin_metashape.py -r <script> <arguments>`; STANDIN_MODE picks what it does. Never real Metashape.
-Inputs:  STANDIN_MODE (ok, hang, wait, ignore_term, answer, answer_hang, grandchild), STANDIN_DIR (a folder it writes into).
+Inputs:  STANDIN_MODE (ok, hang, wait, ignore_term, answer, answer_exit1, answer_hang, grandchild), STANDIN_DIR (a folder it writes into).
 Outputs: STANDIN_DIR/env.json (its environment), STANDIN_DIR/pid (its pid), STANDIN_DIR/grandchild_pid.
 """
 import json
@@ -42,6 +42,12 @@ def main():
         with open(path, "w") as fh:
             json.dump({"protocol": 1, "outcome": "rebuilt", "reason": "", "finished_at": "2026-11-13T00:00:00-04:00"}, fh)
         return 0
+    if mode == "answer_exit1":
+        # Real Metashape can end with code 1 after the script answered and returned 0.
+        path = sys.argv[sys.argv.index("--answer") + 1]
+        with open(path, "w") as fh:
+            json.dump({"protocol": 1, "outcome": "rebuilt", "reason": "", "finished_at": "2026-11-13T00:00:00-04:00"}, fh)
+        return 1
     if mode == "answer_hang":
         path = sys.argv[sys.argv.index("--answer") + 1]
         with open(path, "w") as fh:

@@ -415,7 +415,10 @@ def run_child(argv, command, env, give_way, floor, meminfo_path, poll_interval, 
         memory = MemoryWatch(floor, meminfo_path) if floor else None
         code = watch_child(proc, stop, memory, poll_interval)
         if code is None:
-            return exit_code_of(proc)
+            # The answer file is the commit point: real Metashape can exit 1 after the script answered and
+            # returned 0, so a finished answer written during this run decides the code.
+            outcome = finished_outcome(path, before)
+            return FINISHED_OUTCOMES[outcome] if outcome else exit_code_of(proc)
         end_group(proc, term_grace)
     finally:
         restore_handlers(old)
