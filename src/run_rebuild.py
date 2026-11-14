@@ -47,6 +47,10 @@ MEMINFO_PATH = "/proc/meminfo"
 POLL_INTERVAL_S = 3.0
 TICK_S = 0.1
 TERM_GRACE_S = 20.0
+# Real Metashape can keep running, busy, after the script has written its finished answer and returned
+# (seen 2026-11-14: about ten cores for over six minutes). After this many seconds it is ended.
+EXIT_GRACE_S = 60.0
+ANSWERED_NO_EXIT = "answered_no_exit"
 KILL_WAIT_S = 5.0
 UNREADABLE_LIMIT = 3
 KIB_PER_GIB = 1024 * 1024
@@ -360,27 +364,35 @@ def write_stop_answer(argv, started, code, reason):
 # --- running the child ------------------------------------------------------
 
 
-def watch_child(proc, stop, memory, poll_interval, sleep=time.sleep):
+def watch_child(proc, stop, memory, poll_interval, sleep=time.sleep, answered=None, exit_grace=EXIT_GRACE_S):
     """Wait for the child; return None when it ended by itself, else the reason code of the stop.
 
     Parameters:
         proc: the child process.
         stop: the StopRequest the signal handlers set.
         memory: a MemoryWatch, or None when no floor was given.
-        poll_interval: seconds between memory reads (the first read comes after one interval).
+        poll_interval: seconds between memory reads and answer reads (the first comes after one interval).
+        answered: a function returning True once the child has written a finished answer, or None.
+        exit_grace: seconds the child may keep running after its finished answer.
 
     Returns:
         None when the child ended; "stopped_by_signal" when the launcher was asked to stop;
-        "memory_floor" when memory fell below the floor.
+        "memory_floor" when memory fell below the floor; ANSWERED_NO_EXIT when the child answered and
+        was still running exit_grace seconds later.
     """
     next_read = time.monotonic() + poll_interval
+    answered_by = None
     while proc.poll() is None:
         if stop.signum:
             return "stopped_by_signal"
-        if memory is not None and time.monotonic() >= next_read:
+        if time.monotonic() >= next_read:
             next_read = time.monotonic() + poll_interval
-            if memory.below_floor():
+            if memory is not None and memory.below_floor():
                 return "memory_floor"
+            if answered_by is None and answered is not None and answered():
+                answered_by = time.monotonic() + exit_grace
+        if answered_by is not None and time.monotonic() >= answered_by:
+            return ANSWERED_NO_EXIT
         sleep(min(poll_interval, TICK_S))
     return None
 
@@ -400,7 +412,8 @@ def exit_code_of(proc):
     return proc.returncode if proc.returncode is not None and proc.returncode >= 0 else EXIT_FAILED
 
 
-def run_child(argv, command, env, give_way, floor, meminfo_path, poll_interval, term_grace, popen):
+def run_child(argv, command, env, give_way, floor, meminfo_path, poll_interval, term_grace, popen,
+              exit_grace=EXIT_GRACE_S):
     """Start the child in its own group, watch it, end it when it must stop; return the launcher's exit code."""
     started = datetime.datetime.now(AST).isoformat(timespec="seconds")
     path = value_after(argv, "--answer")
@@ -413,7 +426,8 @@ def run_child(argv, command, env, give_way, floor, meminfo_path, poll_interval, 
         if give_way:
             confirm_oom_score(proc.pid)
         memory = MemoryWatch(floor, meminfo_path) if floor else None
-        code = watch_child(proc, stop, memory, poll_interval)
+        code = watch_child(proc, stop, memory, poll_interval, answered=lambda: bool(finished_outcome(path, before)),
+                           exit_grace=exit_grace)
         if code is None:
             # The answer file is the commit point: real Metashape can exit 1 after the script answered and
             # returned 0, so a finished answer written during this run decides the code.
@@ -449,7 +463,7 @@ def restore_handlers(old):
 
 
 def main(argv=None, finder=None, popen=None, meminfo_path=MEMINFO_PATH, poll_interval=POLL_INTERVAL_S,
-         term_grace=TERM_GRACE_S):
+         term_grace=TERM_GRACE_S, exit_grace=EXIT_GRACE_S):
     """Run the rebuild script under Metashape; return its exit code.
 
     Parameters:
@@ -459,6 +473,7 @@ def main(argv=None, finder=None, popen=None, meminfo_path=MEMINFO_PATH, poll_int
         meminfo_path: the meminfo file the memory floor reads.
         poll_interval: seconds between memory reads.
         term_grace: seconds between SIGTERM and SIGKILL when a stop ends the child.
+        exit_grace: seconds the child may keep running after it wrote its finished answer.
     """
     argv = list(sys.argv[1:] if argv is None else argv)
     sys.path.insert(0, str(SRC_DIR))
@@ -477,7 +492,7 @@ def main(argv=None, finder=None, popen=None, meminfo_path=MEMINFO_PATH, poll_int
     env = child_environment(CPU_ONLY_FLAG in rest, tmpdir)
     try:
         return run_child(rest, command, env, give_way, floor, meminfo_path, poll_interval, term_grace,
-                         popen or subprocess.Popen)
+                         popen or subprocess.Popen, exit_grace)
     except OSError as exc:
         return refuse(argv, "Metashape could not be started (%s)." % exc)
 

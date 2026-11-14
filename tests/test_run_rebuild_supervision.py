@@ -152,6 +152,17 @@ class FloorTests(Base):
         self.assertEqual(self.run_main(), 0)
         self.assertEqual(self.answer_data()["outcome"], "rebuilt")
 
+    def test_a_child_that_answered_and_keeps_running_is_ended_after_the_grace(self):
+        """Real Metashape can stay busy after the script answered; the launcher ends it and keeps the answer."""
+        os.environ["STANDIN_MODE"] = "answer_hang"
+        started = time.monotonic()
+        code = self.run_main(exit_grace=0.5)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.answer_data()["outcome"], "rebuilt")
+        pid = int(open(os.path.join(self.dir, "pid")).read())
+        self.assertFalse(os.path.exists("/proc/%d" % pid) and open("/proc/%d/stat" % pid).read().split()[2] != "Z")
+
     def test_no_answer_keeps_the_childs_exit_code(self):
         """With no finished answer the child's own exit code stands."""
         os.environ["STANDIN_MODE"] = "ok"
