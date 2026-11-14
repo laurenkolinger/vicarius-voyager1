@@ -5,12 +5,16 @@ Purpose: Build the scratch project the real rebuild test runs on: a folder named
          model, a texture and an elevation model, so the rebuild proves they are replaced
          in place; the two outer chunks also get a hand marker pair, a scale bar, a cropped
          region and a transform), its frames, and an analysis_params.yaml at low depth map
-         quality so the whole run takes minutes on the processor.
+         quality so the whole run takes minutes. By default it runs on the processor only; with
+         REBUILD_REAL_USE_CARDS=1 the depth maps and the model are built on the cards the
+         environment's CUDA_VISIBLE_DEVICES pins (every card when it is not set).
 Inputs:  argv: <work folder> <frames folder>. The frames folder holds 40 to 80 quarter size
          photos (REBUILD_REAL_FRAMES); each chunk gets a copy of them under frames/<label>/.
+         REBUILD_REAL_USE_CARDS=1 (see above).
 Outputs: <work>/TST_T1_3D/{TST_T1_2023_2025.psx, .files, frames/, analysis_params.yaml}.
 Launch:  metashape -r make_rebuild_scratch.py <work> <frames> -platform offscreen, with
-         CUDA_VISIBLE_DEVICES empty and its own XDG_CONFIG_HOME (see test_rebuild_real.py).
+         its own XDG_CONFIG_HOME (see test_rebuild_real.py); without REBUILD_REAL_USE_CARDS the
+         environment hides every card (CUDA_VISIBLE_DEVICES empty).
 
 Python 3.9 (Metashape's). Refuses a work folder on a live or bench path.
 """
@@ -36,6 +40,8 @@ REGION_CROP = 0.8
 HAND_BAR_METRES = 1.0
 TRANSFORM_SHIFT = (0.1, 0.2, 0.3)
 HAND_MARKERS = ("past", "point 5")
+USE_CARDS_ENV = "REBUILD_REAL_USE_CARDS"
+HERE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                         "analysis_params.yaml")
 
@@ -53,12 +59,39 @@ def photos_in(frames):
     return files
 
 
+def use_cards():
+    """True when REBUILD_REAL_USE_CARDS=1: the scratch project is built on the pinned cards."""
+    return os.environ.get(USE_CARDS_ENV) == "1"
+
+
+def set_gpu_mask():
+    """Set Metashape's gpu_mask: 0 on the processor-only run, else the cards CUDA_VISIBLE_DEVICES pins.
+
+    Raises:
+        ValueError: a pinned card nvidia-smi or Metashape does not list, or no card at all with cards asked for.
+        RuntimeError: nvidia-smi cannot be read.
+    """
+    if not use_cards():
+        Metashape.app.gpu_mask = 0
+        return
+    sys.path.insert(0, HERE)
+    import real_gpu
+    devices = Metashape.app.enumGPUDevices()
+    lines = real_gpu.nvidia_bus_lines()
+    mask = real_gpu.pinned_gpu_mask(os.environ.get("CUDA_VISIBLE_DEVICES", ""), devices, lines)
+    if not mask:
+        raise ValueError("%s=1 but no graphics card is enabled" % USE_CARDS_ENV)
+    Metashape.app.gpu_mask = mask
+    Metashape.app.cpu_enable = False
+    print("scratch project on the cards: gpu_mask %d of %d devices" % (mask, len(devices)))
+
+
 def write_params(folder):
-    """Write analysis_params.yaml: the clone's own template at low quality, on the processor, no card."""
+    """Write analysis_params.yaml: the clone's own template at low quality; on the cards only when asked."""
     with open(TEMPLATE, encoding="utf-8") as fh:
         params = yaml.safe_load(fh)
     proc = params["processing"]
-    proc["use_gpu"] = False
+    proc["use_gpu"] = use_cards()
     defaults = proc["metashape"]["defaults"]
     defaults.update(downscale=MATCH_DOWNSCALE, keypoint_limit=KEYPOINT_LIMIT, depth_downscale=DEPTH_DOWNSCALE,
                     face_count="LowFaceCount")
@@ -117,7 +150,7 @@ def main(argv):
     if os.path.exists(folder):
         raise ValueError("%s already exists; a scratch project is never written over" % folder)
     photos = photos_in(frames)
-    Metashape.app.gpu_mask = 0
+    set_gpu_mask()
     os.makedirs(folder)
     for label in LABELS:
         target = os.path.join(folder, "frames", label)

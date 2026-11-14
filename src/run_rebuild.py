@@ -13,8 +13,12 @@ Inputs:  python3 src/run_rebuild.py <bench folder> --psx <psx> --chunk <readable
            --memory-floor-gb N  read MemAvailable every 3 s; below N GiB (or /proc/meminfo unreadable three
                                 reads running) end the child's process group and answer stopped, reason_code
                                 memory_floor, exit 0.
-           --give-way           the child runs at nice 19, ionice idle class, oom_score_adj 1000.
+           --give-way           the child runs at oom_score_adj 1000 (the kernel ends it first); its processor
+                                share and disk priority stay normal.
          --cpu-only also starts the child with CUDA_VISIBLE_DEVICES empty, so it cannot see a graphics card.
+         Without --cpu-only the environment reaches Metashape unchanged, CUDA_VISIBLE_DEVICES included.
+         A caller may stop (SIGSTOP) the Metashape tree but never the launcher; before it ends a group the
+         launcher sends SIGCONT, so a stopped tree can take the SIGTERM.
          TMPDIR (when set) is made if missing and refused when it lies under the synced drive.
          METASHAPE_PATH names the Metashape executable when it is not at the usual place.
 Outputs: the exit code. A refusal (no Metashape, a bad flag, a TMPDIR on the synced drive) or a stop
@@ -24,7 +28,6 @@ Outputs: the exit code. A refusal (no Metashape, a bad flag, a TMPDIR on the syn
 import datetime
 import math
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -47,7 +50,6 @@ TERM_GRACE_S = 20.0
 KILL_WAIT_S = 5.0
 UNREADABLE_LIMIT = 3
 KIB_PER_GIB = 1024 * 1024
-GIVE_WAY_NICE = 19
 GIVE_WAY_OOM_SCORE = 1000
 FLOOR_FLAG = "--memory-floor-gb"
 GIVE_WAY_FLAG = "--give-way"
@@ -196,24 +198,11 @@ def read_oom_score(pid):
 
 
 def give_way_in_child():
-    """Runs in the child between fork and exec: nice 19 and the highest oom_score_adj, both best effort."""
-    try:
-        os.nice(GIVE_WAY_NICE)
-    except OSError:
-        pass
+    """Runs in the child between fork and exec: the highest oom_score_adj, best effort."""
     try:
         write_oom_score("self")
     except OSError:
         pass
-
-
-def with_idle_io(command):
-    """`command` run under `ionice -c 3` (idle class); unchanged, with a note on stderr, when ionice is missing."""
-    ionice = shutil.which("ionice")
-    if not ionice:
-        print("give-way: ionice is not installed, so the rebuild runs at the normal disk priority.", file=sys.stderr)
-        return command
-    return [ionice, "-c", "3"] + command
 
 
 def confirm_oom_score(pid):
@@ -302,7 +291,10 @@ def wait_group_gone(proc, pgid, seconds):
 
 
 def end_group(proc, grace=TERM_GRACE_S):
-    """End the child's whole process group: SIGTERM, wait up to `grace` seconds, then SIGKILL.
+    """End the child's whole process group: SIGCONT, SIGTERM, wait up to `grace` seconds, then SIGKILL.
+
+    SIGCONT goes first because a caller may have stopped the Metashape tree (Freeze); a stopped process
+    does not act on SIGTERM until it is continued.
 
     The child started in its own session, so its group id is its pid. The group id is checked against the
     launcher's own group first, so the launcher can never signal itself or its caller.
@@ -310,6 +302,7 @@ def end_group(proc, grace=TERM_GRACE_S):
     pgid = proc.pid
     if pgid <= 1 or pgid == os.getpgrp():
         return
+    send_to_group(pgid, signal.SIGCONT)
     send_to_group(pgid, signal.SIGTERM)
     if not wait_group_gone(proc, pgid, grace):
         send_to_group(pgid, signal.SIGKILL)
@@ -415,8 +408,6 @@ def run_child(argv, command, env, give_way, floor, meminfo_path, poll_interval, 
     stop = StopRequest()
     old = install_handlers(stop)
     try:
-        if give_way:
-            command = with_idle_io(command)
         proc = popen(command, env=env, cwd=str(GITHUB_REPO_DIR), shell=False, start_new_session=True,
                      preexec_fn=give_way_in_child if give_way else None)
         if give_way:

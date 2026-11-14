@@ -17,24 +17,40 @@ Inputs:  VOYAGER1_REBUILD_REAL=1 to run at all (skipped otherwise);
          record_timepoint_rebuild (default: /mnt/rip/vicarius_drive/vicarius; the library is only
          imported, the registry root is the scratch one);
          REBUILD_REAL_BESIDE_A_BUILD=1 to run beside a live Voyager run or another Metashape;
-         REBUILD_REAL_MEMORY_FLOOR_GB for the rebuild launcher's memory floor (default 60).
+         REBUILD_REAL_MEMORY_FLOOR_GB for the rebuild launcher's memory floor (default 60);
+         REBUILD_REAL_USE_CARDS=1 to use the graphics cards the way manual edit does (see below);
+         REBUILD_REAL_BY for the initials the claim carries (default LO).
 Outputs: unittest results; every start's GPU and memory reading in <work>/starts.log; each
          Metashape's console in <work>/runs; the answer file <work>/rebuild_answer.json; the
-         rebuild's graphics-card samples (every 10 s) in <work>/gpu_samples.log and its priorities
-         in <work>/priority.json. The scratch folder is removed at the end unless
+         rebuild's graphics-card samples (every 10 s) in <work>/gpu_samples.log, its priority
+         in <work>/priority.json and, with cards, every claim and release in <work>/claims.log. The scratch folder is removed at the end unless
          REBUILD_REAL_WORK names it.
 
 Every Metashape here starts only after the GPU right-of-way reading. Without
 REBUILD_REAL_BESIDE_A_BUILD=1 it never starts while a Voyager run or another Metashape (not started
 by this test) is live; with it the reading is still taken and logged but the live run does not stop
-the test. Every Metashape runs on the processor only (CUDA_VISIBLE_DEVICES empty, gpu_mask 0),
-offscreen, at nice 19 and oom_score_adj 1000, with its own XDG_CONFIG_HOME and XDG_DATA_HOME, and
-never on a live, bench, Workbench or network path. The rebuild starts through src/run_rebuild.py
-with --cpu-only --give-way --memory-floor-gb, as manual edit starts it. Only a process this test
-started is ever ended by it, through its own handle. The registry is a scratch registry root.
+the test.
+
+Without REBUILD_REAL_USE_CARDS=1 every Metashape runs on the processor only (CUDA_VISIBLE_DEVICES
+empty, gpu_mask 0) and the rebuild starts with --cpu-only --give-way --memory-floor-gb.
+
+With REBUILD_REAL_USE_CARDS=1 every Metashape this check starts (the scratch maker, the readers, the
+rebuild) first asks the platform's claim gate (manualedit/gpu_gate.py of the live manual edit clone,
+read only) for the editor tier exactly as a manual edit window does, starts with the card pin the
+gate's answer names, holds the claim while it runs and releases it after. The claim names this
+check's own process, an ancestor of every Metashape it starts, which is how the desktop's watcher
+attributes a card holder to a claim. A refused or waiting gate fails the check with its sentence and
+starts nothing. The rebuild starts without --cpu-only, with --give-way --memory-floor-gb, and every
+pid nvidia-smi lists for its tree must be covered by the claim.
+
+Every Metashape runs offscreen at oom_score_adj 1000 and a normal processor share, with its own
+XDG_CONFIG_HOME and XDG_DATA_HOME, and never on a live, bench, Workbench or network path. Only a
+process this test started is ever ended by it, through its own handle. The registry is a scratch
+registry root.
 
 Run it from the clone root; tests/headless/README.md has the full command.
 """
+import contextlib
 import json
 import os
 import pathlib
@@ -53,6 +69,7 @@ TESTS = HERE.parent
 sys.path.insert(0, str(TESTS))
 sys.path.insert(0, str(HERE))
 
+import real_gpu  # noqa: E402
 from make_scratch_frames import REFUSED_ROOTS  # noqa: E402
 
 ENABLE_ENV = "VOYAGER1_REBUILD_REAL"
@@ -62,10 +79,13 @@ VICARIUS_ROOT_ENV = "REBUILD_REAL_VICARIUS_ROOT"
 DEFAULT_ROOT = "/mnt/rip/vicarius_drive/vicarius"
 BESIDE_ENV = "REBUILD_REAL_BESIDE_A_BUILD"
 FLOOR_ENV = "REBUILD_REAL_MEMORY_FLOOR_GB"
+USE_CARDS_ENV = "REBUILD_REAL_USE_CARDS"
+BY_ENV = "REBUILD_REAL_BY"
+DEFAULT_BY = "LO"
+CLAIM_JOB_ID = "rebuild-real"
 DEFAULT_FLOOR_GB = "60"
 SAMPLE_INTERVAL_S = 10
 FIND_INTERVAL_S = 1
-GIVE_WAY_NICE = 19
 GIVE_WAY_OOM = 1000
 NVIDIA_PIDS = ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"]
 SCRATCH_PARENT = "/mnt/rip/chain_build/rebuild-20261112/scratch"
@@ -136,20 +156,24 @@ def memory_available_gb():
 
 
 def give_way_in_child():
-    """Between fork and exec: nice 19 and oom_score_adj 1000 for a Metashape this test starts."""
-    os.nice(GIVE_WAY_NICE)
+    """Between fork and exec: oom_score_adj 1000 for a Metashape this test starts (a normal processor share)."""
     with open("/proc/self/oom_score_adj", "w") as fh:
         fh.write(str(GIVE_WAY_OOM))
 
 
 class RebuildWatch(threading.Thread):
-    """While the rebuild runs: record its Metashape's priorities and sample the cards every SAMPLE_INTERVAL_S."""
+    """While the rebuild runs: record its Metashape's priority and sample the cards every SAMPLE_INTERVAL_S.
 
-    def __init__(self, launcher_pid, work):
-        """Watch the process tree below `launcher_pid`, writing into folder `work`."""
+    Without a claim pid any pid nvidia-smi lists for the rebuild's tree is a violation. With one, a listed
+    pid is a violation only when the claim does not cover it (real_gpu.claim_covers).
+    """
+
+    def __init__(self, launcher_pid, work, claim_pid=None):
+        """Watch the process tree below `launcher_pid`, writing into folder `work`; `claim_pid` is the claim's pid."""
         super().__init__(daemon=True)
-        self.launcher_pid, self.work = launcher_pid, pathlib.Path(work)
+        self.launcher_pid, self.work, self.claim_pid = launcher_pid, pathlib.Path(work), claim_pid
         self.stop_event, self.priority, self.violations, self.samples = threading.Event(), None, [], 0
+        self.held = set()
 
     def metashape_pid(self):
         """The pid of the rebuild's Metashape (a descendant whose command is named metashape), or None."""
@@ -168,13 +192,21 @@ class RebuildWatch(threading.Thread):
         done = subprocess.run(NVIDIA_PIDS, capture_output=True, text=True, timeout=30)
         listed = {int(x) for x in done.stdout.split() if x.strip().isdigit()}
         mine = descendants(self.launcher_pid) | {self.launcher_pid}
-        clash = sorted(listed & mine)
+        held = sorted(listed & mine)
+        self.held.update(held)
+        if self.claim_pid is None:
+            clash, depths = held, {}
+        else:
+            depths = {p: real_gpu.claim_covers(p, self.claim_pid, real_gpu.parent_pid) for p in held}
+            clash = [p for p in held if depths[p] is None]
         if clash:
             self.violations.append(clash)
         self.samples += 1
         with open(self.work / "gpu_samples.log", "a", encoding="utf-8") as log:
             log.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "listed": sorted(listed),
-                                  "rebuild_pids": sorted(mine), "clash": clash, "rc": done.returncode}) + "\n")
+                                  "rebuild_pids": sorted(mine), "held": held, "claim_pid": self.claim_pid,
+                                  "claim_depth": {str(k): v for k, v in depths.items()}, "clash": clash,
+                                  "rc": done.returncode}) + "\n")
 
     def run(self):
         """Find the Metashape and read its priorities once, then sample the cards until stopped."""
@@ -220,6 +252,9 @@ class RebuildRealRun(unittest.TestCase):
         cls.frames = pathlib.Path(os.environ.get(FRAMES_ENV, ""))
         cls.root = pathlib.Path(os.environ.get(VICARIUS_ROOT_ENV, DEFAULT_ROOT))
         cls.beside = os.environ.get(BESIDE_ENV) == "1"
+        cls.use_cards = os.environ.get(USE_CARDS_ENV) == "1"
+        cls.by = os.environ.get(BY_ENV, DEFAULT_BY)
+        cls.gate = real_gpu.load_gate() if cls.use_cards else None
         cls.watch = None
         cls.guard()
         cls.live_registry_before = cls.live_registry_listing()
@@ -294,18 +329,47 @@ class RebuildRealRun(unittest.TestCase):
 
     @classmethod
     def environment(cls, extra=None):
-        """The environment of every start: no card, no display, its own settings folders, the scratch registry."""
+        """The environment of every start: no display, its own settings folders, the scratch registry, and
+        no card unless REBUILD_REAL_USE_CARDS=1 (then the card pin the claim's answer names is in `extra`)."""
         env = {k: v for k, v in os.environ.items() if k != "DISPLAY"}
-        env.update(CUDA_VISIBLE_DEVICES="", QT_QPA_PLATFORM="offscreen", XDG_CONFIG_HOME=str(cls.work / "xdg" / "config"),
+        if not cls.use_cards:
+            env["CUDA_VISIBLE_DEVICES"] = ""
+        env.update(QT_QPA_PLATFORM="offscreen", XDG_CONFIG_HOME=str(cls.work / "xdg" / "config"),
                    XDG_DATA_HOME=str(cls.work / "xdg" / "data"), VICARIUS_ROOT=str(cls.root),
                    VICARIUS_3D_REGISTRY_ROOT=str(cls.work / "registry"))
         env.update(extra or {})
         return env
 
     @classmethod
+    def claim_log(cls, line):
+        """Append one claim or release line to <work>/claims.log."""
+        with open(cls.work / "claims.log", "a", encoding="utf-8") as log:
+            log.write(line + "\n")
+
+    @classmethod
+    def claim(cls, label):
+        """The editor tier claim for one start (a context manager), or a no-op without REBUILD_REAL_USE_CARDS=1.
+
+        Raises (on entry):
+            real_gpu.ClaimRefused: the gate or the claims table said no; nothing has been started.
+        """
+        if not cls.use_cards:
+            return contextlib.nullcontext(None)
+        return real_gpu.CardClaim(cls.gate, CLAIM_JOB_ID, PSX_NAME, "scratch check: " + label, cls.by,
+                                  str(cls.work), log=cls.claim_log)
+
+    @classmethod
     def run_command(cls, label, command, timeout, extra_env=None, watch=False):
-        """Start one process after the reading at nice 19 and oom_score_adj 1000, wait for it, return its exit code."""
+        """Start one process after the reading and, with cards, under the editor claim; wait; return its exit code."""
         cls.reading(label)
+        with cls.claim(label) as held:
+            env = dict(held.env) if held else {}
+            env.update(extra_env or {})
+            return cls.run_started(label, command, timeout, env, watch, held.pid if held else None)
+
+    @classmethod
+    def run_started(cls, label, command, timeout, extra_env, watch, claim_pid):
+        """Start one process at oom_score_adj 1000, wait for it, return its exit code (the claim is held by the caller)."""
         runs = cls.work / "runs"
         runs.mkdir(exist_ok=True)
         with open(runs / (label + ".console.log"), "w", encoding="utf-8") as console:
@@ -314,7 +378,7 @@ class RebuildRealRun(unittest.TestCase):
                                        preexec_fn=give_way_in_child)
             cls.started.append(process)
             if watch:
-                cls.watch = RebuildWatch(process.pid, cls.work)
+                cls.watch = RebuildWatch(process.pid, cls.work, claim_pid)
                 cls.watch.start()
             try:
                 return process.wait(timeout)
@@ -351,7 +415,7 @@ class RebuildRealRun(unittest.TestCase):
             raise RuntimeError("the scratch project was not made (exit %s); see %s/runs" % (code, cls.work))
         own = cls.work / "xdg" / "config" / "Agisoft" / "Metashape Pro.conf"
         text = own.read_text(errors="replace") if own.is_file() else ""
-        if "gpu_mask=0" not in text:
+        if not cls.use_cards and "gpu_mask=0" not in text:
             raise RuntimeError("%s does not hold gpu_mask=0, so the rebuild is not started" % own)
 
     @classmethod
@@ -387,8 +451,9 @@ class RebuildRealRun(unittest.TestCase):
         tmp = cls.work / "tmp"
         floor = os.environ.get(FLOOR_ENV, DEFAULT_FLOOR_GB)
         command = ["/usr/bin/python3", CLONE / "src" / "run_rebuild.py", cls.project, "--psx", cls.psx,
-                   "--chunk", MIDDLE, "--start-stage", "filtering", "--answer", answer, "--by", "LO",
-                   "--cpu-only", "--give-way", "--memory-floor-gb", floor]
+                   "--chunk", MIDDLE, "--start-stage", "filtering", "--answer", answer, "--by", cls.by]
+        command += [] if cls.use_cards else ["--cpu-only"]
+        command += ["--give-way", "--memory-floor-gb", floor]
         extra = {"METASHAPE_PATH": cls.metashape, "TMPDIR": str(tmp)}
         return cls.run_command("rebuild", [str(c) for c in command], REBUILD_TIMEOUT_S, extra, watch=True)
 
@@ -402,16 +467,39 @@ class RebuildRealRun(unittest.TestCase):
         self.assertEqual(self.exit_code, 0, self.answer())
         self.assertEqual(self.answer()["outcome"], "rebuilt")
 
-    def test_the_rebuild_never_held_a_graphics_card(self):
-        """nvidia-smi never listed the rebuild's Metashape or any descendant of its launcher."""
+    def test_the_rebuild_never_held_a_graphics_card_on_the_processor_run(self):
+        """Without cards, nvidia-smi never listed the rebuild's Metashape or any descendant of its launcher."""
+        if self.use_cards:
+            self.skipTest("cards were asked for; see the claim test")
         self.assertIsNotNone(self.watch, "the rebuild was not watched")
         self.assertGreaterEqual(self.watch.samples, 1)
         self.assertEqual(self.watch.violations, [])
 
-    def test_the_rebuilds_metashape_ran_at_nice_19_and_oom_1000(self):
+    def test_every_card_holder_of_the_rebuild_is_covered_by_the_claim(self):
+        """With cards, every pid nvidia-smi lists for the rebuild's tree sits below this check's claim pid."""
+        if not self.use_cards:
+            self.skipTest("set %s=1 to use the cards" % USE_CARDS_ENV)
+        self.assertIsNotNone(self.watch, "the rebuild was not watched")
+        self.assertGreaterEqual(self.watch.samples, 1)
+        self.assertEqual(self.watch.violations, [], "a card holder of the rebuild was not covered by the claim")
+        print("\nrebuild pids that held a card (all covered by the claim): %s; samples %d"
+              % (sorted(self.watch.held), self.watch.samples))
+
+    def test_the_claims_were_granted_and_released(self):
+        """Every claim line has a matching release line, so the batch never saw a claim left behind."""
+        if not self.use_cards:
+            self.skipTest("set %s=1 to use the cards" % USE_CARDS_ENV)
+        lines = (self.work / "claims.log").read_text(encoding="utf-8").splitlines()
+        claims = [x for x in lines if x.startswith("claim for")]
+        releases = [x for x in lines if x.startswith("release for")]
+        self.assertEqual(len(claims), len(releases))
+        self.assertGreaterEqual(len(claims), 4)    # make, read_before, rebuild, read_after
+        self.assertTrue(all("'released': True" in x or "'absent': True" in x for x in releases), releases)
+
+    def test_the_rebuilds_metashape_ran_at_oom_1000(self):
         priority = self.watch.priority if self.watch else None
         self.assertIsNotNone(priority, "the rebuild's Metashape was never seen running")
-        self.assertEqual((priority["nice"], priority["oom_score_adj"]), (GIVE_WAY_NICE, GIVE_WAY_OOM))
+        self.assertEqual(priority["oom_score_adj"], GIVE_WAY_OOM)
 
     def test_the_registry_was_the_scratch_one_and_the_live_one_did_not_change(self):
         self.assertEqual(os.path.realpath(self.registry.ROOT), os.path.realpath(self.work / "registry"))

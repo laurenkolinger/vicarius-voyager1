@@ -154,7 +154,7 @@ class FloorTests(Base):
 
 
 class GiveWayTests(Base):
-    def test_nice_oom_and_the_group_are_set(self):
+    def test_oom_is_set_nice_is_untouched_and_the_group_is_its_own(self):
         os.environ["STANDIN_MODE"] = "wait"
         seen = {}
 
@@ -173,7 +173,7 @@ class GiveWayTests(Base):
         thread.start()
         self.assertEqual(self.run_main("--give-way"), 0)
         thread.join()
-        self.assertEqual((seen["nice"], seen["oom"]), (19, 1000))
+        self.assertEqual((seen["nice"], seen["oom"]), (os.nice(0), 1000))
         self.assertEqual(seen["pgid"], seen["pid"])
 
     def test_without_the_flag_the_child_is_unchanged(self):
@@ -194,17 +194,83 @@ class GiveWayTests(Base):
         thread.join()
         self.assertNotEqual(seen["oom"], 1000)
 
-    def test_a_missing_ionice_is_logged_and_the_run_goes_on(self):
-        with unittest.mock.patch.object(run_rebuild.shutil, "which", return_value=None):
-            with unittest.mock.patch("sys.stderr") as err:
-                self.assertEqual(self.run_main("--give-way"), 0)
-        self.assertIn("ionice", "".join(str(c) for c in err.write.call_args_list))
+    def test_the_environment_reaches_metashape_unchanged_with_give_way(self):
+        os.environ["CUDA_VISIBLE_DEVICES"] = "1"
+        os.environ["STANDIN_MARK"] = "kept"
+        self.run_main("--give-way", "--memory-floor-gb", "1", meminfo_path=self.meminfo(HIGH_MEMINFO))
+        with open(os.path.join(self.dir, "env.json")) as fh:
+            env = json.load(fh)
+        self.assertEqual((env["CUDA_VISIBLE_DEVICES"], env["STANDIN_MARK"]), ("1", "kept"))
+
+    def test_no_ionice_wraps_the_command(self):
+        seen = {}
+
+        def popen(command, **kwargs):
+            seen["command"] = command
+            return unittest.mock.Mock(pid=0, returncode=0, poll=lambda: 0)
+
+        run_rebuild.main(self.argv("--give-way"), popen=popen)
+        self.assertNotIn("ionice", os.path.basename(seen["command"][0]))
+        self.assertFalse(hasattr(run_rebuild, "with_idle_io"))
 
     def test_a_refused_oom_write_is_logged_and_the_run_goes_on(self):
         with unittest.mock.patch.object(run_rebuild, "write_oom_score", side_effect=OSError("denied")):
             with unittest.mock.patch("sys.stderr") as err:
                 self.assertEqual(self.run_main("--give-way"), 0)
         self.assertIn("oom_score_adj", "".join(str(c) for c in err.write.call_args_list))
+
+
+class FrozenTreeTests(Base):
+    def stop_then_cross_floor(self, mode, **kwargs):
+        """Start the launcher, SIGSTOP the stand-in child, then drop memory under the floor."""
+        os.environ["STANDIN_MODE"] = mode
+        meminfo = self.meminfo(HIGH_MEMINFO)
+        seen = {}
+
+        def freeze():
+            seen["pid"] = int(wait_for(os.path.join(self.dir, "pid")))
+            if mode == "grandchild":
+                seen["grand"] = int(wait_for(os.path.join(self.dir, "grandchild_pid")))
+            os.kill(seen["pid"], signal.SIGSTOP)
+            if "grand" in seen:
+                os.kill(seen["grand"], signal.SIGSTOP)
+            time.sleep(0.3)
+            with open(meminfo, "w") as fh:
+                fh.write(LOW_MEMINFO)
+            seen["crossed"] = time.time()
+
+        thread = threading.Thread(target=freeze)
+        thread.start()
+        code = self.run_main("--memory-floor-gb", "16", meminfo_path=meminfo, poll_interval=0.2, **kwargs)
+        seen["ended"] = time.time()
+        thread.join()
+        return code, seen
+
+    def test_a_stopped_child_ends_within_the_grace_when_the_floor_is_crossed(self):
+        code, seen = self.stop_then_cross_floor("hang", term_grace=5.0)
+        self.assertEqual(code, 0)
+        self.assertLess(seen["ended"] - seen["crossed"], 4.0)
+        self.assertFalse(alive(seen["pid"]))
+        self.assertEqual(self.answer_data()["reason_code"], "memory_floor")
+
+    def test_a_stopped_tree_with_a_grandchild_ends_too(self):
+        code, seen = self.stop_then_cross_floor("grandchild", term_grace=5.0)
+        self.assertEqual(code, 0)
+        self.assertLess(seen["ended"] - seen["crossed"], 4.0)
+        self.assertFalse(alive(seen["pid"]))
+        self.assertFalse(alive(seen["grand"]))
+
+    def test_a_stop_signal_ends_a_stopped_tree(self):
+        env = dict(os.environ, STANDIN_MODE="hang")
+        proc = subprocess.Popen([sys.executable, os.path.join(SRC, "run_rebuild.py")] + self.argv(), env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        child = int(wait_for(os.path.join(self.dir, "pid")))
+        os.kill(child, signal.SIGSTOP)
+        time.sleep(0.3)
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(30), 0)
+        self.assertFalse(alive(child))
+        self.assertEqual(self.answer_data()["reason_code"], "stopped_by_signal")
 
 
 class CpuOnlyTests(Base):
