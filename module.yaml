@@ -7,7 +7,8 @@
 name: "3D_phase_1"
 display_name: "VOYAGER 1"    # V-fleet name per Lauren 2026-09-02 (was 3D Phase 1)
 tags: ["3D"]
-version: "1.1.0"
+version: "1.1.1"
+contract: 2
 description: "Default first-step 3D processing for TCRMP transect video: frame extraction, alignment with capped tie-point filtering, automatic scaling, DEM, and a single delivery mesh per timepoint, driven by the TCRMP 3D registry and appending timepoints into one psx per site and transect. Non-TCRMP inputs use original names and the same processing."
 author: "Lauren K Olinger"
 created: "2026-02-13"
@@ -219,6 +220,14 @@ runtime:
     - "Ubuntu 24.04"
   dependencies: "requirements.txt"
   estimated_time: "2-24 hours depending on number and size of models"
+  # How the Python environment comes to exist: run_phase1.py builds a venv inside
+  # each processing folder from requirements.txt with python3.9 (create_venv), and
+  # step 0 runs in it. Step 1 runs in Metashape's own Python 3.9 with that venv's
+  # site-packages added.
+  env:
+    kind: "venv"
+    python: "3.9"
+    requirements: "requirements.txt"
 
 # ------------------------------------------------------------------------------
 # CLI INTERFACE
@@ -361,3 +370,36 @@ notes: |
 
   Step 0 runs with system Python 3.9 + FFmpeg.
   Step 1 runs via Metashape's bundled Python interpreter.
+
+# ------------------------------------------------------------------------------
+# CONTRACT 2: what an installer or a checker needs beyond the clone.
+# ------------------------------------------------------------------------------
+needs:
+  modules: ["manual_edit", "driver", "voyagerparams"]
+  programs:
+    - name: "metashape"
+      env: "METASHAPE_PATH"    # run_phase1.py reads this first, then one fixed install path, then PATH
+      version: ">=2.1.1"       # no probe: the only way to ask Metashape its version opens the program
+    - name: "ffmpeg"
+      probe: "command -v ffmpeg"
+    - name: "ffprobe"
+      probe: "command -v ffprobe"
+    - name: "python3.9"
+      probe: "command -v python3.9"
+  credentials: []
+  gpu: "required"
+
+# Every folder used outside the clone, as the default of the variable the code
+# already reads. With the variable unset the value is today's path.
+locations:
+  platform_root:
+    env: "VICARIUS_ROOT"
+    default: "/mnt/rip/vicarius_drive/vicarius"
+    kind: "config"
+    purpose: "The platform tree this module reads for the TCRMP 3D registry library, the shared logging code, the driver's nas.yaml and the manual edit module's checklist reader."
+
+checks:
+  quick: "tests/run_checks.sh quick"
+  full: "tests/run_checks.sh full"
+
+ports: []
