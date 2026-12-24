@@ -7,7 +7,7 @@
 name: "3D_phase_1"
 display_name: "VOYAGER 1"    # V-fleet name per Lauren 2026-09-02 (was 3D Phase 1)
 tags: ["3D"]
-version: "1.1.1"
+version: "1.2.0"
 contract: 2
 description: "Default first-step 3D processing for TCRMP transect video: frame extraction, alignment with capped tie-point filtering, automatic scaling, DEM, and a single delivery mesh per timepoint, driven by the TCRMP 3D registry and appending timepoints into one psx per site and transect. Non-TCRMP inputs use original names and the same processing."
 author: "Lauren K Olinger"
