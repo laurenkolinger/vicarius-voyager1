@@ -28,21 +28,41 @@ from pathlib import Path
 
 import yaml
 
+# The platform tree when VICARIUS_ROOT is not set: the same default every
+# other file of this module reads (run_phase1.py, step1.py, init_run.py).
+DEFAULT_VICARIUS_ROOT = "/mnt/rip/vicarius_drive/vicarius"
+# The longest the optional note to the VICARIUS log may take before it is given up.
+NOTE_TIMEOUT_S = 30
+
 
 def log_to_vicarius(message: str, category: str = "modules", event_type: str = "user_note"):
-    """Log event to VICARIUS logging system if available."""
-    vicarius_root = os.environ.get("VICARIUS_ROOT", "/mnt/vicarius_drive/vicarius")
+    """Hand a note to the VICARIUS logging command when it is installed.
+
+    The command gets no keyboard (it asks for a study when none is given)
+    and NOTE_TIMEOUT_S to finish; every failure is a quiet False, because a
+    note is never a reason for shelving to stop.
+
+    Args:
+        message: the note text.
+        category, event_type: kept for callers; the command takes neither.
+
+    Returns:
+        True when the command ran and reported success, False otherwise.
+    """
+    vicarius_root = os.environ.get("VICARIUS_ROOT", DEFAULT_VICARIUS_ROOT)
     log_script = Path(vicarius_root) / "_logging" / "src" / "vicarius_cli.py"
 
     if log_script.exists():
         try:
             subprocess.run(
                 ["python3", str(log_script), "note", message],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 check=True,
+                timeout=NOTE_TIMEOUT_S,
             )
             return True
-        except subprocess.CalledProcessError:
+        except (subprocess.SubprocessError, OSError):  # silent-ok: the note is optional; shelving goes on without it
             pass
     return False
 
@@ -53,7 +73,7 @@ def archive_params_to_metadata(run_dir: Path, params: dict) -> Path | None:
 
     Archived to: _METADATA/logs/runs/shelved/{module_name}/{run_name}_params.yaml
     """
-    vicarius_root = os.environ.get("VICARIUS_ROOT", "/mnt/vicarius_drive/vicarius")
+    vicarius_root = os.environ.get("VICARIUS_ROOT", DEFAULT_VICARIUS_ROOT)
     archive_base = Path(vicarius_root) / "_METADATA" / "logs" / "runs" / "shelved"
 
     module_name = params.get("run", {}).get("module_name", "unknown_module")
