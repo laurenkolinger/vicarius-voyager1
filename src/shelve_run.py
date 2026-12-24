@@ -32,38 +32,49 @@ import yaml
 # other file of this module reads (run_phase1.py, step1.py, init_run.py).
 DEFAULT_VICARIUS_ROOT = "/mnt/rip/vicarius_drive/vicarius"
 # The longest the optional note to the VICARIUS log may take before it is given up.
-NOTE_TIMEOUT_S = 30
+NOTE_TIMEOUT_S = 10
+# The one line printed when the note was not written, and what happens next.
+NOTE_NOT_WRITTEN = "Note to the VICARIUS log not written"
+GOES_ON = "Shelving goes on."
 
 
 def log_to_vicarius(message: str, category: str = "modules", event_type: str = "user_note"):
     """Hand a note to the VICARIUS logging command when it is installed.
 
-    The command gets no keyboard (it asks for a study when none is given)
-    and NOTE_TIMEOUT_S to finish; every failure is a quiet False, because a
-    note is never a reason for shelving to stop.
+    The command gets no keyboard (it asks for a study when none is given,
+    and a run started from the desktop runs under a terminal nobody types
+    on) and NOTE_TIMEOUT_S to finish. A failure or a timeout is said in one
+    line on standard error and is never a reason for shelving to stop or to wait.
 
     Args:
         message: the note text.
         category, event_type: kept for callers; the command takes neither.
 
     Returns:
-        True when the command ran and reported success, False otherwise.
+        True when the command ran and reported success; False when it is not
+        installed (nothing is printed) or did not succeed (one line is printed).
     """
     vicarius_root = os.environ.get("VICARIUS_ROOT", DEFAULT_VICARIUS_ROOT)
     log_script = Path(vicarius_root) / "_logging" / "src" / "vicarius_cli.py"
 
-    if log_script.exists():
-        try:
-            subprocess.run(
-                ["python3", str(log_script), "note", message],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                check=True,
-                timeout=NOTE_TIMEOUT_S,
-            )
-            return True
-        except (subprocess.SubprocessError, OSError):  # silent-ok: the note is optional; shelving goes on without it
-            pass
+    if not log_script.exists():
+        return False
+    try:
+        subprocess.run(
+            ["python3", str(log_script), "note", message],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=True,
+            timeout=NOTE_TIMEOUT_S,
+        )
+        return True
+    except subprocess.TimeoutExpired:
+        reason = f"the logging command gave no answer within {NOTE_TIMEOUT_S} s"
+    except subprocess.CalledProcessError as e:
+        reason = f"the logging command ended with exit code {e.returncode}"
+    except (subprocess.SubprocessError, OSError) as e:
+        reason = f"the logging command could not be run ({' '.join(str(e).split())})"
+    print(f"{NOTE_NOT_WRITTEN}: {reason}. {GOES_ON}", file=sys.stderr)
     return False
 
 

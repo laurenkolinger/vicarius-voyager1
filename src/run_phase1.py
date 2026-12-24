@@ -152,13 +152,16 @@ def banner(text: str) -> None:
 
 
 def _interactive() -> bool:
-    """True only when this process can safely block on a console prompt: an
-    interactive terminal is attached to stdin. False under the VICARIUS UI
-    launcher and any other non-terminal invocation (piped stdin, a cron job,
-    a subprocess with stdin redirected from /dev/null), where input() would
-    raise EOFError instead of waiting. Every input() call in this module is
-    gated on this (directly, or via --yes) so no code path launched from the
-    UI ever waits on a prompt.
+    """True when a terminal is attached to stdin, so a console prompt would
+    get an answer or wait for one. False for a piped stdin, a cron job, or a
+    subprocess with stdin redirected from /dev/null, where input() would
+    raise EOFError instead of waiting.
+
+    A run started from the VICARIUS desktop or by the driver also runs under
+    a terminal, one nobody types on, so this is True there too. What keeps
+    such a run from waiting is the flags the desktop always sends (--yes,
+    --skip-vim, and --purpose): every input() call in this module is closed
+    by one of them (tests/test_start_never_waits.py).
     """
     try:
         return sys.stdin.isatty()
@@ -898,13 +901,16 @@ def create_venv(project_dir: Path) -> None:
         )
 
     print(f"  Creating venv with {python39}...")
-    subprocess.run([python39, "-m", "venv", str(venv_dir)], check=True)
+    # Neither command needs the keyboard; a run started from the desktop runs under a
+    # terminal nobody types on, so a question from either must fail, never wait.
+    subprocess.run([python39, "-m", "venv", str(venv_dir)], check=True, stdin=subprocess.DEVNULL)
 
     requirements_file = GITHUB_REPO_DIR / "requirements.txt"
     pip = venv_dir / "bin" / "pip"
 
     print("  Installing requirements...")
-    subprocess.run([str(pip), "install", "-r", str(requirements_file)], check=True)
+    subprocess.run([str(pip), "install", "-r", str(requirements_file)], check=True,
+                   stdin=subprocess.DEVNULL)
 
 
 def ensure_project_ready(project_dir: Path) -> None:
