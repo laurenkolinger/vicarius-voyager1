@@ -82,6 +82,40 @@ class RegistryClientTests(unittest.TestCase):
         self.assertTrue(os.path.isdir(d))
         self.assertTrue(os.path.isfile(os.path.join(d, "snapshot.yaml")))
 
+    def test_record_rebuild_is_a_no_op_outside_tcrmp_mode(self):
+        self.assertIsNone(self.rc.record_rebuild("MRS_T1_2023ann", "running", by="LO", start_stage="filtering"))
+
+    def test_record_rebuild_passes_the_actor_and_every_keyword(self):
+        self.rc.configure({"processing": {"tcrmp": True}})
+        calls = []
+        saved = getattr(self.rc._registry, "record_timepoint_rebuild", None)
+        self.rc._registry.record_timepoint_rebuild = lambda *a, **k: calls.append((a, k)) or {"ok": True}
+        try:
+            answer = self.rc.record_rebuild("MRS_T1_2023ann", "partial", by="LO", start_stage="mesh", job="batch_rb_1",
+                                            reason="stopped after depth_maps")
+        finally:
+            if saved is None:
+                del self.rc._registry.record_timepoint_rebuild
+            else:
+                self.rc._registry.record_timepoint_rebuild = saved
+        self.assertEqual(answer, {"ok": True})
+        self.assertEqual(calls, [(("MRS_T1_2023ann", "partial", "3D_phase_1"),
+                                  {"by": "LO", "start_stage": "mesh", "job": "batch_rb_1",
+                                   "reason": "stopped after depth_maps"})])
+
+    def test_record_rebuild_names_a_library_without_the_function(self):
+        self.rc.configure({"processing": {"tcrmp": True}})
+        saved = getattr(self.rc._registry, "record_timepoint_rebuild", None)
+        if saved is not None:
+            del self.rc._registry.record_timepoint_rebuild
+        try:
+            with self.assertRaises(RuntimeError) as ctx:
+                self.rc.record_rebuild("MRS_T1_2023ann", "running", by="LO", start_stage="filtering")
+        finally:
+            if saved is not None:
+                self.rc._registry.record_timepoint_rebuild = saved
+        self.assertIn("record_timepoint_rebuild", str(ctx.exception))
+
     def test_manual_edit_rebuild_refusal(self):
         self.assertEqual(self.rc.manual_edit_rebuild_refusal("review", False), "")
         self.rc.configure({"processing": {"tcrmp": True}})

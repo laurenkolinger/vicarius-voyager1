@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -25,6 +26,11 @@ import status_rows  # noqa: E402
 LIB_DIR = os.environ.get("VICARIUS_ROOT", "/mnt/rip/vicarius_drive/vicarius") + "/_METADATA/3d"
 sys.path.insert(0, LIB_DIR)
 import naming3d  # noqa: E402
+import registry as shared_registry  # noqa: E402  (its clock is the one the stamp must use)
+
+# The registry's naive AST time form, registry.now(): "2026-10-29 09:00:00".
+REGISTRY_STAMP = r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$"
+OLD_STAMP = "2026-01-01 00:00:00"
 
 
 def _tiny_video(path, vcodec="libx264"):
@@ -228,6 +234,49 @@ class RunPhase1SetupTests(unittest.TestCase):
         self.assertIn("MRS_T1_2023ann", str(ctx.exception))
         self.assertIn("no parent", str(ctx.exception))
 
+    # -- processing_location_verified: the folder this run confirmed -----
+
+    def test_prepare_tcrmp_folder_stamps_the_folder_it_confirmed(self):
+        before = shared_registry.now()
+        project_dir = run_phase1.prepare_tcrmp_folder(registry_client.row("MRS_T1_2023ann"))
+        after = shared_registry.now()
+        updated = registry_client.row("MRS_T1_2023ann")
+        self.assertEqual(updated["processing_location"], str(project_dir))
+        stamp = updated["processing_location_verified"]
+        self.assertRegex(stamp, REGISTRY_STAMP)
+        self.assertTrue(before <= stamp <= after, (before, stamp, after))
+
+    def test_every_run_refreshes_the_stamp_from_the_registry_clock(self):
+        real_library = run_phase1._shared_library
+        for stamp in ("2026-10-29 09:00:00", "2026-10-29 10:30:00"):
+            clock = types.SimpleNamespace(now=lambda stamp=stamp: stamp)
+            with mock.patch("run_phase1._shared_library",
+                            side_effect=lambda name: clock if name == "registry" else real_library(name)):
+                project_dir = run_phase1.prepare_tcrmp_folder(registry_client.row("MRS_T1_2023ann"))
+            self.assertEqual(project_dir.name, "MRS_T1_3D")
+            self.assertEqual(registry_client.row("MRS_T1_2023ann")["processing_location_verified"], stamp)
+
+    def test_a_sibling_reusing_the_folder_is_stamped_when_it_runs(self):
+        project_dir = run_phase1.prepare_tcrmp_folder(registry_client.row("MRS_T1_2024_pbl"))
+        self.assertEqual(registry_client.row("MRS_T1_2023ann")["processing_location_verified"], "")
+        run_phase1.prepare_tcrmp_folder(registry_client.row("MRS_T1_2023ann"))
+        earlier = registry_client.row("MRS_T1_2023ann")
+        self.assertEqual(earlier["processing_location"], str(project_dir))
+        self.assertRegex(earlier["processing_location_verified"], REGISTRY_STAMP)
+
+    def test_a_row_naming_another_folder_keeps_its_own_stamp(self):
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other, True)
+        shared = os.path.join(self.corpus_root_a, "MRS_T1_3D")
+        registry_client.update("MRS_T1_2023ann", processing_location=shared)
+        registry_client.update("MRS_T1_2024_pbl", processing_location=other,
+                               processing_location_verified=OLD_STAMP)
+        project_dir = run_phase1.prepare_tcrmp_folder(registry_client.row("MRS_T1_2024_pbl"))
+        self.assertEqual(project_dir, Path(shared))
+        later = registry_client.row("MRS_T1_2024_pbl")
+        self.assertEqual(later["processing_location"], other)
+        self.assertEqual(later["processing_location_verified"], OLD_STAMP)
+
     # -- ensure_project_ready / venv setup on the TCRMP path -------------
 
     def test_ensure_project_ready_calls_create_venv_once(self):
@@ -255,6 +304,45 @@ class RunPhase1SetupTests(unittest.TestCase):
         self.assertEqual(self.mock_create_venv.call_count, 1)
         self.assertEqual(self.venv_calls, [project_dir_first])
         self.assertTrue((project_dir_first / ".venv" / "bin" / "python").exists())
+
+
+class ProcessingFolderStampTests(unittest.TestCase):
+    """run_phase1._processing_folder_stamp decides from the rows prepare_tcrmp_folder read."""
+
+    LOCATION = "/data/MRS_T1_3D"
+    STAMP = "2026-10-29 09:00:00"
+
+    def _stamp(self, rows, readable_id="MRS_T1_2023ann", location=LOCATION):
+        with mock.patch.object(shared_registry, "now", return_value=self.STAMP):
+            return run_phase1._processing_folder_stamp(rows, readable_id, location)
+
+    def test_a_row_naming_this_folder_or_none_is_stamped(self):
+        expected = {"processing_location_verified": self.STAMP}
+        for named in ("", None, self.LOCATION, self.LOCATION + "/", "/data/./MRS_T1_3D"):
+            with self.subTest(named=named):
+                rows = [{"readable_id": "MRS_T1_2023ann", "processing_location": named}]
+                self.assertEqual(self._stamp(rows), expected)
+
+    def test_a_row_naming_another_folder_is_not_stamped(self):
+        for named in ("/data/MRS_T2_3D", "146.226.147.140:/volume6/Archive8_12TB/MRS_T1_3D", "MRS_T1_3D"):
+            with self.subTest(named=named):
+                rows = [{"readable_id": "MRS_T1_2023ann", "processing_location": named}]
+                self.assertEqual(self._stamp(rows), {})
+
+    def test_a_row_missing_from_the_rows_read_is_not_stamped(self):
+        self.assertEqual(self._stamp([]), {})
+        self.assertEqual(self._stamp([{"readable_id": "MRS_T1_2024ann", "processing_location": ""}]), {})
+
+    def test_only_the_row_being_prepared_decides(self):
+        rows = [{"readable_id": "MRS_T1_2022ann", "processing_location": "/elsewhere"},
+                {"readable_id": "MRS_T1_2023ann", "processing_location": self.LOCATION}]
+        self.assertEqual(self._stamp(rows), {"processing_location_verified": self.STAMP})
+
+    def test_the_shared_library_import_refuses_other_modules(self):
+        with self.assertRaises(ValueError) as ctx:
+            run_phase1._shared_library("os")
+        self.assertIn("'os'", str(ctx.exception))
+        self.assertIs(run_phase1._shared_library("registry"), shared_registry)
 
 
 class ResetStep1Tests(unittest.TestCase):

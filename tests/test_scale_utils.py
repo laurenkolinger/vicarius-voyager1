@@ -301,6 +301,21 @@ class PruneMarkerProjectionsTests(unittest.TestCase):
         self.assertLessEqual(max(remaining_errors), 0.8)
         self.assertTrue(any("pruned 2 projection" in m for m in messages))
 
+    def test_only_filter_leaves_a_hand_marker_untouched(self):
+        errs = [2.0, 1.5, 0.79, 0.5, 0.4, 0.3, 0.2, 0.1]
+        cams = [FakeProjectingCamera(f"cam{i}") for i in range(len(errs))]
+        hand = FakeMarkerForProjections(
+            "past", {c: FakeMarkerProjection(FakeMarkerCoord(e, 0.0)) for c, e in zip(cams, errs)})
+        detected = FakeMarkerForProjections(
+            "target 1000", {c: FakeMarkerProjection(FakeMarkerCoord(e, 0.0)) for c, e in zip(cams, errs)})
+        chunk = FakeChunkForProjections([hand, detected])
+        _messages, log = quiet_log_capture()
+
+        scale_utils.prune_marker_projections(None, chunk, log, only=lambda m: m.label.startswith("target"))
+
+        self.assertTrue(all(hand.projections[c] is not None for c in cams))
+        self.assertIsNone(detected.projections[cams[0]])
+
     def test_respects_min_projections_floor(self):
         # 6 cameras, all above the 0.8px cap. Pruning must stop once exactly
         # min_projections=5 remain, even though the worst survivor is still
@@ -397,6 +412,59 @@ class ScaleThresholdTests(unittest.TestCase):
         self.assertEqual(scale_utils.scale_threshold_m(None), (0.009, True))
         self.assertEqual(scale_utils.scale_threshold_m({"scale_error_threshold": 0.02}), (0.02, False))
         self.assertEqual(scale_utils.scale_threshold_m({"scale_error_threshold": None}), (0.009, True))
+
+
+class FakeChunkKeepingMarkers(FakeChunk):
+    """A chunk that already holds hand placed markers; detecting adds the targets and keeps them."""
+
+    def __init__(self, hand_labels, marker_specs):
+        FakeChunk.__init__(self, marker_specs)
+        self.markers = [FakeMarker(label, FakeVector(9.0, 9.0, 9.0)) for label in hand_labels]
+
+    def detectMarkers(self, target_type=None, tolerance=None, filter_mask=None):
+        self.detect_calls.append((target_type, tolerance, filter_mask))
+        self.markers += [FakeMarker(label, FakeVector(*pos)) for label, pos in self._marker_specs]
+
+
+class RemovableFilterTests(unittest.TestCase):
+    """apply_scale(..., removable=...) removes an unlisted marker only when the filter says so."""
+
+    SPECS = [
+        ("target 1000", (0.0, 0.0, 0.0)), ("target 1010", (0.75, 0.0, 0.0)),
+        ("target 1020", (0.0, 1.0, 0.0)), ("target 1030", (0.75, 1.0, 0.0)),
+        ("target 9", (5.0, 5.0, 0.0)),
+    ]
+
+    def test_removable_filter_keeps_hand_markers(self):
+        import re
+        chunk = FakeChunkKeepingMarkers(["past", "point 5"], self.SPECS)
+        scale_utils.apply_scale(FakeMetashape, chunk, CONFIG, quiet,
+                                removable=lambda m: bool(re.match(r"^target \d+$", m.label)))
+        labels = [m.label for m in chunk.markers]
+        self.assertIn("past", labels)
+        self.assertIn("point 5", labels)
+        self.assertNotIn("target 9", labels)
+        self.assertEqual(len(chunk.scalebars), 2)
+
+    def test_without_a_filter_every_unlisted_marker_goes_as_before(self):
+        chunk = FakeChunkKeepingMarkers(["past"], self.SPECS)
+        scale_utils.apply_scale(FakeMetashape, chunk, CONFIG, quiet)
+        self.assertEqual(sorted(m.label for m in chunk.markers),
+                         ["target 1000", "target 1010", "target 1020", "target 1030"])
+
+    def test_a_listed_marker_is_kept_even_when_the_filter_accepts_it(self):
+        chunk = FakeChunkKeepingMarkers([], self.SPECS)
+        scale_utils.apply_scale(FakeMetashape, chunk, CONFIG, quiet, removable=lambda m: True)
+        self.assertIn("target 1000", [m.label for m in chunk.markers])
+
+    def test_a_filter_that_raises_is_not_swallowed(self):
+        chunk = FakeChunkKeepingMarkers([], self.SPECS)
+
+        def broken(_marker):
+            raise RuntimeError("filter broke")
+
+        with self.assertRaises(RuntimeError):
+            scale_utils.apply_scale(FakeMetashape, chunk, CONFIG, quiet, removable=broken)
 
 
 if __name__ == "__main__":

@@ -64,12 +64,23 @@ def find_marker_by_label(chunk, label):
     return None
 
 
-def remove_unlisted_markers(chunk, scale_bars, log):
+def remove_unlisted_markers(chunk, scale_bars, log, removable=None):
+    """Remove every marker the scale bars do not name.
+
+    Parameters:
+        chunk: the chunk.
+        scale_bars: the declared bars (start_marker, end_marker).
+        log: the log function.
+        removable: None removes every unlisted marker (Voyager 1's own run);
+            otherwise a function marker -> bool, and only a marker it accepts
+            is removed, so markers a person placed stay.
+    """
     keep = set()
     for bar in scale_bars:
         keep.add(bar["start_marker"])
         keep.add(bar["end_marker"])
-    doomed = [m for m in chunk.markers if m.label not in keep]
+    doomed = [m for m in chunk.markers
+              if m.label not in keep and (removable is None or removable(m))]
     for marker in doomed:
         chunk.remove([marker])
     if doomed:
@@ -95,7 +106,7 @@ def add_scale_bars(chunk, scale_bars, log):
     return added
 
 
-def prune_marker_projections(Metashape, chunk, log, max_error_px=0.8, min_projections=5):
+def prune_marker_projections(Metashape, chunk, log, max_error_px=0.8, min_projections=5, only=None):
     """Drop each marker's worst-error projection until it clears max_error_px.
 
     Per-projection reprojection error is the pixel distance between where
@@ -120,8 +131,14 @@ def prune_marker_projections(Metashape, chunk, log, max_error_px=0.8, min_projec
     scaling pass: any exception raised while processing one marker is
     caught, logged as a warning, and that marker is skipped so pruning
     continues for the rest.
+
+    only: None prunes every marker; otherwise a function marker -> bool and
+    only a marker it accepts is pruned (a marker a person placed keeps all
+    its projections).
     """
     for marker in chunk.markers:
+        if only is not None and not only(marker):
+            continue
         cameras = [camera for camera in marker.projections.keys() if camera.transform is not None]
         if not cameras:
             continue
@@ -190,8 +207,13 @@ def scale_threshold_m(model_cfg):
     return float(value), False
 
 
-def apply_scale(Metashape, chunk, model_config, log):
+def apply_scale(Metashape, chunk, model_config, log, removable=None):
     """Detect targets, build the declared scale bars, apply the transform.
+
+    removable: None (Voyager 1's own run) removes and prunes every marker as
+    before. A function marker -> bool restricts both to the markers it accepts,
+    so a rebuild leaves the markers a person placed alone; a marker named in the
+    declared bars is never removed.
 
     Returns (status, mean_abs_error_m, bars_added): status from decide(), the
     mean absolute scale-bar error in metres (SENTINEL_ERROR when no bar could
@@ -211,10 +233,10 @@ def apply_scale(Metashape, chunk, model_config, log):
     log(f"Detected {len(chunk.markers)} markers")
 
     if model_config.get("remove_unlisted_markers", True):
-        remove_unlisted_markers(chunk, scale_bars, log)
+        remove_unlisted_markers(chunk, scale_bars, log, removable)
 
     if model_config.get("marker_projection_prune", False):
-        prune_marker_projections(Metashape, chunk, log)
+        prune_marker_projections(Metashape, chunk, log, only=removable)
 
     added = add_scale_bars(chunk, scale_bars, log)
     if added == 0:

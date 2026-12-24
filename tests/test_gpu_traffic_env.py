@@ -17,6 +17,12 @@ _apply_gpu_env()'s own behaviour and its fallbacks rather than the helper:
 the granted path never crashes the run when launch_env() is missing, returns
 a non-mapping, or carries entries of the wrong type.
 
+Metashape ignores CUDA_VISIBLE_DEVICES (TODO T20260930-132925), so step 1
+turns the cards pinned there into Metashape.app.gpu_mask by PCI bus and
+refuses to start when a pinned card is missing; the last part of this file
+pins that against a stand-in Metashape (loaded as tests/test_progress_logging.py
+loads step 1) and a stand-in nvidia-smi.
+
 CRITICAL TEST SAFETY: same as tests/test_gpu_gate.py -- subprocess.Popen and
 subprocess.run are stubbed at module level before run_phase1 is imported, and
 this file runs as its own separate python3 process under
@@ -27,7 +33,10 @@ mocked in every scenario.
 """
 import io
 import os
+import shutil
 import sys
+import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -41,6 +50,7 @@ SRC = os.path.join(os.path.dirname(HERE), "src")
 sys.path.insert(0, SRC)
 
 import run_phase1  # noqa: E402
+from test_progress_logging import MINIMAL_PARAMS, load_module  # noqa: E402  (step 1's stand-in loader)
 
 GRANTED_WITH_ENV = {
     "decision": "granted",
@@ -256,6 +266,165 @@ class AdversarialEnvTests(GpuEnvAndNoticeTestCase):
         self.assertIn("LD_PRELOAD", warning)
         self.assertIn("PATH", warning)
         self.assertIn("dropped", warning)
+
+
+# --- step 1: the pinned cards become Metashape.app.gpu_mask by PCI bus --------
+
+# What nvidia-smi --query-gpu=index,uuid,pci.bus_id prints on this box, and
+# what Metashape 2.2.2's enumGPUDevices() listed for the same two cards.
+BUS_LINES = "0, GPU-a, 00000000:41:00.0\n1, GPU-b, 00000000:A1:00.0\n"
+DEVICES = [{"name": "NVIDIA GeForce RTX 5090", "pci_bus_id": 65, "pci_domain_id": 0},
+           {"name": "NVIDIA GeForce RTX 5090", "pci_bus_id": 161, "pci_domain_id": 0}]
+
+
+class _Done:
+    """A stand-in for subprocess.run's CompletedProcess."""
+
+    def __init__(self, stdout="", returncode=0):
+        self.stdout = stdout
+        self.returncode = returncode
+
+
+def _bus_run(stdout=BUS_LINES, returncode=0):
+    """A stand-in nvidia-smi answering the bus query; records each command it gets."""
+    def run(cmd, **kwargs):
+        run.calls.append(list(cmd))
+        return _Done(stdout, returncode)
+    run.calls = []
+    return run
+
+
+def _never_run(cmd, **kwargs):
+    """A runner that fails the test if step 1 asks nvidia-smi anything."""
+    raise AssertionError(f"nvidia-smi must not be asked here: {cmd}")
+
+
+class Step1TestCase(unittest.TestCase):
+    """Base: step 1 imported once against a throwaway project and a stand-in Metashape."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.project = tempfile.mkdtemp(prefix="gpu_mask_cfg_")
+        with open(os.path.join(cls.project, "analysis_params.yaml"), "w", encoding="utf-8") as fh:
+            fh.write(MINIMAL_PARAMS)
+        cls.step1 = load_module("step1", cls.project)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.project, ignore_errors=True)
+
+    def setUp(self):
+        self.app = types.SimpleNamespace(gpu_mask=0, cpu_enable=True, enumGPUDevices=lambda: list(DEVICES))
+        for patcher in (mock.patch.object(self.step1.Metashape, "app", self.app, create=True),
+                        mock.patch.object(self.step1, "USE_GPU", True),
+                        mock.patch.dict(os.environ)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+
+
+class PciBusNumber(Step1TestCase):
+    def test_hex_bus_strings_with_or_without_a_domain(self):
+        self.assertEqual(self.step1.pci_bus_number("00000000:41:00.0"), 65)
+        self.assertEqual(self.step1.pci_bus_number("0000:A1:00.0"), 161)
+        self.assertEqual(self.step1.pci_bus_number("a1:00.0"), 161)
+
+    def test_anything_else_is_refused(self):
+        for bad in ("", "41", "zz:00.0", "00000000:41", "00000000:41:00.9", "0:41:00.0", None, 65):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    self.step1.pci_bus_number(bad)
+
+
+class MetashapeGpuMask(Step1TestCase):
+    def test_both_cards_set_both_bits(self):
+        self.assertEqual(self.step1.metashape_gpu_mask([65, 161], DEVICES), 3)
+
+    def test_one_card_sets_the_bit_of_its_own_bus_whatever_metashapes_order(self):
+        self.assertEqual(self.step1.metashape_gpu_mask([161], DEVICES), 2)
+        self.assertEqual(self.step1.metashape_gpu_mask([65], list(reversed(DEVICES))), 2)
+
+    def test_a_card_metashape_does_not_list_refuses(self):
+        with self.assertRaises(self.step1.GpuAssignmentError) as ctx:
+            self.step1.metashape_gpu_mask([65, 161], [DEVICES[1]])
+        self.assertIn("65", str(ctx.exception))
+
+    def test_a_device_without_a_whole_number_bus_never_matches(self):
+        odd = [{"pci_bus_id": "65"}, {"pci_bus_id": True}, {"name": "no bus"}, "not a mapping", None]
+        with self.assertRaises(self.step1.GpuAssignmentError):
+            self.step1.metashape_gpu_mask([65], odd)
+        self.assertEqual(self.step1.metashape_gpu_mask([65], odd + [DEVICES[0]]), 1 << len(odd))
+
+
+class AssignedCardBuses(Step1TestCase):
+    def test_uuids_and_indexes_map_to_their_bus_in_order(self):
+        run = _bus_run()
+        self.assertEqual(self.step1.assigned_card_buses("GPU-b", run), [161])
+        self.assertEqual(self.step1.assigned_card_buses(" GPU-a , 1 ", run), [65, 161])
+        self.assertIn("--query-gpu=index,uuid,pci.bus_id", run.calls[0])
+
+    def test_a_card_nvidia_smi_does_not_list_refuses_naming_it(self):
+        with self.assertRaises(self.step1.GpuAssignmentError) as ctx:
+            self.step1.assigned_card_buses("GPU-a,GPU-gone", _bus_run())
+        self.assertIn("GPU-gone", str(ctx.exception))
+
+    def test_an_unreadable_nvidia_smi_refuses(self):
+        def broken(cmd, **kwargs):
+            raise OSError("nvidia-smi: not found")
+        for run in (broken, _bus_run(returncode=9), _bus_run("0, GPU-a\n"), _bus_run("0, GPU-a, bus 65\n"),
+                    _bus_run("")):
+            with self.subTest(run=run):
+                with self.assertRaises(self.step1.GpuAssignmentError):
+                    self.step1.assigned_card_buses("GPU-a", run)
+
+
+class SetupGpu(Step1TestCase):
+    def test_a_pinned_card_becomes_the_mask(self):
+        os.environ["CUDA_VISIBLE_DEVICES"] = "GPU-b"
+        self.assertTrue(self.step1.setup_gpu(DEVICES, run=_bus_run()))
+        self.assertEqual(self.app.gpu_mask, 2)
+        self.assertFalse(self.app.cpu_enable)
+
+    def test_both_pinned_cards_become_both_bits(self):
+        os.environ["CUDA_VISIBLE_DEVICES"] = "GPU-a,GPU-b"
+        self.assertTrue(self.step1.setup_gpu(DEVICES, run=_bus_run()))
+        self.assertEqual(self.app.gpu_mask, 3)
+
+    def test_no_pin_enables_every_device_as_before_and_asks_nothing(self):
+        for unpinned in (None, "", "  "):
+            with self.subTest(unpinned=unpinned):
+                if unpinned is not None:
+                    os.environ["CUDA_VISIBLE_DEVICES"] = unpinned
+                self.assertTrue(self.step1.setup_gpu(DEVICES, run=_never_run))
+                self.assertEqual(self.app.gpu_mask, 3)
+
+    def test_a_pinned_card_metashape_does_not_list_refuses_and_leaves_the_mask(self):
+        os.environ["CUDA_VISIBLE_DEVICES"] = "GPU-a"
+        for devices in ([DEVICES[1]], []):
+            with self.subTest(devices=devices):
+                with self.assertRaises(self.step1.GpuAssignmentError):
+                    self.step1.setup_gpu(devices, run=_bus_run())
+                self.assertEqual(self.app.gpu_mask, 0)
+
+    def test_gpu_off_in_the_parameters_reads_nothing(self):
+        os.environ["CUDA_VISIBLE_DEVICES"] = "GPU-gone"
+        with mock.patch.object(self.step1, "USE_GPU", False):
+            self.assertFalse(self.step1.setup_gpu(DEVICES, run=_never_run))
+        self.assertEqual(self.app.gpu_mask, 0)
+
+    def test_main_refuses_to_start_before_any_timepoint(self):
+        os.environ["CUDA_VISIBLE_DEVICES"] = "GPU-gone"
+        stubs = {"check_temp_free_space": None, "acquire_project_lock": None,
+                 "frame_model_dirs": AssertionError("no timepoint may be looked at")}
+        with mock.patch.multiple(self.step1, **{name: mock.MagicMock(side_effect=effect)
+                                                for name, effect in stubs.items()}):
+            with mock.patch.object(self.step1.subprocess, "run", _bus_run()):
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                    with self.assertRaises(SystemExit) as ctx:
+                        self.step1.main()
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("GPU-gone", out.getvalue())
+        self.assertEqual(self.app.gpu_mask, 0)
 
 
 if __name__ == "__main__":
