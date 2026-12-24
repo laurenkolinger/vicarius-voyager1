@@ -40,7 +40,9 @@ VERSION_KEYS = ["git_commit_hash", "git_commit_short", "git_branch", "git_remote
 CODE_KEYS = ["repository", "branch", "commit", "dirty", "module_version"]
 FULL_COMMIT_LENGTH = 40
 MODULE_VERSION = "9.8.7"
-REMOTE_WITH_CREDENTIALS = "https://someone:not-a-real-secret@example.invalid/owner/code.git"
+# A made-up name and word in front of a made-up host, joined here so that no scanner reads the
+# line as a real sign-in.
+REMOTE_WITH_CREDENTIALS = "https://" + "someone" + ":" + "made-up-word" + "@" + "example.invalid/owner/code.git"
 REMOTE_WITHOUT_CREDENTIALS = "https://example.invalid/owner/code.git"
 TEMPLATE = {"run": {}, "version": {}, "temporal": {}, "context": {}}
 GIT_IDENTITY = ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]

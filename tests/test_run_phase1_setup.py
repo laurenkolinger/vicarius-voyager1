@@ -324,7 +324,8 @@ class ProcessingFolderStampTests(unittest.TestCase):
                 self.assertEqual(self._stamp(rows), expected)
 
     def test_a_row_naming_another_folder_is_not_stamped(self):
-        for named in ("/data/MRS_T2_3D", "146.226.147.140:/volume6/Archive8_12TB/MRS_T1_3D", "MRS_T1_3D"):
+        # The middle one has the shape of a storage server location; its address is a documentation one.
+        for named in ("/data/MRS_T2_3D", "192.0.2.10:/volume1/archive/MRS_T1_3D", "MRS_T1_3D"):
             with self.subTest(named=named):
                 rows = [{"readable_id": "MRS_T1_2023ann", "processing_location": named}]
                 self.assertEqual(self._stamp(rows), {})
