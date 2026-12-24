@@ -16,6 +16,7 @@ Example:
 import argparse
 import getpass
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,17 @@ from datetime import datetime
 from pathlib import Path
 
 import yaml
+
+# The platform tree when VICARIUS_ROOT is not set: the same default every
+# other file of this module reads (run_phase1.py, step1.py, run_rebuild.py).
+DEFAULT_VICARIUS_ROOT = "/mnt/rip/vicarius_drive/vicarius"
+# The longest the optional note to the VICARIUS log may take before it is given up.
+NOTE_TIMEOUT_S = 30
+# The longest one git question about the code may take.
+GIT_TIMEOUT_S = 10
+MODULE_YAML = "module.yaml"
+# user:password@ in front of a remote's host, which never belongs in a run record.
+URL_CREDENTIALS = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@")
 
 
 def get_git_info(repo_path: Path) -> dict:
@@ -96,20 +108,112 @@ def get_git_info(repo_path: Path) -> dict:
     return git_info
 
 
+def tracked_changes(repo_path: Path):
+    """Say whether tracked files in the code folder carry changes that are not committed.
+
+    Untracked files do not count: a stray log beside the code is not a change
+    to the code. (`version.is_clean` in the run record counts them, as it
+    always has.)
+
+    Args:
+        repo_path: the folder holding the module's code (a git checkout).
+
+    Returns:
+        True or False, or None when git cannot say (no git, not a checkout,
+        no answer within GIT_TIMEOUT_S).
+    """
+    try:
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=no"],
+            cwd=repo_path, capture_output=True, text=True, check=True, timeout=GIT_TIMEOUT_S,
+        )
+    except (subprocess.SubprocessError, OSError) as e:
+        print(f"Warning: could not ask git for uncommitted changes in {repo_path}: {e}", file=sys.stderr)
+        return None
+    return bool(result.stdout.strip())
+
+
+def read_module_version(repo_path: Path):
+    """The module's version, from the top-level `version:` of its module.yaml.
+
+    Args:
+        repo_path: the folder holding the module's code.
+
+    Returns:
+        The version as a string ("1.2.0"), or None when module.yaml is
+        missing, unreadable, not a mapping, or carries no version.
+    """
+    contract = Path(repo_path) / MODULE_YAML
+    try:
+        with open(contract, encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
+        print(f"Warning: could not read the module version from {contract}: {e}", file=sys.stderr)
+        return None
+    version = data.get("version") if isinstance(data, dict) else None
+    if version is None or isinstance(version, (dict, list, bool)):
+        return None
+    return str(version)
+
+
+def code_record(repo_path: Path, git_info: dict) -> dict:
+    """The code a run was made with, under the names every VICARIUS run record uses.
+
+    Args:
+        repo_path: the folder holding the module's code.
+        git_info: get_git_info(repo_path).
+
+    Returns:
+        {"repository", "branch", "commit", "dirty", "module_version"}:
+        the origin remote without any credentials, the branch, the full
+        commit, whether tracked files carried uncommitted changes
+        (tracked_changes), and the version in module.yaml. A fact git or
+        the file could not give is None. Never raises.
+
+    Example:
+        {"repository": "https://github.com/laurenkolinger/vicarius-voyager1.git",
+         "branch": "main", "commit": "3b523d399c4ac5d4d3785f2c73202ba0e993f17f",
+         "dirty": False, "module_version": "1.2.0"}
+    """
+    remote = URL_CREDENTIALS.sub(r"\1", str(git_info.get("git_remote_url") or "").strip())
+    return {
+        "repository": remote or None,
+        "branch": git_info.get("git_branch") or None,
+        "commit": git_info.get("git_commit_hash") or None,
+        "dirty": tracked_changes(repo_path),
+        "module_version": read_module_version(repo_path),
+    }
+
+
 def log_to_vicarius(message: str, category: str = "modules", event_type: str = "user_note"):
-    """Log event to VICARIUS logging system if available."""
-    vicarius_root = os.environ.get("VICARIUS_ROOT", "/mnt/vicarius_drive/vicarius")
+    """Hand a note to the VICARIUS logging command when it is installed.
+
+    The command gets no keyboard (it asks for a study when none is given,
+    and a run started from the desktop must never wait on a question) and
+    NOTE_TIMEOUT_S to finish; every failure is a quiet False, because a note
+    is never a reason for a run not to start.
+
+    Args:
+        message: the note text.
+        category, event_type: kept for callers; the command takes neither.
+
+    Returns:
+        True when the command ran and reported success, False otherwise.
+    """
+    vicarius_root = os.environ.get("VICARIUS_ROOT", DEFAULT_VICARIUS_ROOT)
     log_script = Path(vicarius_root) / "_logging" / "src" / "vicarius_cli.py"
 
     if log_script.exists():
         try:
             subprocess.run(
                 ["python3", str(log_script), "note", message],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 check=True,
+                timeout=NOTE_TIMEOUT_S,
             )
             return True
-        except subprocess.CalledProcessError:
+        except (subprocess.SubprocessError, OSError):  # silent-ok: the note is optional; the run goes on without it
             pass
     return False
 
@@ -176,6 +280,9 @@ def init_run(
     params["run"]["status"] = "active"
 
     params["version"] = git_info
+    # The same facts under the names every VICARIUS run record uses; the
+    # version block above keeps its own keys for older readers.
+    params["code"] = code_record(github_repo_dir, git_info)
 
     params["temporal"]["start_date"] = iso_date
 
