@@ -23,6 +23,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -82,6 +83,12 @@ def snapshot(folder):
             st = os.lstat(path)
             out[os.path.relpath(path, folder)] = (st.st_size, st.st_mtime_ns)
     return out
+
+
+def superseded_records(frames_dir):
+    """The superseded records beside the frame folders, <id>.frame_record.superseded-<YYYYMMDD-HHMMSS>.json."""
+    pattern = re.compile(re.escape(SHORT_ID) + r"\.frame_record\.superseded-[0-9]{8}-[0-9]{6}\.json\Z")
+    return sorted(p for p in Path(frames_dir).iterdir() if pattern.match(p.name))
 
 
 def run_tool(*args):
@@ -241,15 +248,30 @@ class Step0WritesTheRecord(Step0Case):
             self.assertEqual(self.run_timepoint(ContentFfmpeg(0)), (SHORT_ID, True))
         self.assertFalse(self.record.exists())
 
-    def test_existing_record_of_other_frames_is_kept(self):
+    def test_existing_record_of_other_frames_is_superseded(self):
+        """Frames drawn afresh (after a rewind left the record behind): the old record is set aside, not kept in
+        force and not overwritten; a line names it; the new record lists the new frames."""
         self.frames_dir.mkdir(parents=True, exist_ok=True)
         self.record.write_text(json.dumps({"record_format": 1, "frames": [
             {"name": "x_00001.tiff", "bytes": 1, "sha256": "0" * 64}]}))
         before = self.record.read_bytes()
-        with self.assertLogs(level="WARNING") as logged:
+        with self.assertLogs(level="INFO") as logged:
             self.assertEqual(self.run_timepoint(ContentFfmpeg(5)), (SHORT_ID, True))
-        self.assertEqual(self.record.read_bytes(), before)
-        self.assertIn("other frames", "\n".join(logged.output))
+        aside = superseded_records(self.frames_dir)
+        self.assertEqual(len(aside), 1, aside)
+        self.assertEqual(aside[0].read_bytes(), before)
+        self.assertEqual([f["name"] for f in self.load_record()["frames"]],
+                         sorted(p.name for p in self.season.iterdir()))
+        said = "\n".join(logged.output)
+        self.assertIn(aside[0].name, said)
+        self.assertIn("other frames", said)
+        self.assertEqual(self.step0.get_transect_status(SHORT_ID)["Step 0 complete"], "True")
+
+    def test_same_frames_drawn_again_supersede_nothing(self):
+        self.assertEqual(self.run_timepoint(ContentFfmpeg(5)), (SHORT_ID, True))
+        os.remove(os.path.join(self.project_dir, "status.csv"))
+        self.assertEqual(self.run_timepoint(ContentFfmpeg(5)), (SHORT_ID, True))
+        self.assertEqual(superseded_records(self.frames_dir), [])
 
 
 class BackfillTool(unittest.TestCase):
@@ -307,7 +329,62 @@ class BackfillTool(unittest.TestCase):
                 code, out = run_tool("--frames", str(self.season), "--short-id", SHORT_ID, *extra)
                 self.assertEqual(code, EXIT_REFUSED, out)
                 self.assertIn(self.paths[2].name, out)
+                self.assertIn("--supersede", out)
                 self.assertEqual(self.record.read_bytes(), before)
+                self.assertEqual(superseded_records(self.frames_dir), [])
+
+    def test_supersede_sets_the_differing_record_aside(self):
+        self.assertEqual(run_tool("--frames", str(self.season), "--short-id", SHORT_ID, "--apply")[0],
+                         EXIT_OK)
+        before = self.record.read_bytes()
+        self.paths[2].write_bytes(b"changed after the record")
+        frames_before = snapshot(self.season)
+        tree_before = snapshot(self.root)
+        code, out = run_tool("--frames", str(self.season), "--short-id", SHORT_ID, "--supersede")
+        self.assertEqual(code, EXIT_OK, out)
+        self.assertIn("Dry run", out)
+        self.assertIn("set aside", out)
+        self.assertEqual(snapshot(self.root), tree_before)
+        code, out = run_tool("--frames", str(self.season), "--short-id", SHORT_ID, "--supersede", "--apply")
+        self.assertEqual(code, EXIT_OK, out)
+        aside = superseded_records(self.frames_dir)
+        self.assertEqual(len(aside), 1, aside)
+        self.assertEqual(aside[0].read_bytes(), before)
+        self.assertIn(aside[0].name, out)
+        doc = json.loads(self.record.read_text())
+        self.assertEqual([f["sha256"] for f in doc["frames"]], [sha256_of(p) for p in self.paths])
+        self.assertEqual(snapshot(self.season), frames_before)
+
+    def test_supersede_with_nothing_to_set_aside(self):
+        for _ in range(2):          # no record yet, then the same record
+            code, out = run_tool("--frames", str(self.season), "--short-id", SHORT_ID, "--supersede", "--apply")
+            self.assertEqual(code, EXIT_OK, out)
+        self.assertIn("already lists", out)
+        self.assertEqual(superseded_records(self.frames_dir), [])
+
+    def test_superseded_record_is_never_read_as_current(self):
+        aside = self.frames_dir / f"{SHORT_ID}.frame_record.superseded-20261225-120000.json"
+        aside.write_text("{cut off")
+        self.assertEqual(run_tool("--frames", str(self.season), "--short-id", SHORT_ID, "--apply")[0], EXIT_OK)
+        code, out = run_tool("--frames", str(self.season), "--short-id", SHORT_ID, "--apply")
+        self.assertEqual(code, EXIT_OK, out)
+        self.assertIn("already lists", out)
+        self.assertEqual(aside.read_text(), "{cut off")
+
+    def test_supersede_never_overwrites_an_older_superseded_record(self):
+        self.assertEqual(run_tool("--frames", str(self.season), "--short-id", SHORT_ID, "--apply")[0],
+                         EXIT_OK)
+        before = self.record.read_bytes()
+        self.paths[2].write_bytes(b"changed after the record")
+        taken = self.frames_dir / f"{SHORT_ID}.frame_record.superseded-20261225-120000.json"
+        taken.write_text("an older set-aside record")
+        with mock.patch.object(frame_record, "now_compact", return_value="20261225-120000"):
+            with self.assertRaises(frame_record.FrameRecordError) as caught:
+                frame_record.write_record(self.season, SHORT_ID, writer=frame_record.WRITER_BACKFILL,
+                                          apply=True, supersede=True)
+        self.assertIn(taken.name, str(caught.exception))
+        self.assertEqual(taken.read_text(), "an older set-aside record")
+        self.assertEqual(self.record.read_bytes(), before)
 
     def test_short_id_must_name_the_folder(self):
         code, out = run_tool("--frames", str(self.season), "--short-id", "BID_T1_2024ann", "--apply")
