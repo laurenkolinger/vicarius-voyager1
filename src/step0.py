@@ -31,6 +31,13 @@ as before the window existed.
 Identity (original_videos, readable_id) is logged to status.csv, the
 registry (TCRMP; no-op otherwise), and the console before any ffmpeg call.
 
+Frame record: after a timepoint's last part, and before the timepoint is
+marked extracted, step 0 writes frames/<readable id>.frame_record.json beside
+the frame folder (src/frame_record.py): every frame's name, bytes and SHA-256,
+and the decode path (graphics card or software) of each part. The frame codec
+proves compressed frames against it. A record that cannot be written is a
+WARNING naming the command that writes it later; it never fails extraction.
+
 Exit code: 0 when at least one timepoint extracted (a partial run prints a
 WARNING naming the ones that failed), 1 when there was nothing to extract or
 every timepoint failed. A timepoint that fails is closed out in the registry
@@ -57,6 +64,7 @@ from config import (
     step_log_path,
     window_seconds,
 )
+import frame_record
 import manifest
 import registry_client
 import videos
@@ -364,7 +372,7 @@ def _run_ffmpeg(video_path, out_pattern, rate, start_number, hwaccel_args,
 
 
 def extract_frames_for_part(video_path, output_dir, frames_for_part, duration_s, codec, start_number=1,
-                            window=None):
+                            window=None, decode_log=None):
     """Extract `frames_for_part` frames from one video (or video part) into
     `output_dir`, named after that video's own base name (frame_output_pattern).
     Tries hardware decode (videos.hwaccel_args) first, falls back to software
@@ -373,6 +381,11 @@ def extract_frames_for_part(video_path, output_dir, frames_for_part, duration_s,
     `window` is None for the whole video, or (start_s, length_s) from
     window_for_timepoint: ffmpeg then reads only that stretch and the frame
     rate is spread over the window's length instead of the video's.
+
+    `decode_log`, when a list, gets one frame_record.decode_part line for a
+    part that wrote frames: the decode path that wrote them (graphics card or
+    software), the rate, the window and the ffmpeg version, for the frame
+    record of extraction.
     """
     if frames_for_part <= 0:
         raise ValueError(f"frames_for_part must be > 0. Found {frames_for_part}")
@@ -402,8 +415,10 @@ def extract_frames_for_part(video_path, output_dir, frames_for_part, duration_s,
     hw_args = videos.hwaccel_args(codec)
     result = _run_ffmpeg(video_path, out_pattern, rate, start_number, hw_args,
                          progress_cb=progress_cb, window=window)
+    graphics_card_failed = False
 
     if result.returncode != 0:
+        graphics_card_failed = bool(hw_args)
         stderr = (result.stderr or b"").decode(errors="replace").strip()
         logging.warning(f"Hardware-accelerated ffmpeg failed for {video_path}: {stderr[-1000:]}")
         print("Hardware-accelerated extraction failed, retrying with software decoding...")
@@ -429,8 +444,39 @@ def extract_frames_for_part(video_path, output_dir, frames_for_part, duration_s,
         logging.info(f"Extracted {frames_extracted} frames from {video_path}")
         print(f"SUCCESS: Extracted {frames_extracted} 16-bit TIFF frames "
               f"(first frame {size_mb:.2f} MB) to {output_dir}")
+        if decode_log is not None:
+            decode_log.append(frame_record.decode_part(
+                video_path, hwaccel_args=hw_args, graphics_card_failed=graphics_card_failed,
+                rate_fps=rate, window=window, start_number=start_number, frames=frames_extracted,
+                ffmpeg_stderr=(result.stderr or b"").decode(errors="replace")))
 
     return frames_extracted, extracted_frame_paths
+
+
+def write_frame_record(readable_id, frames_dir, decode_log):
+    """Write frames/<readable id>.frame_record.json for a timepoint's frames.
+
+    Parameters:
+        readable_id: the timepoint, which is also the frame folder's name.
+        frames_dir: the timepoint's frame folder, frames/<readable id>.
+        decode_log: the decode lines extract_frames_for_part collected.
+
+    Returns the record's path, or None when no record was written. A record
+    that cannot be written never fails the extraction: the frames are the
+    work, and the record can be written later by the command the WARNING
+    names. A folder that already holds a record of other frames keeps it.
+    """
+    try:
+        result = frame_record.write_record(frames_dir, readable_id, writer=frame_record.WRITER_STEP0,
+                                           apply=True, decode_parts=decode_log)
+    except Exception as exc:
+        logging.warning(
+            f"No frame record was written for {readable_id}: {exc} The frames are kept as they "
+            f"are; write the record later with: {frame_record.backfill_command(frames_dir, readable_id)}")
+        return None
+    logging.info(f"Frame record of {readable_id} {result.action}: {result.path} "
+                 f"({result.frames} frames, {result.seconds:.1f} s)")
+    return result.path
 
 
 def process_timepoint(readable_id, video_paths, row=None, tcrmp=True):
@@ -538,6 +584,7 @@ def process_timepoint(readable_id, video_paths, row=None, tcrmp=True):
         global_start_number = 1
         cumulative_frames_extracted = 0
         multi_part = len(part_details) > 1
+        decode_log = []
 
         for part in part_details:
             frames_for_part = (
@@ -567,11 +614,15 @@ def process_timepoint(readable_id, video_paths, row=None, tcrmp=True):
             num_extracted, _ = extract_frames_for_part(
                 part["path"], output_dir_final, frames_for_part,
                 part["duration"], part["codec"], start_number=global_start_number,
-                window=window,
+                window=window, decode_log=decode_log,
             )
             if num_extracted > 0:
                 global_start_number += num_extracted
             cumulative_frames_extracted += num_extracted
+
+        # After the last part and before the timepoint is marked extracted, so
+        # step 1 never starts on frames without their record.
+        write_frame_record(readable_id, output_dir_final, decode_log)
 
         end_time = datetime.datetime.now()
         processing_time = (end_time - start_time).total_seconds()

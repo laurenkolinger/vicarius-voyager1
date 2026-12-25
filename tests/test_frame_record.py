@@ -242,7 +242,7 @@ class Step0WritesTheRecord(Step0Case):
         self.assertFalse(self.record.exists())
 
     def test_existing_record_of_other_frames_is_kept(self):
-        self.frames_dir.mkdir(parents=True)
+        self.frames_dir.mkdir(parents=True, exist_ok=True)
         self.record.write_text(json.dumps({"record_format": 1, "frames": [
             {"name": "x_00001.tiff", "bytes": 1, "sha256": "0" * 64}]}))
         before = self.record.read_bytes()
