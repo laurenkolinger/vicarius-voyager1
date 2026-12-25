@@ -50,6 +50,7 @@ NOTE_SCRIPT_THAT_ASKS = "import sys\nanswer = sys.stdin.readline()\nsys.exit(0 i
 NOTE_SCRIPT_THAT_WORKS = "import sys\nsys.exit(0)\n"
 NOTE_SCRIPT_THAT_HANGS = "import time\ntime.sleep(60)\n"
 PROMPT_LIMIT_S = 20
+AST_OFFSET = "-04:00"
 # A log a preview server once left at the top of the clone; git check-ignore exits 128 outside a checkout.
 STRAY_LOG = "preview_5098.log"
 GIT_NOT_A_CHECKOUT = 128
@@ -139,6 +140,11 @@ class TheCodeBlock(ModuleFolderTestCase):
         record = self.record()
         self.assertIs(record["code"]["dirty"], False)
         self.assertIs(record["version"]["is_clean"], False)   # the older key counts untracked files, as before
+
+    def test_the_creation_time_carries_the_atlantic_offset(self):
+        self.make_checkout()
+        created_at = str(self.record()["run"]["created_at"])
+        self.assertTrue(created_at.endswith(AST_OFFSET), created_at)
 
     def test_a_branch_other_than_main_is_named(self):
         self.make_checkout()

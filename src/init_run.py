@@ -20,7 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import yaml
@@ -36,6 +36,8 @@ GOES_ON = "The run goes on."
 # The longest one git question about the code may take.
 GIT_TIMEOUT_S = 10
 MODULE_YAML = "module.yaml"
+# Every VICARIUS timestamp is Atlantic Standard Time, written with its offset.
+AST = timezone(timedelta(hours=-4))
 # user:password@ in front of a remote's host, which never belongs in a run record.
 URL_CREDENTIALS = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@")
 
@@ -281,7 +283,7 @@ def init_run(
     git_info = get_git_info(github_repo_dir)
 
     # Get current timestamp
-    now = datetime.now()
+    now = datetime.now(AST)
     iso_timestamp = now.isoformat()
     iso_date = now.strftime("%Y-%m-%d")
 
