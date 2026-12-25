@@ -21,6 +21,13 @@ run_phase1.py never copies or symlinks video input into the project). The id
 for each video is its file stem - no multi-part merging, no naming-pattern
 requirement (src/videos.py's group_parts(tcrmp=False)).
 
+Frame time window: processing.frame_window_start_s and
+processing.frame_window_s (seconds; a length of 0 means the whole video)
+choose one stretch of a single-part video. ffmpeg then seeks with -ss and -t
+before -i and the frame rate is spread over the window (frame_window,
+window_for_timepoint). A parameter file without either key extracts exactly
+as before the window existed.
+
 Identity (original_videos, readable_id) is logged to status.csv, the
 registry (TCRMP; no-op otherwise), and the console before any ffmpeg call.
 
@@ -32,18 +39,23 @@ with stage="failed" and a note, so the atlas stops counting it as live.
 
 import os
 import sys
+import math
 import logging
 import subprocess
 import datetime
 from config import (
     DIRECTORIES,
     FRAMES_PER_TRANSECT,
+    FRAME_WINDOW_START_S,
+    FRAME_WINDOW_S,
     PROJECT_NAME,
     PARAMS,
+    YAML_PATH,
     update_tracking,
     get_transect_status,
     initialize_tracking,
     step_log_path,
+    window_seconds,
 )
 import manifest
 import registry_client
@@ -184,15 +196,149 @@ def _extraction_progress(video_path, output_dir, existing_files):
     return report
 
 
+# Frame time window (processing.frame_window_start_s, processing.frame_window_s).
+# Seconds go to ffmpeg with millisecond precision; sentences name them to the
+# hundredth, and in scientific form past SAY_SECONDS_PLAIN_MAX so a hostile
+# value cannot fill a log line with digits.
+FFMPEG_SECONDS_FORMAT = "{:.3f}"
+SAY_SECONDS_PLAIN_MAX = 1e7
+# A window's share of a video's frames is a product of two measured numbers;
+# this slack keeps a share that is a whole number on paper (300.0) from
+# rounding down to one frame fewer (299.99999).
+FRAME_SHARE_SLACK = 1e-6
+# A window may end up to one millisecond (ffmpeg's precision here) past the
+# video's reported length, so a start and length that add up to the length on
+# paper (26.2 + 35 = 61.2) are never refused for a rounding error.
+WINDOW_END_SLACK_S = 0.001
+
+
+def _say_seconds(seconds):
+    """Seconds as a sentence names them: 26.00, or 1.000e+300 for a huge value."""
+    if abs(seconds) < SAY_SECONDS_PLAIN_MAX:
+        return f"{seconds:.2f}"
+    return f"{seconds:.3e}"
+
+
+def frame_window(duration_s, video_name, start_s, length_s):
+    """The stretch of one video that step 0 takes its frames from.
+
+    Parameters:
+        duration_s: the video's length in seconds, as ffprobe reported it.
+        video_name: the video's file name, for the refusal sentences.
+        start_s: processing.frame_window_start_s, seconds from the start of
+            the video where the window opens.
+        length_s: processing.frame_window_s, the window's length in seconds;
+            0 means the whole video.
+
+    Returns:
+        None when both settings are 0: the whole video, extracted exactly as
+        before the window existed (no seek). Otherwise (start_s, length_s)
+        as floats, for ffmpeg's -ss and -t.
+
+    Raises:
+        ValueError, one sentence ending "nothing was extracted", when a
+        setting is not a finite number of seconds that is 0 or more, a start
+        is set while the length is 0, the video's length is unknown, or the
+        window runs past the end of the video.
+
+    Example:
+        frame_window(61.2, "clip.MP4", 26, 35) == (26.0, 35.0)
+        frame_window(61.2, "clip.MP4", 0, 0) is None
+    """
+    start = window_seconds(start_s, "frame_window_start_s", YAML_PATH)
+    length = window_seconds(length_s, "frame_window_s", YAML_PATH)
+    if start == 0 and length == 0:
+        return None
+    if length == 0:
+        raise ValueError(
+            f"processing.frame_window_start_s is {_say_seconds(start)} s but "
+            "processing.frame_window_s is 0, which means the whole video; set a window "
+            f"length or set the start to 0. Nothing was extracted from {video_name}.")
+    if (duration_s is None or isinstance(duration_s, bool)
+            or not isinstance(duration_s, (int, float))
+            or not math.isfinite(duration_s) or duration_s <= 0):
+        raise ValueError(
+            f"The frame time window needs the length of {video_name}, and ffprobe "
+            f"reported {duration_s!r}; nothing was extracted.")
+    end = start + length
+    if end > duration_s + WINDOW_END_SLACK_S:
+        raise ValueError(
+            f"The frame time window {_say_seconds(start)} s to {_say_seconds(end)} s runs "
+            f"past the end of {video_name}, which is {_say_seconds(duration_s)} s long; "
+            "nothing was extracted. Set processing.frame_window_start_s and "
+            f"processing.frame_window_s so the window ends by {_say_seconds(duration_s)} s.")
+    return start, length
+
+
+def frames_inside_window(nb_frames, duration_s, length_s):
+    """How many of a video's `nb_frames` frames a window of `length_s`
+    seconds holds, given the video lasts `duration_s` seconds (both from
+    ffprobe). Rounded down: a frame the window only partly covers is not
+    counted. Example: frames_inside_window(1836, 61.2, 10) == 300."""
+    return int(math.floor(nb_frames * length_s / duration_s + FRAME_SHARE_SLACK))
+
+
+def window_for_timepoint(readable_id, part_details):
+    """The frame time window for one timepoint, from the parameter file's
+    processing.frame_window_start_s and processing.frame_window_s.
+
+    Parameters:
+        readable_id: the timepoint, for the refusal sentences.
+        part_details: process_timepoint's probed parts, each a dict with
+            path, duration and nb_frames.
+
+    Returns:
+        None for the whole video (both settings 0, or neither in the file),
+        else (start_s, length_s).
+
+    Raises:
+        ValueError when frame_window refuses the window, when the timepoint
+        has more than one video part (a window is one stretch of one video),
+        or when the window holds no whole frame of the video.
+    """
+    if FRAME_WINDOW_START_S == 0 and FRAME_WINDOW_S == 0:
+        return None
+    if len(part_details) != 1:
+        raise ValueError(
+            f"A frame time window works on a single video, and {readable_id} has "
+            f"{len(part_details)} parts; nothing was extracted. Set "
+            "processing.frame_window_start_s and processing.frame_window_s to 0 "
+            "for this timepoint.")
+    part = part_details[0]
+    video_name = os.path.basename(part["path"])
+    window = frame_window(part["duration"], video_name, FRAME_WINDOW_START_S, FRAME_WINDOW_S)
+    nb_frames = part["nb_frames"]
+    if nb_frames is not None and frames_inside_window(nb_frames, part["duration"], window[1]) < 1:
+        raise ValueError(
+            f"The frame time window of {_say_seconds(window[1])} s from "
+            f"{_say_seconds(window[0])} s on {video_name} holds no whole frame of the "
+            f"video ({nb_frames} frames over {_say_seconds(part['duration'])} s); "
+            "nothing was extracted. Set processing.frame_window_s longer.")
+    return window
+
+
+def _window_args(window):
+    """ffmpeg's input options for a window: ["-ss", start, "-t", length], or
+    [] for the whole video. They go before -i, so ffmpeg seeks in the input
+    and reads only the window."""
+    if window is None:
+        return []
+    start, length = window
+    return ["-ss", FFMPEG_SECONDS_FORMAT.format(start),
+            "-t", FFMPEG_SECONDS_FORMAT.format(length)]
+
+
 def _run_ffmpeg(video_path, out_pattern, rate, start_number, hwaccel_args,
-                progress_cb=None):
+                progress_cb=None, window=None):
     """Run one ffmpeg extraction. With progress_cb set, the wait is a
     timeout loop that calls progress_cb about every
     EXTRACT_PROGRESS_INTERVAL_S seconds while ffmpeg keeps working;
     subprocess.communicate(timeout=...) leaves the child running and keeps
-    the partial pipe output, so the loop just retries until ffmpeg exits."""
+    the partial pipe output, so the loop just retries until ffmpeg exits.
+    `window` is None for the whole video or (start_s, length_s), which
+    becomes -ss and -t before -i."""
     cmd = (
-        ["ffmpeg"] + hwaccel_args + [
+        ["ffmpeg"] + hwaccel_args + _window_args(window) + [
             "-i", video_path,
             "-vf", f"fps={rate}",
             "-c:v", "tiff",
@@ -217,11 +363,16 @@ def _run_ffmpeg(video_path, out_pattern, rate, start_number, hwaccel_args,
                 pass
 
 
-def extract_frames_for_part(video_path, output_dir, frames_for_part, duration_s, codec, start_number=1):
+def extract_frames_for_part(video_path, output_dir, frames_for_part, duration_s, codec, start_number=1,
+                            window=None):
     """Extract `frames_for_part` frames from one video (or video part) into
     `output_dir`, named after that video's own base name (frame_output_pattern).
     Tries hardware decode (videos.hwaccel_args) first, falls back to software
     decode on failure. Returns (frames_extracted, extracted_frame_paths).
+
+    `window` is None for the whole video, or (start_s, length_s) from
+    window_for_timepoint: ffmpeg then reads only that stretch and the frame
+    rate is spread over the window's length instead of the video's.
     """
     if frames_for_part <= 0:
         raise ValueError(f"frames_for_part must be > 0. Found {frames_for_part}")
@@ -230,27 +381,34 @@ def extract_frames_for_part(video_path, output_dir, frames_for_part, duration_s,
             f"Video duration must be > 0 seconds to extract {frames_for_part} frames. "
             f"Found {duration_s} for {video_path}"
         )
+    if window is not None and not (len(window) == 2 and window[1] > 0):
+        raise ValueError(
+            f"The frame time window for {video_path} must be (start, length) with a "
+            f"length over 0 seconds. Found {window!r}")
 
     os.makedirs(output_dir, exist_ok=True)
     existing_files = set(os.listdir(output_dir))
 
-    rate = frames_for_part / duration_s
+    span_s = duration_s if window is None else window[1]
+    rate = frames_for_part / span_s
     out_pattern = frame_output_pattern(video_path, output_dir)
 
-    logging.info(f"Extracting {frames_for_part} frames from {video_path} (fps={rate:.6f})")
-    print(f"Extracting {frames_for_part} 16-bit TIFF frames from {os.path.basename(video_path)} (fps={rate:.6f})...")
+    where = "" if window is None else (
+        f" over {_say_seconds(window[1])} s from {_say_seconds(window[0])} s")
+    logging.info(f"Extracting {frames_for_part} frames from {video_path}{where} (fps={rate:.6f})")
+    print(f"Extracting {frames_for_part} 16-bit TIFF frames from {os.path.basename(video_path)}{where} (fps={rate:.6f})...")
 
     progress_cb = _extraction_progress(video_path, output_dir, existing_files)
     hw_args = videos.hwaccel_args(codec)
     result = _run_ffmpeg(video_path, out_pattern, rate, start_number, hw_args,
-                         progress_cb=progress_cb)
+                         progress_cb=progress_cb, window=window)
 
     if result.returncode != 0:
         stderr = (result.stderr or b"").decode(errors="replace").strip()
         logging.warning(f"Hardware-accelerated ffmpeg failed for {video_path}: {stderr[-1000:]}")
         print("Hardware-accelerated extraction failed, retrying with software decoding...")
         result = _run_ffmpeg(video_path, out_pattern, rate, start_number, [],
-                             progress_cb=progress_cb)
+                             progress_cb=progress_cb, window=window)
         if result.returncode != 0:
             stderr2 = (result.stderr or b"").decode(errors="replace").strip()
             logging.error(f"Software ffmpeg extraction also failed for {video_path}: {stderr2[-1000:]}")
@@ -372,6 +530,10 @@ def process_timepoint(readable_id, video_paths, row=None, tcrmp=True):
                 f"({total_duration:.2f}s). Cannot extract frames."
             )
 
+        # Refused here, before the frames folder is made, so a window that
+        # cannot be used leaves nothing behind.
+        window = window_for_timepoint(readable_id, part_details)
+
         os.makedirs(output_dir_final, exist_ok=True)
         global_start_number = 1
         cumulative_frames_extracted = 0
@@ -386,12 +548,17 @@ def process_timepoint(readable_id, video_paths, row=None, tcrmp=True):
                 logging.info(f"Skipping {part['path']}: 0 frames allocated by duration proportion.")
                 continue
 
-            clamped_frames_for_part = effective_frame_count(frames_for_part, part["nb_frames"])
+            frames_available = part["nb_frames"]
+            held_by = "the source video reports only"
+            if window is not None and frames_available is not None:
+                frames_available = frames_inside_window(frames_available, part["duration"], window[1])
+                held_by = "its frame time window holds only"
+            clamped_frames_for_part = effective_frame_count(frames_for_part, frames_available)
             if clamped_frames_for_part < frames_for_part:
                 logging.warning(
                     f"{readable_id}: requested {frames_for_part} frames from "
-                    f"{os.path.basename(part['path'])} but the source video "
-                    f"reports only {part['nb_frames']} frames; ffmpeg would "
+                    f"{os.path.basename(part['path'])} but {held_by} "
+                    f"{frames_available} frames; ffmpeg would "
                     "duplicate frames to reach the requested count. Clamping "
                     f"extraction to {clamped_frames_for_part} frames."
                 )
@@ -400,6 +567,7 @@ def process_timepoint(readable_id, video_paths, row=None, tcrmp=True):
             num_extracted, _ = extract_frames_for_part(
                 part["path"], output_dir_final, frames_for_part,
                 part["duration"], part["codec"], start_number=global_start_number,
+                window=window,
             )
             if num_extracted > 0:
                 global_start_number += num_extracted
@@ -421,8 +589,10 @@ def process_timepoint(readable_id, video_paths, row=None, tcrmp=True):
             "Step 0 end time": end_time.strftime("%Y-%m-%d %H:%M:%S"),
             "Step 0 processing time (s)": f"{processing_time:.2f}",
             "Frames directory": output_dir_final,
-            "Notes": f"Extracted {cumulative_frames_extracted} frames from {total_duration:.2f}s "
-                     f"of video across {len(part_details)} part(s).",
+            "Notes": f"Extracted {cumulative_frames_extracted} frames from "
+                     + ("" if window is None else
+                        f"a {_say_seconds(window[1])} s window from {_say_seconds(window[0])} s of ")
+                     + f"{total_duration:.2f}s of video across {len(part_details)} part(s).",
         })
 
         manifest.append_event(PROJECT_NAME, readable_id, "frames", "created",

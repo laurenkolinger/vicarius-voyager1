@@ -13,6 +13,7 @@ import shutil
 import sys
 import csv
 import glob
+import math
 from pathlib import Path
 
 
@@ -146,6 +147,52 @@ headers = [
 
 # Number of frames to extract per transect
 FRAMES_PER_TRANSECT = PARAMS['processing']['frames_per_transect']
+
+# Frame time window: step 0 takes its frames from one stretch of each video,
+# starting processing.frame_window_start_s seconds in and lasting
+# processing.frame_window_s seconds. A length of 0 means the whole video, and
+# a parameter file without either key (every processing folder made before the
+# window existed) reads as 0 for both, so its extraction is unchanged.
+FRAME_WINDOW_WHOLE_VIDEO_S = 0
+
+
+def window_seconds(value, key, where):
+    """Return a frame time window setting as float seconds.
+
+    Parameters:
+        value: the setting as read from the parameter file.
+        key: its name under `processing`, for the error sentence.
+        where: the file or caller it came from, for the error sentence.
+
+    Returns:
+        float: the value in seconds, 0 or more.
+
+    Raises:
+        ValueError: when the value is not a finite number of seconds that is
+        0 or more (a quoted string, true or false, null, a list, NaN and
+        infinity are all refused), naming the setting and where it came from.
+
+    Example:
+        window_seconds(35, "frame_window_s", "analysis_params.yaml") == 35.0
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"processing.{key} in {where} must be a number of seconds, got {value!r}; "
+            "nothing was extracted.")
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError(
+            f"processing.{key} in {where} must be 0 or more seconds, got {value!r}; "
+            "nothing was extracted.")
+    return seconds
+
+
+FRAME_WINDOW_START_S = window_seconds(
+    PARAMS['processing'].get('frame_window_start_s', FRAME_WINDOW_WHOLE_VIDEO_S),
+    'frame_window_start_s', YAML_PATH)
+FRAME_WINDOW_S = window_seconds(
+    PARAMS['processing'].get('frame_window_s', FRAME_WINDOW_WHOLE_VIDEO_S),
+    'frame_window_s', YAML_PATH)
 
 # Project metadata from YAML
 PROJECT_NOTES = PARAMS['project'].get('notes', '')

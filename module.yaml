@@ -104,6 +104,27 @@ parameters:
     analysis_path: "processing.frames_per_transect"
     description: "Number of frames to extract per video/transect"
 
+  - name: "frame_window_start_s"
+    type: "float"
+    default: 0
+    analysis_path: "processing.frame_window_start_s"
+    description: >-
+      Set where step 0's frame time window opens, in seconds from the start
+      of each video. Default 0. A start above 0 needs frame_window_s above 0,
+      and a window that runs past the end of the video stops that timepoint
+      with nothing extracted.
+
+  - name: "frame_window_s"
+    type: "float"
+    default: 0
+    analysis_path: "processing.frame_window_s"
+    description: >-
+      Set how many seconds of each video step 0 takes its frames from,
+      starting at frame_window_start_s; frames_per_transect is then spread
+      evenly over the window instead of the whole video. Default 0 takes the
+      whole video. 150 frames over a 35 s window sit about as close together
+      as the frames of a normal run.
+
   - name: "max_chunks_per_psx"
     type: "integer"
     default: 4
