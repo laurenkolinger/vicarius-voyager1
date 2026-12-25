@@ -50,6 +50,9 @@ NOTE_SCRIPT_THAT_ASKS = "import sys\nanswer = sys.stdin.readline()\nsys.exit(0 i
 NOTE_SCRIPT_THAT_WORKS = "import sys\nsys.exit(0)\n"
 NOTE_SCRIPT_THAT_HANGS = "import time\ntime.sleep(60)\n"
 PROMPT_LIMIT_S = 20
+# A log a preview server once left at the top of the clone; git check-ignore exits 128 outside a checkout.
+STRAY_LOG = "preview_5098.log"
+GIT_NOT_A_CHECKOUT = 128
 
 
 def git(folder, *args):
@@ -201,6 +204,15 @@ class TheDefaultPlatformRoot(unittest.TestCase):
                     if STALE_ROOT in line:
                         offenders.append(f"{path.relative_to(REPO)}:{number}")
         self.assertEqual(offenders, [])
+
+
+class TheCloneIgnoresLogs(unittest.TestCase):
+    def test_a_log_beside_the_code_is_ignored_so_the_record_reads_clean(self):
+        done = subprocess.run(["git", "--no-optional-locks", "check-ignore", "-q", STRAY_LOG],
+                              cwd=REPO, capture_output=True, text=True)
+        if done.returncode == GIT_NOT_A_CHECKOUT:
+            self.skipTest("this copy of the module is not a git checkout")
+        self.assertEqual(done.returncode, 0, f"{STRAY_LOG} is not ignored by {REPO / '.gitignore'}")
 
 
 class TheArchiveOfAShelvedRun(ModuleFolderTestCase):
