@@ -94,6 +94,43 @@ After the final save, `years_in_psx` reads the years out of the chunk labels of 
 
 A transect processed in order produces: `MRS_T1_2023_2023.psx` after `MRS_T1_2023ann`, `MRS_T1_2023_2024.psx` after `MRS_T1_2024_pbl` (and unchanged after `MRS_T1_2024ann`, which is the same year), `MRS_T1_2023_2025.psx` after `MRS_T1_2025_pbl`. The fifth timepoint of that transect finds four chunks in the bundle, hits the cap, and starts `MRS_T1_2025_2025.psx` beside it.
 
+## Where a build is deposited
+
+Every Voyager 1 batch records its layout version when it is made, and the record never changes after that. The switch for new batches is `layout_version_for_new_batches` in the store settings, `/mnt/rip/vicarius_drive/vicarius/_METADATA/3d/places3d.json`.
+
+- **A batch on the old places** (no `layout_version` in its record, or 1): the driver deposits each processing folder into its Shelf folder (`driver_deposits` on the old deposit share) and writes `processing_location` there, as before. The move tool brings those transects to the working store later.
+- **A batch on the new places** (`layout_version` 2): the driver deposits each transect whole into the working store. The place is read from the store settings through the store plan the batch recorded at Start; today the working store is the shared folder `TCRMP_3D_working` on volume 1 of the server.
+
+A transect on the working store looks like this:
+
+```
+<working place>/<SITE>_<T#>/
+    README.txt          what the folder is, its seasons, its batch, where its seasons go when finished
+    <SITE>_<T#>_3D/     the whole processing folder of the contract above, frames as filmed
+    record/             batch.json, turn.json, deposit_check.json (the strict check), code.json (the code that ran)
+```
+
+When the shared folder is itself named for the working tree, as `TCRMP_3D_working` is, the transect folder sits directly in it; on any other shared folder the path library adds a `TCRMP_3D_working` folder first. No module names a shared folder in its code: every path comes from the store settings.
+
+The deposit runs in this order:
+
+1. **The place is chosen once**, at the driver's sizing of the deposit: the place of the transect's open working copy if it has one, else the first place of the batch's store plan with room for the processing folder (times the headroom factor 1.25) above the place's reserve. The choice is written on the turn; a Resume, or a restart of the driver, uses the same folder and never chooses again.
+2. **The place is read again before the copy.** When it cannot be read, or its daily write test failed, the turn pauses with one sentence naming the place and its shared folder, and nothing is written.
+3. **The copy and the strict check.** rsync copies the whole processing folder; the strict check then compares every file by size and by an rsync checksum dry run. A copy cut off part way is finished by Resume into the same folder and checked whole again.
+4. **Only after the check passes**: `record/` and `README.txt` are written; the copies index gains one `working` line (form `as_filmed`, the season set, bytes and files, check state matched); every timepoint of the transect gets `processing_location` and `psx_file` in server form (`<server>:<path>`) and the facts `storage.stage = working` and `storage.working_copy = <copy id>`. A failed check writes none of these, and the local processing folder stays where it is.
+5. **The working copy stays** until a person clears it with a click in VICARIUS; images are deleted only on request.
+
+## The room a batch needs before Start
+
+Start of a Voyager 1 batch on the new places reads the working place before anything starts.
+
+- **The need**: each season of the batch takes `build_reserve_gb_per_timepoint` (250 GB, in the driver's `config/nas.yaml`), plus 12 GB for each reference season fetched for alignment, times 1.25. Three transects of four seasons need 3,750 GB.
+- **Refused**: when the working place has less than that room above its reserve (10,000 GB on `TCRMP_3D_working` in today's store settings), Start refuses the batch with one sentence naming the place, its free room, the need and the reserve, and nothing starts. Start also refuses a transect that already has an open working copy ("finish or close it first"), and a transect whose build still sits on an old place, which runs on the old places or is brought over by the move tool first.
+- **Warned**: when the finished list or the products place lacks room for what the batch needs at its close, Start shows one amber line and the batch runs.
+- **Watched**: the Space cards of ATLAS and of the Voyager progress window show each place with its free room and the number of transects that still fit, amber under 10 and red under 3.
+
+A new drive is installed by the drive procedure, `/mnt/rip/vicarius_drive/vicarius/_DOCS/SOPs/SERVER_DRIVE_INSTALL_SOP.md`, and joins a store through the Stores pane of the control panel in admin mode. That is a settings change and needs no code change: the next batch's store plan names the new place.
+
 ## Parameters
 
 This chapter gives every key, its default, the one-line comment it carries in `analysis_params.yaml`, its allowed range, what it changes in Metashape, the reason for the value, and how the module automates what is otherwise a manual GUI procedure. Each entry was checked against the Metashape Professional 2.2 User Manual and the Metashape Python API Reference 2.2.2; page numbers are the printed page numbers of those documents. Measured figures come from the full-8K three-way comparison run of 2026-08-20 to 2026-08-22 (two transects, BID_T1 and JKB_T2, 1000 frames each) unless stated otherwise, and are labelled where they could not be traced back to a logged source.
