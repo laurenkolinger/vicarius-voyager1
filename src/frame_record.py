@@ -18,14 +18,21 @@ Outputs: the record file, written whole through <record>.partial and a rename;
          one line on standard output when run as a command.
 
 Command line (dry run by default; --apply writes):
-    /usr/bin/python3 -B src/frame_record.py --frames <folder> --short-id <id> [--apply]
+    /usr/bin/python3 -B src/frame_record.py --frames <folder> --short-id <id> [--apply] [--supersede]
 Exit 0 when the record was written, would be written, or already lists these
 frames; 1 when the folder or an existing record refuses it (one sentence says
 why); 2 on bad input.
 
 Rules: the record never sits inside the frame folder, so the codec's refusal of
 a non-TIFF file there never meets it. A frame is never opened for writing. A
-record that lists other frames is never overwritten; a record cut off by a
+record that lists other frames is never overwritten and never left in force
+once the frames are drawn afresh: step 0, after it drew them, and the command
+with --supersede rename it beside itself as
+<short id>.frame_record.superseded-<YYYYMMDD-HHMMSS>.json (Atlantic Standard
+Time) and write the new record; without --supersede the command refuses and
+says so. A superseded record is never read again here, by the frame codec
+(only the current record is passed to --expect) or by the 3D move tool, which
+carries it beside the frames. A record cut off by a
 stopped run (not readable as JSON) is replaced, and the reply says so. A frame
 that changes while it is read, or a folder that gains or loses a frame, stops
 the record. Python 3.9 syntax and the standard library only: step 0 runs on
@@ -69,6 +76,10 @@ ACTION_WOULD_WRITE = "would write"
 ACTION_ALREADY_RECORDED = "already recorded"
 ACTION_REPLACED_HALF_WRITTEN = "replaced a record cut off by a stopped run"
 ACTION_WOULD_REPLACE_HALF_WRITTEN = "would replace a record cut off by a stopped run"
+ACTION_SUPERSEDED = "written, the record of other frames set aside"
+ACTION_WOULD_SUPERSEDE = "would set aside the record of other frames and write"
+SUPERSEDED_INFIX = ".frame_record.superseded-"
+SUPERSEDED_STAMP_FORMAT = "%Y%m%d-%H%M%S"
 EXIT_OK, EXIT_REFUSED, EXIT_BAD_INPUT = 0, 1, 2
 BYTES_PER_GB = 1_000_000_000
 AST = timezone(timedelta(hours=-4))
@@ -93,6 +104,7 @@ class RecordResult:
     frames: int
     total_bytes: int
     seconds: float
+    superseded: Optional[Path] = None       # where a record of other frames was set aside (or would be)
 
 
 def _plain_name(value: Any) -> bool:
@@ -363,6 +375,33 @@ def _clear_stale_partial(path: Path) -> None:
                                f"({exc.strerror or exc}); no record was written.") from exc
 
 
+def now_compact() -> str:
+    """Now in Atlantic Standard Time as YYYYMMDD-HHMMSS, the stamp of a superseded record's name."""
+    return datetime.now(AST).strftime(SUPERSEDED_STAMP_FORMAT)
+
+
+def superseded_path(path: Path, short_id: str, stamp: str) -> Path:
+    """<frames>/<short id>.frame_record.superseded-<stamp>.json beside the record at `path`."""
+    return path.parent / f"{short_id}{SUPERSEDED_INFIX}{stamp}.json"
+
+
+def _set_aside(path: Path, aside: Path) -> None:
+    """Rename the record at `path` to `aside`; called only while the folder lock is held.
+
+    A superseded record already under that name is never overwritten: the
+    rename is refused, and both files stay as they are.
+    """
+    if os.path.lexists(str(aside)):
+        raise FrameRecordError(f"The record {path} lists other frames, and {aside} already exists, so it "
+                               "cannot be set aside under that name; both were left as they are and no "
+                               "record was written. Run it again in a second.")
+    try:
+        os.rename(str(path), str(aside))
+    except OSError as exc:
+        raise FrameRecordError(f"The record {path} lists other frames and could not be set aside as {aside} "
+                               f"({exc.strerror or exc}); it was left as it is.") from exc
+
+
 def _listing_unchanged(folder: Path, frames: Sequence[Path]) -> None:
     """Refuse when the folder gained or lost a frame while the frames were read."""
     now = [p.name for p in list_frames(folder)]
@@ -373,14 +412,18 @@ def _listing_unchanged(folder: Path, frames: Sequence[Path]) -> None:
 
 def write_record(frames_folder: Path, short_id: str, *, writer: str, apply: bool,
                  decode_parts: Optional[Sequence[Mapping[str, Any]]] = None,
-                 workers: int = DEFAULT_WORKERS) -> RecordResult:
+                 workers: int = DEFAULT_WORKERS, supersede: bool = False) -> RecordResult:
     """Hash every frame of a season folder and write (or, when apply is False, plan) its record.
 
     Parameters: frames_folder, <processing folder>/frames/<short id>; short_id, the folder's name;
     writer, WRITER_STEP0 or WRITER_BACKFILL; apply, False for a dry run that changes nothing;
-    decode_parts, step 0's decode_part lines (None when unknown); workers, hashing threads.
-    Returns a RecordResult. Raises FrameRecordError when the folder or an existing record refuses
-    it, FrameRecordInputError on a bad argument.
+    decode_parts, step 0's decode_part lines (None when unknown); workers, hashing threads;
+    supersede, True to rename an existing record that lists other frames to
+    <short id>.frame_record.superseded-<YYYYMMDD-HHMMSS>.json beside it and write the new one
+    (step 0 after it drew the frames afresh, or the command's --supersede); False refuses it.
+    Returns a RecordResult (its `superseded` names the set-aside record). Raises
+    FrameRecordError when the folder or an existing record refuses it, FrameRecordInputError on
+    a bad argument. A superseded record is never read.
     """
     started = time.monotonic()
     folder = Path(frames_folder)
@@ -401,14 +444,22 @@ def write_record(frames_folder: Path, short_id: str, *, writer: str, apply: bool
         total = sum(int(line["bytes"]) for line in lines)
         if state == "same":
             return RecordResult(ACTION_ALREADY_RECORDED, path, len(lines), total, _since(started))
-        if state not in ("absent", "half written"):
-            raise FrameRecordError(state)
+        differs = state not in ("absent", "half written")
+        if differs and not supersede:
+            raise FrameRecordError(f"{state} Run again with --supersede to set it aside as "
+                                   f"{superseded_path(path, short_id, '<YYYYMMDD-HHMMSS>').name} and write "
+                                   "the record of these frames.")
+        aside = superseded_path(path, short_id, now_compact()) if differs else None
         if not apply:
-            action = ACTION_WOULD_WRITE if state == "absent" else ACTION_WOULD_REPLACE_HALF_WRITTEN
-            return RecordResult(action, path, len(lines), total, _since(started))
+            action = (ACTION_WOULD_SUPERSEDE if differs else
+                      ACTION_WOULD_WRITE if state == "absent" else ACTION_WOULD_REPLACE_HALF_WRITTEN)
+            return RecordResult(action, path, len(lines), total, _since(started), aside)
+        if aside is not None:
+            _set_aside(path, aside)
         _write_whole(path, build_record(folder, short_id, lines, writer=writer, decode_parts=decode_parts))
-    action = ACTION_WRITTEN if state == "absent" else ACTION_REPLACED_HALF_WRITTEN
-    return RecordResult(action, path, len(lines), total, _since(started))
+    action = (ACTION_SUPERSEDED if differs else
+              ACTION_WRITTEN if state == "absent" else ACTION_REPLACED_HALF_WRITTEN)
+    return RecordResult(action, path, len(lines), total, _since(started), aside)
 
 
 def _since(started: float) -> float:
@@ -426,9 +477,16 @@ def describe(result: RecordResult, folder: Path) -> str:
     size = f"{result.frames} frames, {result.total_bytes / BYTES_PER_GB:.2f} GB"
     if result.action == ACTION_ALREADY_RECORDED:
         return f"{result.path} already lists these {result.frames} frames of {folder}; nothing was written."
+    if result.action == ACTION_WOULD_SUPERSEDE:
+        return (f"Dry run: {result.path} lists other frames; it would be set aside as {result.superseded} and "
+                f"a record of {size} of {folder} written (read in {result.seconds:.1f} s); nothing was changed. "
+                "Run again with --apply to do it.")
     if result.action in (ACTION_WOULD_WRITE, ACTION_WOULD_REPLACE_HALF_WRITTEN):
         return (f"Dry run: {result.action} {result.path} ({size} of {folder}, read in {result.seconds:.1f} s); "
                 "nothing was changed. Run again with --apply to write it.")
+    if result.action == ACTION_SUPERSEDED:
+        return (f"Record written: {result.path} ({size}, in {result.seconds:.1f} s); the record of other frames "
+                f"was set aside as {result.superseded}.")
     if result.action == ACTION_REPLACED_HALF_WRITTEN:
         return f"Record written over one cut off by a stopped run: {result.path} ({size}, in {result.seconds:.1f} s)."
     return f"Record written: {result.path} ({size}, in {result.seconds:.1f} s)."
@@ -443,13 +501,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--short-id", required=True, help="the season's short id, the folder's own name")
     parser.add_argument("--apply", action="store_true", help="write the record; without it nothing changes")
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="frames read at once")
+    parser.add_argument("--supersede", action="store_true",
+                        help="set an existing record of other frames aside as "
+                             "<id>.frame_record.superseded-<YYYYMMDD-HHMMSS>.json and write the new one")
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return EXIT_OK if exc.code == 0 else EXIT_BAD_INPUT
     try:
         result = write_record(args.frames, args.short_id, writer=WRITER_BACKFILL, apply=args.apply,
-                              workers=args.workers)
+                              workers=args.workers, supersede=args.supersede)
     except FrameRecordInputError as exc:
         print(f"Bad input: {exc}", file=sys.stderr)
         return EXIT_BAD_INPUT

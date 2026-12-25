@@ -464,16 +464,23 @@ def write_frame_record(readable_id, frames_dir, decode_log):
     Returns the record's path, or None when no record was written. A record
     that cannot be written never fails the extraction: the frames are the
     work, and the record can be written later by the command the WARNING
-    names. A folder that already holds a record of other frames keeps it.
+    names. When this run drew frames (decode_log is not empty) and a record
+    of other frames is already there (a rewind before step 0 left it, or the
+    frames were drawn again), that record is set aside beside itself as
+    <readable id>.frame_record.superseded-<YYYYMMDD-HHMMSS>.json, a line
+    names it, and the new record is written.
     """
     try:
         result = frame_record.write_record(frames_dir, readable_id, writer=frame_record.WRITER_STEP0,
-                                           apply=True, decode_parts=decode_log)
+                                           apply=True, decode_parts=decode_log, supersede=bool(decode_log))
     except Exception as exc:
         logging.warning(
             f"No frame record was written for {readable_id}: {exc} The frames are kept as they "
             f"are; write the record later with: {frame_record.backfill_command(frames_dir, readable_id)}")
         return None
+    if result.superseded is not None:
+        logging.info(f"The frame record of {readable_id} listed other frames than step 0 just drew; it was "
+                     f"set aside as {result.superseded.name} beside the new one.")
     logging.info(f"Frame record of {readable_id} {result.action}: {result.path} "
                  f"({result.frames} frames, {result.seconds:.1f} s)")
     return result.path
