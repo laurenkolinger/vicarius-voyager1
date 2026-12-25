@@ -47,7 +47,7 @@ Each item restates a rule from the `Modules` section of `/mnt/rip/vicarius_drive
 
 ## Tests
 
-- `bash tests/run_all_tests.sh` from this clone runs every `tests/test_*.py` file as its own process under `/usr/bin/python3` (`PYTHON=` overrides) and names the failing files. `tests/test_naming.py` is written in pytest style, so run it with `pytest tests/test_naming.py` to execute its checks. The suite stubs the GPU right-of-way call to port 5090; Metashape-touching code is exercised only by the integration corpus under `/mnt/tear/temp/3D_phase_1_test/`.
+- `bash tests/run_all_tests.sh` from this clone runs every `tests/test_*.py` file as its own process under `/usr/bin/python3` (`PYTHON=` overrides) and names the failing files. The suite stubs the GPU right-of-way call to port 5090; Metashape-touching code is exercised only by the integration corpus under `/mnt/tear/temp/3D_phase_1_test/`.
 - This clone carries no house-rules test; check every Markdown edit by hand for em and en dashes, the banned verb and emoji.
 
 ## Provenance
