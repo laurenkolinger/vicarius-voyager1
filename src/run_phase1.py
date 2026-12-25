@@ -80,14 +80,28 @@ TEMPLATE_PARAMS = GITHUB_REPO_DIR / "analysis_params.yaml"
 
 # The edit bench: where the manual edit module keeps hand-edited copies. A
 # new timepoint is never appended into a sibling's folder there (spec D
-# section 5.4). The root is the manual edit settings' edit_bench_default,
+# section 5.4). The old bench is the manual edit settings' edit_bench_default,
 # else <defaults.workbench_root>/editbench from the driver's nas.yaml, else
-# the manual edit module's own documented fallback.
+# the manual edit module's own documented fallback. Since 2026-12-25 a job
+# on the new places works in its own job folder under
+# <local processing>/manual_edit, which only the 3D path library (layout3d,
+# reading places3d.json) names, so the hold asks it too (edit_bench_check).
 MANUAL_EDIT_SETTINGS = ("manual_edit", "settings.json")
 EDIT_BENCH_SETTING = "edit_bench_default"
 EDIT_BENCH_FOLDER = "editbench"
 DRIVER_NAS_YAML = Path(VICARIUS_ROOT) / "modules" / "driver" / "github_repo" / "config" / "nas.yaml"
 FALLBACK_EDIT_BENCH = "/mnt/rip/driver_staging/editbench"
+MANUAL_EDIT_STAGE = "manual_edit"   # layout3d.LOCAL_STAGES: the parent of every job bench
+ON_EDIT_BENCH = "sits on the edit bench"
+BENCH_NOT_PLAIN = ("has the processing location {path}, which holds a '.' or '..' part, so VICARIUS cannot tell "
+                   "whether it sits on an edit bench")
+BENCH_PATH_UNREADABLE = ("has the processing location {path}, which the 3D path library cannot read as a "
+                         "path ({reason}), so VICARIUS cannot tell whether it sits on an edit bench")
+BENCH_LIBRARY_UNREADABLE = ("Voyager 1 cannot tell which folders are edit benches, because the 3D path library "
+                            "or its places settings could not be read ({reason}), so nothing was selected; fix "
+                            "the places settings file and start again.")
+# A processing location longer than this is shortened in a hold sentence.
+LOCATION_SHOWN_MAX = 300
 # Manual edit statuses a sibling may hold without holding the transect: the
 # registry's MANUAL_EDIT_VOYAGER1_ELIGIBLE, copied because this runner reads
 # the registry only through registry_client (a test pins the two equal).
@@ -217,9 +231,10 @@ def _confirm_proceed(args) -> None:
 
 
 # The shared vicarius/_METADATA/3d modules this runner imports itself: the
-# naming rules, and the registry for its clock. Every registry write still
-# goes through registry_client.
-SHARED_LIBRARY_MODULES = ("naming3d", "registry")
+# naming rules, the registry for its clock, and the path library for the
+# edit benches of the places settings. Every registry write still goes
+# through registry_client.
+SHARED_LIBRARY_MODULES = ("naming3d", "registry", "layout3d")
 
 
 def _shared_library(name: str):
@@ -1078,7 +1093,7 @@ def _print_builtin_manual_instructions(project_dir: Path) -> None:
     print("  3. Save the project and quit Metashape")
     print()
     print("  When done with all models, finish each transect in Start manual")
-    print("  edit to return it to the Shelf; a driver batch then runs VOYAGER 2")
+    print("  edit to return it to the server; a driver batch then runs VOYAGER 2")
     print("  (3D_phase2) on it for the measurements and exports.")
     print()
     print("=" * 60)
@@ -1294,7 +1309,7 @@ def select_rows(args) -> list:
     force = bool(getattr(args, "force", False))
     siblings = _rows_by_transect(registry_client.all_rows() or [])
     facts_by_id = registry_client.fact_sections_by_id(VOYAGER2_SECTION) or {}
-    bench_root = edit_bench_root()
+    bench_check = edit_bench_check()
     selected = []
     for r in rows:
         video_location = r.get("video_location") or ""
@@ -1305,7 +1320,7 @@ def select_rows(args) -> list:
         if refusal:
             print(f"    Skipping {r['readable_id']}: {refusal}.")
             continue
-        hold = _sibling_hold(r, siblings.get((r.get("site"), r.get("transect")), []), facts_by_id, bench_root)
+        hold = _sibling_hold(r, siblings.get((r.get("site"), r.get("transect")), []), facts_by_id, bench_check)
         if hold:
             print(f"    Skipping {r['readable_id']}: {hold}.")
             continue
@@ -1355,6 +1370,103 @@ def edit_bench_root() -> str:
     return FALLBACK_EDIT_BENCH
 
 
+class _BenchPlaces:
+    """The edit benches one selection compares processing locations with.
+
+    Attributes:
+        old: the old bench folders, edit_bench_root()'s first, then each one
+            the places settings name (layout3d.edit_bench_roots without the
+            job bench parent).
+        job_parent: <local processing>/manual_edit, the parent of every job
+            bench of the new places.
+        is_on_bench: layout3d.is_on_edit_bench bound to the places settings.
+    """
+
+    def __init__(self, old, job_parent, is_on_bench):
+        self.old = tuple(old)
+        self.job_parent = job_parent
+        self.is_on_bench = is_on_bench
+
+
+def _one_line(exc) -> str:
+    """An exception's message on one line, without a closing full stop."""
+    return " ".join(str(exc).split()).rstrip(".")
+
+
+def _shown_location(location: str) -> str:
+    """A processing location as a hold sentence quotes it, shortened past LOCATION_SHOWN_MAX characters."""
+    if len(location) <= LOCATION_SHOWN_MAX:
+        return location
+    return location[:LOCATION_SHOWN_MAX] + SHORTENED_MARK
+
+
+def edit_bench_check():
+    """The question the sibling hold asks of a processing location: which edit bench is it on?
+
+    The benches are the old bench edit_bench_root() names and every bench
+    the 3D path library's places settings name: each old bench folder, and
+    each job folder directly inside <local processing>/manual_edit, where a
+    manual edit job on the new places works (layout3d.is_on_edit_bench). A
+    location is compared as written and with its links resolved, so a link
+    into a bench is held too; one holding a '.' or '..' part is held as
+    written, never compared.
+
+    Returns:
+        A function of one processing location that gives the words after
+        "<sibling id> " in a hold sentence ("sits on the edit bench
+        /mnt/tear/3d/processing/manual_edit/<job folder>", or why the
+        location cannot be compared), or None when it is on no bench. A
+        blank location or a server copy ("host:/volume...") is on no bench.
+
+    Raises:
+        RuntimeError: one whole sentence (BENCH_LIBRARY_UNREADABLE) when the
+            path library cannot be imported or its places settings cannot be
+            read. The selection stops before any folder is prepared, as when
+            the registry library is missing, so a project on a job bench is
+            never let through for want of the settings that name it.
+    """
+    old_root = edit_bench_root()
+    try:
+        layout = _shared_library("layout3d")
+        settings = layout.load_settings()
+        job_parent = layout.local_stage_folder(settings, MANUAL_EDIT_STAGE).path
+        library_old = [root for root in layout.edit_bench_roots(settings) if root != job_parent]
+    except (ImportError, OSError, ValueError) as exc:   # layout3d.LayoutError is a ValueError
+        raise RuntimeError(BENCH_LIBRARY_UNREADABLE.format(reason=_one_line(exc))) from exc
+    places = _BenchPlaces([old_root] + library_old, job_parent, lambda path: layout.is_on_edit_bench(settings, path))
+    return lambda location: _bench_words(location, places)
+
+
+def _bench_words(location, places: _BenchPlaces):
+    """The hold words for one processing location (see edit_bench_check), or None when it is on no bench."""
+    location = "" if location is None else str(location).strip()
+    if not location.startswith("/"):
+        return None
+    if any(part in (".", "..") for part in location.split("/")):
+        return BENCH_NOT_PLAIN.format(path=_shown_location(location))
+    try:
+        for form in dict.fromkeys((location, os.path.realpath(location))):
+            bench = _bench_folder(form, places)
+            if bench:
+                return f"{ON_EDIT_BENCH} {bench}"
+    except ValueError as exc:   # a NUL byte, or text the library refuses as a stored path (LayoutError)
+        return BENCH_PATH_UNREADABLE.format(path=_shown_location(location), reason=_one_line(exc))
+    return None
+
+
+def _bench_folder(form: str, places: _BenchPlaces):
+    """The bench folder a normalised local path sits on: an old bench, or the job folder under the job parent."""
+    for bench in places.old:
+        if _under(form, bench):
+            return os.path.normpath(bench)
+    if not places.is_on_bench(form):
+        return None
+    prefix = places.job_parent.rstrip("/") + "/"
+    if form.startswith(prefix):
+        return prefix + form[len(prefix):].split("/", 1)[0]
+    return form
+
+
 def _rows_by_transect(rows) -> dict:
     """{(site, transect): [rows]} over every registry row, the process box ticked or not."""
     grouped = {}
@@ -1379,17 +1491,21 @@ def _sibling_hold(row, siblings, facts_by_id, edit_bench_root):
     transect, the process box ticked or not) holds the transect when its
     manual_edit_status (stripped, never case-folded, as the registry's rule)
     is not blank or awaiting, when it carries a non-blank
-    voyager2.reserved_by fact, or when its processing_location is a local
-    path under the edit bench root. A status longer than
-    SIBLING_STATUS_SHOWN_MAX is shortened in the sentence. The desktop test
-    test_voyager_sibling_hold.py keeps this copy's sentences identical to
-    voyager_setup.sibling_hold and the driver's wiring._sibling_hold.
+    voyager2.reserved_by fact, or when its processing_location is on an
+    edit bench. A status longer than SIBLING_STATUS_SHOWN_MAX is shortened
+    in the sentence. The desktop test test_voyager_sibling_hold.py keeps
+    this copy's sentences identical to voyager_setup.sibling_hold and the
+    driver's wiring._sibling_hold, which take one bench folder as text; a
+    selection passes edit_bench_check() instead, which also knows the job
+    benches of the new places and names the bench in the sentence.
 
     Parameters:
         row: the registry row being selected.
         siblings: the rows of its transect (the row itself is ignored).
         facts_by_id: {readable_id: {"voyager2": {"reserved_by": {"value": ...}}}}.
-        edit_bench_root: the edit bench folder.
+        edit_bench_root: one edit bench folder as text (the shared sentence
+            "sits on the edit bench"), or the function edit_bench_check()
+            returns (the sentence names the bench folder).
 
     Returns:
         "MRS_T1 is held: MRS_T1_2024ann is in manual edit (editing)", or a
@@ -1409,9 +1525,17 @@ def _sibling_hold(row, siblings, facts_by_id, edit_bench_root):
         owner = str(owner.get("value") or "").strip() if isinstance(owner, dict) else ""
         if owner:
             return f"{label} is held: {sid} is reserved by Voyager 2 turn {owner}"
-        if _under((sib.get("processing_location") or "").strip(), edit_bench_root):
-            return f"{label} is held: {sid} sits on the edit bench"
+        words = _bench_hold_words(sib.get("processing_location"), edit_bench_root)
+        if words:
+            return f"{label} is held: {sid} {words}"
     return None
+
+
+def _bench_hold_words(location, edit_bench_root):
+    """The hold words for a sibling's processing location, or None: see _sibling_hold's edit_bench_root."""
+    if callable(edit_bench_root):
+        return edit_bench_root(location)
+    return ON_EDIT_BENCH if _under(str(location or "").strip(), edit_bench_root) else None
 
 
 def run_tcrmp_mode(args, metashape_path: str) -> None:

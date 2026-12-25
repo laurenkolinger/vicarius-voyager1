@@ -13,7 +13,7 @@
 #     step, text, hint. The `hint` is the cheat sheet line shown under a step.
 #
 # Keep step ids stable: a manual edit job stores its ticks by step id.
-# Last updated: 2026-10-29 (LO)
+# Last updated: 2026-12-25 (LO)
 
 console:
   banner: "PHASE 1 COMPLETE - MANUAL STEP REQUIRED"
@@ -24,7 +24,7 @@ console:
   scope: "For each chunk in each PSX file:"
   outro:
     - "When done with all models, finish each transect in Start manual"
-    - "edit to return it to the Shelf; a driver batch then runs VOYAGER 2"
+    - "edit to return it to the server; a driver batch then runs VOYAGER 2"
     - "(3D_phase2) on it for the measurements and exports."
 
 sections:
@@ -79,4 +79,4 @@ sections:
         step: 3
         text: "Save the project and quit Metashape completely"
         console_text: "Save the project and quit Metashape"
-        hint: "File > Save, then File > Exit; the checks open the project read-only and the transfer back to the Shelf refuses while Metashape still holds the project."
+        hint: "File > Save, then File > Exit; the checks open the project read-only and the transfer back to the server refuses while Metashape still holds the project."
