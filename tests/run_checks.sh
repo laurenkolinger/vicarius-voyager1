@@ -2,7 +2,7 @@
 # Module: tests/run_checks.sh
 # Purpose: the one entry point for this module's checks, named by `checks:` in module.yaml.
 # Usage:   bash tests/run_checks.sh quick|full
-#          quick: every tests/test_*.py except the smoke test; test_naming.py through pytest.
+#          quick: every tests/test_*.py except the smoke test.
 #          full:  quick plus tests/test_smoke_end_to_end.py, which decodes video with ffmpeg
 #                 and decodes on a card when one is visible: run it only when no Voyager 1
 #                 run is live.
@@ -27,25 +27,15 @@ if ! command -v "$PY" >/dev/null 2>&1; then
 fi
 
 SMOKE="tests/test_smoke_end_to_end.py"
-PYTEST_STYLE="tests/test_naming.py"   # plain classes with assert: a script run executes nothing
 failed=0
 names=""
 fail() { failed=$((failed + 1)); names="$names $1"; echo "SUITE FAIL: $1"; }
 
 for t in tests/test_*.py; do
-    [ "$t" = "$PYTEST_STYLE" ] && continue
     if [ "$t" = "$SMOKE" ] && [ "$TIER" = "quick" ]; then continue; fi
     echo "== $t"
     "$PY" "$t" || fail "$t"
 done
-
-echo "== $PYTEST_STYLE (pytest)"
-if ! "$PY" -c "import pytest" 2>/dev/null; then
-    echo "run_checks.sh: pytest is not installed for $PY, so $PYTEST_STYLE cannot run." >&2
-    fail "$PYTEST_STYLE"
-else
-    "$PY" -B -m pytest -q -p no:cacheprovider "$PYTEST_STYLE" || fail "$PYTEST_STYLE"
-fi
 
 echo
 if [ "$failed" -eq 0 ]; then

@@ -29,6 +29,10 @@ import smoke_rebuild_copy as smoke  # noqa: E402
 PSX = "BID_T2_2023_2025.psx"
 CHUNK = "BID_T2_2023ann"
 BIG = 10 ** 15
+# The build area nothing new may be made in, split so this file never matches its own sweep,
+# and the module's scratch home, where hand-run experiments go.
+BUILD_AREA = "/mnt/rip/" + "chain_build"
+MODULE_SCRATCH_HOME = "/mnt/rip/vicarius_scratch/3D_phase_1"
 HEADER = ["readable_id", "site", "transect", "manual_edit_status", "processing_location", "tie_points",
           "faces_full", "faces_delivery", "texture_pages", "dem_mm_per_pix", "scale_status", "scale_error_mm",
           "scale_error_ppm", "scale_error_pct", "scale_bars", "scale_type", "scale_length_m", "psx_file",
@@ -375,6 +379,42 @@ class RunTests(SmokeBase):
         code = smoke.main(self.argv(self.work), deps=self.deps())
         self.assertEqual(code, 2)
         self.assertTrue(self.nothing_copied())
+
+
+class WhereTheToolWritesTests(SmokeBase):
+    def without(self, flag):
+        """The full command line with one flag and its value left out."""
+        argv = ["--bench-folder", self.bench, "--psx", PSX, "--chunk", CHUNK, "--work", self.work,
+                "--vicarius-root", self.root, "--live-registry", self.live, "--summary", self.summary]
+        at = argv.index(flag)
+        return argv[:at] + argv[at + 2:]
+
+    def test_without_a_summary_path_the_summary_goes_into_the_work_folder(self):
+        code = smoke.main(self.without("--summary"), deps=self.deps(), smoke_root=self.smoke_root)
+        self.assertEqual(code, 0)
+        self.assertTrue(os.path.isfile(os.path.join(self.work, smoke.SUMMARY_NAME)))
+        self.assertFalse(os.path.exists(self.summary))
+
+    def test_the_platform_tree_must_be_named(self):
+        with mock.patch("sys.stderr"):
+            with self.assertRaises(SystemExit):
+                smoke.parse_args(self.without("--vicarius-root"))
+
+    def test_the_work_folder_must_sit_in_the_module_scratch_home(self):
+        self.assertEqual(smoke.SMOKE_ROOT, MODULE_SCRATCH_HOME)
+
+    def test_no_hand_run_tool_or_real_run_names_the_build_area(self):
+        clone = os.path.dirname(HERE)
+        offenders = []
+        for folder in ("tools", os.path.join("tests", "headless")):
+            for name in sorted(os.listdir(os.path.join(clone, folder))):
+                if not name.endswith((".py", ".md")):
+                    continue
+                with open(os.path.join(clone, folder, name), encoding="utf-8") as fh:
+                    for number, line in enumerate(fh, start=1):
+                        if BUILD_AREA in line:
+                            offenders.append("%s:%d" % (os.path.join(folder, name), number))
+        self.assertEqual(offenders, [])
 
 
 if __name__ == "__main__":

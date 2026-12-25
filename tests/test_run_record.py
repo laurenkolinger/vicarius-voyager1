@@ -50,6 +50,13 @@ NOTE_SCRIPT_THAT_ASKS = "import sys\nanswer = sys.stdin.readline()\nsys.exit(0 i
 NOTE_SCRIPT_THAT_WORKS = "import sys\nsys.exit(0)\n"
 NOTE_SCRIPT_THAT_HANGS = "import time\ntime.sleep(60)\n"
 PROMPT_LIMIT_S = 20
+AST_OFFSET = "-04:00"
+# The manual's header line ("- Tags: 3D | Version: 1.2.0 | Status: ...") and its version label.
+README_HEADER_START = "- Tags:"
+README_VERSION_LABEL = "Version:"
+# A log a preview server once left at the top of the clone; git check-ignore exits 128 outside a checkout.
+STRAY_LOG = "preview_5098.log"
+GIT_NOT_A_CHECKOUT = 128
 
 
 def git(folder, *args):
@@ -137,6 +144,11 @@ class TheCodeBlock(ModuleFolderTestCase):
         self.assertIs(record["code"]["dirty"], False)
         self.assertIs(record["version"]["is_clean"], False)   # the older key counts untracked files, as before
 
+    def test_the_creation_time_carries_the_atlantic_offset(self):
+        self.make_checkout()
+        created_at = str(self.record()["run"]["created_at"])
+        self.assertTrue(created_at.endswith(AST_OFFSET), created_at)
+
     def test_a_branch_other_than_main_is_named(self):
         self.make_checkout()
         git(self.code, "switch", "-q", "-c", "work/side")
@@ -187,6 +199,12 @@ class TheModuleVersion(ModuleFolderTestCase):
             expected = str(yaml.safe_load(fh)["version"])
         self.assertEqual(init_run.read_module_version(REPO), expected)
 
+    def test_the_manual_header_names_the_module_version(self):
+        header = next(line for line in (REPO / "README.md").read_text(encoding="utf-8").splitlines()
+                      if line.startswith(README_HEADER_START))
+        stated = header.split(README_VERSION_LABEL, 1)[1].split("|", 1)[0].strip()
+        self.assertEqual(stated, init_run.read_module_version(REPO))
+
 
 class TheDefaultPlatformRoot(unittest.TestCase):
     def test_both_run_scripts_fall_back_to_the_real_platform_tree(self):
@@ -201,6 +219,15 @@ class TheDefaultPlatformRoot(unittest.TestCase):
                     if STALE_ROOT in line:
                         offenders.append(f"{path.relative_to(REPO)}:{number}")
         self.assertEqual(offenders, [])
+
+
+class TheCloneIgnoresLogs(unittest.TestCase):
+    def test_a_log_beside_the_code_is_ignored_so_the_record_reads_clean(self):
+        done = subprocess.run(["git", "--no-optional-locks", "check-ignore", "-q", STRAY_LOG],
+                              cwd=REPO, capture_output=True, text=True)
+        if done.returncode == GIT_NOT_A_CHECKOUT:
+            self.skipTest("this copy of the module is not a git checkout")
+        self.assertEqual(done.returncode, 0, f"{STRAY_LOG} is not ignored by {REPO / '.gitignore'}")
 
 
 class TheArchiveOfAShelvedRun(ModuleFolderTestCase):

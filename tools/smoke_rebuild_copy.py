@@ -13,11 +13,12 @@ Purpose: A cheap smoke test of the rebuild script on a COPY of a real edit-bench
 Inputs:  --bench-folder  the transect's folder on the edit bench (read only)
          --psx           the project file's name inside it (no path)
          --chunk         the readable id of the timepoint (a chunk of that project)
-         --work          a folder inside SMOKE_ROOT to make the copy in
-         optional: --vicarius-root (VICARIUS root whose registry library has record_timepoint_rebuild;
-         default: the build root's harness worktree), --live-registry (default: the live registry CSV,
-         read only), --summary (default: /mnt/rip/chain_build/rebuild-20261112/logs/smoke.json),
-         --metashape (default: METASHAPE_PATH or the usual place).
+         --work          a folder inside SMOKE_ROOT, the module's scratch home, to make the copy in
+                         (inside a scratch item made with drive_layout.py new-scratch, which writes its card)
+         --vicarius-root a VICARIUS root whose registry library has record_timepoint_rebuild (the
+                         library is only imported; the registry is the scratch one)
+         optional: --live-registry (default: the live registry CSV, read only), --summary (default:
+         <work>/smoke.json), --metashape (default: METASHAPE_PATH or the usual place).
 Outputs: <work>/BID_T2_3D copy and <work>/registry (removed at the end), console logs under
          <work>/runs, the summary JSON, a verdict on stdout, exit 0 only when every claim held.
 
@@ -36,10 +37,11 @@ import sys
 import time
 from typing import Callable, NamedTuple
 
-BUILD_ROOT = "/mnt/rip/chain_build/rebuild-20261112"
-SMOKE_ROOT = BUILD_ROOT + "/smoke"
-DEFAULT_SUMMARY = BUILD_ROOT + "/logs/smoke.json"
-DEFAULT_VICARIUS_ROOT = BUILD_ROOT + "/harness/vicarius"
+# The module's scratch home (location platform/scratch of the platform locations list, then the
+# module id): every work folder sits inside it.
+SMOKE_ROOT = "/mnt/rip/vicarius_scratch/3D_phase_1"
+# The summary's file name inside the work folder when --summary is not given.
+SUMMARY_NAME = "smoke.json"
 LIVE_REGISTRY_CSV = "/mnt/rip/vicarius_drive/vicarius/_METADATA/3d/tcrmp_3d_registry.csv"
 METASHAPE_DEFAULT = "/home/bizon/applications/metashape-pro_2_2_2_amd64/metashape-pro/metashape"
 CLONE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -92,9 +94,9 @@ def parse_args(argv):
     parser.add_argument("--psx", required=True)
     parser.add_argument("--chunk", required=True)
     parser.add_argument("--work", required=True)
-    parser.add_argument("--vicarius-root", default=DEFAULT_VICARIUS_ROOT)
+    parser.add_argument("--vicarius-root", required=True)
     parser.add_argument("--live-registry", default=LIVE_REGISTRY_CSV)
-    parser.add_argument("--summary", default=DEFAULT_SUMMARY)
+    parser.add_argument("--summary", default=None)
     parser.add_argument("--metashape", default=os.environ.get("METASHAPE_PATH", METASHAPE_DEFAULT))
     return parser.parse_args(argv)
 
@@ -530,6 +532,7 @@ def main(argv=None, deps=None, smoke_root=SMOKE_ROOT):
     except SmokeRefusal as refusal:
         print("refused: %s" % refusal)
         return 2
+    args.summary = args.summary or os.path.join(summary["work"], SUMMARY_NAME)
     write_summary(args.summary, summary)
     for sentence, held in sorted(summary["claims"].items()):
         print("%s  %s" % ("held  " if held else "FAILED", sentence))

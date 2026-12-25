@@ -3,3 +3,6 @@ __pycache__/
 .venv/
 *.egg-info/
 .DS_Store
+# Logs a local server or tool leaves beside the code; they are not code, and an
+# untracked one turns every run record's version.is_clean false.
+*.log
