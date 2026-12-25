@@ -225,6 +225,33 @@ parameters:
       file inside the voyagerparams checkout at
       vicarius/modules/voyagerparams/github_repo. Sent as --params-file.
 
+  # One project per job and the reference seasons (design
+  # docs/superpowers/specs/2026-12-24-3d-stores-and-drives-design.md section
+  # 5.2). Both are set only by the driver for a build on the new places and
+  # are off by default; neither carries an analysis_path, so a launch that
+  # leaves them off sends nothing and writes nothing into a parameter file.
+  - name: "own_project_per_job"
+    type: "boolean"
+    default: false
+    hidden: true
+    description: >-
+      Leave this off; the driver turns it on for a build on the new places.
+      Voyager 1 then builds the job's timepoints in a processing folder and
+      psx of their own, never in another season set's, and counts only their
+      own chunks against max_chunks_per_psx. Sent as --own-project-per-job.
+
+  - name: "reference_projects"
+    type: "string"
+    default: ""
+    hidden: true
+    description: >-
+      Leave this blank; the driver fills it with one or two finished seasons
+      of the transect it fetched to this machine, as a JSON list of
+      short_id, copy_id, psx and place. After step 1, Voyager 1 appends each
+      into the job's project as a reference chunk, oldest first, keeping its
+      cameras, tie points, markers and scale bars only. Sent as
+      --reference-projects, and only with own_project_per_job on.
+
 # ------------------------------------------------------------------------------
 # RUNTIME REQUIREMENTS
 # ------------------------------------------------------------------------------
@@ -307,6 +334,11 @@ cli:
     run_id_flag: "--run-id"
     params_version_flag: "--params-version"
     params_file_flag: "--params-file"
+    # One project per job and the reference seasons: the two hidden
+    # parameters above, sent by the driver only. A false boolean sends no
+    # flag (no off flag is declared) and a blank string sends none.
+    own_project_per_job_flag: "--own-project-per-job"
+    reference_projects_flag: "--reference-projects"
 
 # ------------------------------------------------------------------------------
 # UI FIELD LABELS

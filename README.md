@@ -94,6 +94,26 @@ After the final save, `years_in_psx` reads the years out of the chunk labels of 
 
 A transect processed in order produces: `MRS_T1_2023_2023.psx` after `MRS_T1_2023ann`, `MRS_T1_2023_2024.psx` after `MRS_T1_2024_pbl` (and unchanged after `MRS_T1_2024ann`, which is the same year), `MRS_T1_2023_2025.psx` after `MRS_T1_2025_pbl`. The fifth timepoint of that transect finds four chunks in the bundle, hits the cap, and starts `MRS_T1_2025_2025.psx` beside it.
 
+## Reference seasons
+
+A new season of a transect is aligned in Start manual edit to one or two finished seasons of the same transect. Voyager 1 puts those seasons into the new project as reference chunks. Both settings below are off by default and set only by the driver, for a build on the new places; with both off, Voyager 1 runs exactly as described above, and a launch from the module card sends neither.
+
+| Setting | Flag | What it does |
+|---|---|---|
+| `own_project_per_job` | `--own-project-per-job` | Builds the job's seasons in a processing folder and psx of their own. Only a row of this job lends its folder (and only a folder on this machine); `preferred_psx` offers only a psx inside this folder; the four-chunk cap counts only the job's own chunks. Written as `processing.own_project_per_job: true` into the folder's `analysis_params.yaml`. |
+| `reference_projects` | `--reference-projects` | A JSON list of one or two `{short_id, copy_id, psx, place}`: each a finished season project the driver fetched to this machine, and the finished place it came from. Refused without `--own-project-per-job`. |
+
+After step 1 has finished every season of the job, [src/reference_seasons.py](src/reference_seasons.py) runs under Metashape (graphics cards off) once per project, holding the folder's lock:
+
+1. It refuses a reference whose project holds more than one chunk, whose chunk label is not its short id, whose chunk is itself a reference, whose transect is not the project's, or whose short id is one of the project's own seasons or is already a reference from another copy. A reference already there from the same copy is left as it is, so a run started again does no work twice.
+2. It appends the references oldest first (`Document.append`), so the newest finished season is the last chunk.
+3. It removes every dense part of the appended chunk (depth maps, point clouds, models, tiled models, elevations, orthomosaics). Cameras, tie points, markers, scale bars and the chunk transform stay; one reference adds its tie points (about 0.24 to 0.40 GB on a real transect) and little else.
+4. It points the reference's photos at `frames/<short id>/` beside the project. No frame is copied; the frames stay where they are on their finished place.
+5. It labels the chunk `<short id> reference` and writes the metadata Start manual edit reads: `vicarius_role = reference` and `vicarius_reference_of = <copy id>`.
+6. It saves, reopens the project read only, and checks that the job's own seasons are unchanged and every reference is as expected. Nothing is saved after a refusal.
+
+The step writes `reports/<SITE>_<T#>_reference_seasons_in.json` (the list it was given) and `reports/<SITE>_<T#>_reference_seasons.json` (its report). A refusal stops the run with the reason. The run record (`inprocess/run_*/analysis_params.yaml`) gains `reference_seasons`: for each season its short id, copy id, place, its season folder and project on that place (built by the 3D path library), and the project it was appended into. `inspect_psx.py` reports reference chunks under `reference_chunks`, apart from the job's own.
+
 ## Where a build is deposited
 
 Every Voyager 1 batch records its layout version when it is made, and the record never changes after that. The switch for new batches is `layout_version_for_new_batches` in the store settings, `/mnt/rip/vicarius_drive/vicarius/_METADATA/3d/places3d.json`.

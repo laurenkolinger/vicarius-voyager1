@@ -58,8 +58,10 @@ class OwnProjectFolderTests(_TcrmpLoopHarness):
         super().setUp()
         self.other_set = os.path.join(self.corpus_root, "other_season_set", "MRS_T1_3D")
         os.makedirs(self.other_set)
+        # A row of another season set, still selectable (registry_client.rows_for
+        # lists only rows marked to process), whose folder main's rule reuses.
         registry_client.update(SIBLING, site="MRS", transect="T1", year="2022", season_token="ann",
-                               process="false", processing_location=self.other_set,
+                               process="true", processing_location=self.other_set,
                                psx_file=os.path.join(self.other_set, "MRS_T1_2022_2022.psx"))
 
     def prepare(self, **kw):
@@ -217,6 +219,25 @@ class ReferenceRunTests(_TcrmpLoopHarness):
                              ("finished", entry["short_id"], "archivea_test"))
             self.assertEqual(entry["appended_into"], psx)
 
+    def test_resumed_job_with_every_season_finished_still_gets_its_references(self):
+        args = _args(own_project_per_job=True, reference_list=rs.check_references(self.refs),
+                     ids=self.READABLE_ID)
+        with mock.patch.object(run_phase1, "run_step1", side_effect=self.fake_step1):
+            with mock.patch.object(run_phase1.subprocess, "run", return_value=types.SimpleNamespace(returncode=9)):
+                with self.assertRaises(SystemExit):
+                    self.run_with_plain(args)
+        self.assertEqual(registry_client.row(self.READABLE_ID)["step1_status"], "complete")
+        self.calls = []
+        self.run_with(args)
+        self.assertEqual(len(self.calls), 1, "the second run appends the references, with no step 1")
+        doc = fake.Document()
+        doc.open(registry_client.row(self.READABLE_ID)["psx_file"], read_only=True)
+        self.assertEqual(len(doc.chunks), 3)
+
+    def run_with_plain(self, args):
+        """run_tcrmp_mode with every subprocess already patched by the caller."""
+        return self._run(args)
+
     def test_switch_off_runs_no_reference_step_and_writes_no_record(self):
         self.run_with(_args())
         self.assertEqual(self.calls, [])
@@ -241,6 +262,37 @@ class ReferenceRunTests(_TcrmpLoopHarness):
                                             reference_list=rs.check_references(self.refs)), "/fake/metashape")
         self.assertEqual(stop.exception.code, 1)
         self.assertIn("reference step", out.getvalue())
+
+
+class InspectReferenceTests(unittest.TestCase):
+    """inspect_psx reports reference chunks apart, and a project without one exactly as before."""
+
+    def inspect(self, chunks):
+        """inspect_psx of a fixture project holding `chunks`."""
+        import inspect_psx
+        docs = {"/p/MRS_T1_2025_2025.psx": inspect_psx.FakeDocument.from_spec({"chunks": chunks})}
+        return inspect_psx.inspect_psx("/p/MRS_T1_2025_2025.psx", docs.__getitem__, lambda: {}, 0.002, 0.75, "fake")
+
+    def test_reference_chunks_reported_apart(self):
+        own = {"label": "MRS_T1_2025ann", "cameras": 3, "faces": 10, "textures": 1}
+        ref = {"label": "MRS_T1_2024ann reference", "cameras": 3, "model": False, "role": "reference"}
+        document = self.inspect([own, ref])
+        self.assertEqual([c["label"] for c in document["chunks"]], ["MRS_T1_2025ann"])
+        self.assertEqual([c["label"] for c in document["reference_chunks"]], ["MRS_T1_2024ann reference"])
+        self.assertNotIn("reference_chunks", self.inspect([own]))
+
+
+class RoleRuleDriftTests(unittest.TestCase):
+    """step1.py and inspect_psx.py carry the reference role as constants; they must match the shared season calls."""
+
+    def test_role_constants_match_psx_seasons(self):
+        import inspect_psx
+        ps = rs._psx_seasons()
+        step1_text = Path(SRC, "step1.py").read_text(encoding="utf-8")
+        self.assertIn(f'CHUNK_ROLE_KEY = "{ps.ROLE_KEY}"', step1_text)
+        self.assertIn(f'REFERENCE_ROLE = "{ps.REFERENCE_ROLE}"', step1_text)
+        self.assertEqual((inspect_psx.ROLE_KEY, inspect_psx.REFERENCE_ROLE), (ps.ROLE_KEY, ps.REFERENCE_ROLE))
+        self.assertEqual(rs.SHORT_ID_PATTERN.pattern, ps.SHORT_ID_PATTERN.pattern)
 
 
 class ReferenceFlagTests(unittest.TestCase):

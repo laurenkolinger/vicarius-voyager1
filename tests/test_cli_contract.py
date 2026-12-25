@@ -37,6 +37,11 @@ GOOD_PARAM_PAIR = "processing.frames_per_transect=300"
 EXIT_USAGE = 2
 
 
+GOOD_REFERENCE_PROJECTS = ('[{"short_id": "MRS_T1_2023ann", "copy_id": "c-1", '
+                           '"psx": "/nonexistent/references/MRS_T1_2023ann/MRS_T1_2023ann.psx", '
+                           '"place": "finished_test"}]')
+
+
 def load_contract() -> dict:
     """Return module.yaml parsed; fails the test run if it cannot be read."""
     return yaml.safe_load((REPO / "module.yaml").read_text(encoding="utf-8"))
@@ -71,6 +76,7 @@ def value_for(flag: str, params_file: Path):
         "--run-id": GOOD_RUN_ID,
         "--params-version": GOOD_PARAMS_VERSION,
         "--params-file": str(params_file),
+        "--reference-projects": GOOD_REFERENCE_PROJECTS,
     }
     return values.get(flag)
 

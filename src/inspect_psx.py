@@ -9,6 +9,9 @@ Purpose: Read-only inspection of Metashape psx bundles for the manual edit
          scale_utils), faces, textures, tie points, cameras total and
          aligned, and the elevation resolution; per psx the psx and .files
          mtimes, the Metashape version and whether the seat is activated.
+         A reference chunk (a finished season the reference step appended,
+         its metadata role "reference") is reported under reference_chunks,
+         apart from the job's own chunks; a project without one reads as before.
 Inputs:  one or more psx paths; optionally --params <analysis_params.yaml>
          (else the file beside the psx, else the defaults), --threshold-m,
          --bar-length-m, --out <file>, and --fake <fixture.json> for tests.
@@ -51,6 +54,9 @@ PARAMS_FILENAME = "analysis_params.yaml"
 EXIT_OK = 0
 EXIT_ERRORS = 1
 EXIT_USAGE = 2
+# The role psx_seasons.mark_reference writes into a reference chunk's metadata.
+ROLE_KEY = "vicarius_role"
+REFERENCE_ROLE = "reference"
 CHUNK_FIELDS = (
     "label", "has_transform", "scale_bars", "scale_error_m", "scale_error_mm", "scale_error_ppm",
     "scale_status", "faces", "textures", "tie_points", "cameras_total", "cameras_aligned",
@@ -220,6 +226,21 @@ def inspect_chunk(chunk, threshold_m: float, bar_length_m: float) -> dict:
     return {field: facts[field] for field in CHUNK_FIELDS}
 
 
+def chunk_is_reference(chunk) -> bool:
+    """True for a chunk whose metadata role is reference; a chunk without metadata is one of the job's own."""
+    meta = getattr(chunk, "meta", None)
+    if meta is None or ROLE_KEY not in list(meta.keys()):
+        return False
+    return meta[ROLE_KEY] == REFERENCE_ROLE
+
+
+def split_reference_chunks(doc, facts: list) -> tuple:
+    """(the facts of the job's own chunks, the facts of the reference chunks), in document order."""
+    roles = [chunk_is_reference(chunk) for chunk in doc.chunks]
+    own = [fact for fact, is_ref in zip(facts, roles) if not is_ref]
+    return own, [fact for fact, is_ref in zip(facts, roles) if is_ref]
+
+
 def inspect_document(doc, threshold_m: float, bar_length_m: float) -> list[dict]:
     """inspect_chunk for every chunk of an open document, in document order.
 
@@ -288,7 +309,10 @@ def inspect_psx(psx_path: str, open_document, app_info, threshold_m: float, bar_
     doc = None
     try:
         doc = open_document(psx_path)
-        document["chunks"] = inspect_document(doc, threshold, bar_length)
+        own, references = split_reference_chunks(doc, inspect_document(doc, threshold, bar_length))
+        document["chunks"] = own
+        if references:
+            document["reference_chunks"] = references
         document["error"] = None
         if document["psx_mtime_epoch"] is None:
             document["psx_mtime_epoch"] = getattr(doc, "psx_mtime_epoch", None)
@@ -450,8 +474,9 @@ class FakeChunk:
     """A chunk built from a fixture spec: label, transform, scalebars, faces, textures,
     tie_points, cameras, cameras_aligned, elevation_resolution_m, model."""
 
-    def __init__(self, label, transform, scalebars, model, tie_points, cameras, elevation):
+    def __init__(self, label, transform, scalebars, model, tie_points, cameras, elevation, meta=None):
         """Store the chunk parts under the attribute names Metashape.Chunk uses."""
+        self.meta = FakeMeta(meta or {})
         self.label = label
         self.transform = transform
         self.scalebars = scalebars
@@ -495,7 +520,24 @@ class FakeChunk:
             label=label, transform=FakeTransform(bool(spec.get("transform", True))), scalebars=scalebars,
             model=model, tie_points=FakeTiePoints(tie_count) if tie_count is not None else None,
             cameras=[FakeCamera(i < aligned) for i in range(total)], elevation=elevation,
+            meta={ROLE_KEY: spec["role"]} if isinstance(spec.get("role"), str) else None,
         )
+
+
+class FakeMeta:
+    """Chunk.meta of a fixture chunk: read through keys(), as Metashape's MetaData is."""
+
+    def __init__(self, values):
+        """Hold the fixture's metadata."""
+        self._values = dict(values)
+
+    def keys(self):
+        """The metadata keys."""
+        return list(self._values)
+
+    def __getitem__(self, key):
+        """One value."""
+        return self._values[key]
 
 
 class FakeDocument:
