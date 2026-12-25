@@ -264,6 +264,38 @@ class ReferenceRunTests(_TcrmpLoopHarness):
         self.assertIn("reference step", out.getvalue())
 
 
+class ReferenceStepGuardTests(unittest.TestCase):
+    """_run_reference_step: a held lock, and an exit 0 whose report says the step failed."""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(prefix="v1_refstep_"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        (self.folder / "reports").mkdir()
+
+    def test_held_lock_refuses_before_metashape(self):
+        holder = run_phase1.acquire_processing_lock(self.folder)
+        self.addCleanup(run_phase1.release_processing_lock, holder)
+        with mock.patch.object(run_phase1.subprocess, "run") as started:
+            with self.assertRaisesRegex(RuntimeError, "holds the lock"):
+                run_phase1._run_reference_step(self.folder, str(self.folder / "MRS_T1_2025_2025.psx"), [],
+                                               "/fake/metashape", "MRS_T1")
+        started.assert_not_called()
+
+    def test_exit_zero_with_a_failed_report_stops(self):
+        def fake_run(cmd, **kw):
+            Path(cmd[cmd.index("--report") + 1]).write_text('{"ok": false, "error": "refused: x"}', encoding="utf-8")
+            return types.SimpleNamespace(returncode=0)
+        with mock.patch.object(run_phase1.subprocess, "run", side_effect=fake_run):
+            with self.assertRaisesRegex(RuntimeError, "refused: x"):
+                run_phase1._run_reference_step(self.folder, str(self.folder / "MRS_T1_2025_2025.psx"), [],
+                                               "/fake/metashape", "MRS_T1")
+        (self.folder / "reports" / "MRS_T1_reference_seasons.json").write_text('{"ok": true}', encoding="utf-8")
+        with mock.patch.object(run_phase1.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)):
+            with self.assertRaisesRegex(RuntimeError, "no readable report"):
+                run_phase1._run_reference_step(self.folder, str(self.folder / "MRS_T1_2025_2025.psx"), [],
+                                               "/fake/metashape", "MRS_T1")
+
+
 class InspectReferenceTests(unittest.TestCase):
     """inspect_psx reports reference chunks apart, and a project without one exactly as before."""
 

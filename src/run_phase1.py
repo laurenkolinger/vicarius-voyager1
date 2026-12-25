@@ -1645,6 +1645,8 @@ def _run_reference_step(project_dir: Path, psx: str, references: list, metashape
                            f"lock of {project_dir}.")
     try:
         listing.write_text(json.dumps(references, indent=1) + "\n", encoding="utf-8")
+        # A report left by an earlier run is never read as this run's answer.
+        report_path.unlink(missing_ok=True)
         cmd = [metashape_path, "-r", str(SRC_DIR / REFERENCE_SCRIPT), "--psx", psx,
                "--references", str(listing), "--report", str(report_path)]
         print(f"  Running: {' '.join(cmd)}")
