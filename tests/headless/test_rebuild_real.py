@@ -11,8 +11,8 @@ Purpose: Run the rebuild script (src/rebuild_timepoint.py) in a real Metashape o
          which answers the manual edit comparison's open question.
 Inputs:  VOYAGER1_REBUILD_REAL=1 to run at all (skipped otherwise);
          REBUILD_REAL_FRAMES, a folder of 40 to 80 quarter size jpg photos;
-         REBUILD_REAL_WORK for the scratch folder (default: a new folder under
-         /mnt/rip/chain_build/rebuild-20261112/scratch); METASHAPE_PATH for the binary;
+         REBUILD_REAL_WORK for the scratch folder (default: a new dated folder in the module's
+         scratch home /mnt/rip/vicarius_scratch/3D_phase_1); METASHAPE_PATH for the binary;
          REBUILD_REAL_VICARIUS_ROOT for a VICARIUS root whose registry library has
          record_timepoint_rebuild (default: /mnt/rip/vicarius_drive/vicarius; the library is only
          imported, the registry root is the scratch one);
@@ -51,6 +51,7 @@ registry root.
 Run it from the clone root; tests/headless/README.md has the full command.
 """
 import contextlib
+import datetime
 import json
 import os
 import pathlib
@@ -88,7 +89,10 @@ SAMPLE_INTERVAL_S = 10
 FIND_INTERVAL_S = 1
 GIVE_WAY_OOM = 1000
 NVIDIA_PIDS = ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"]
-SCRATCH_PARENT = "/mnt/rip/chain_build/rebuild-20261112/scratch"
+# The module's scratch home; a default work folder in it is named YYYYMMDD-rebuild-real-<random>.
+SCRATCH_PARENT = "/mnt/rip/vicarius_scratch/3D_phase_1"
+SCRATCH_PREFIX = "-rebuild-real-"
+AST = datetime.timezone(datetime.timedelta(hours=-4))
 METASHAPE_DEFAULT = "/home/bizon/applications/metashape-pro_2_2_2_amd64/metashape-pro/metashape"
 NETWORK_FS = ("nfs", "nfs4", "cifs", "smb", "smb2", "smb3", "fuse.sshfs", "fuse.cifs", "ceph")
 LABELS = ("TST_T1_2023ann", "TST_T1_2024ann", "TST_T1_2025ann")
@@ -245,7 +249,10 @@ class RebuildRealRun(unittest.TestCase):
         """Check every guard, make the scratch project, read it, seed the scratch registry, run, read again."""
         named = os.environ.get(WORK_ENV)
         cls.keep = bool(named)
-        cls.work = pathlib.Path(named or tempfile.mkdtemp(prefix="real_", dir=cls._scratch_parent()))
+        if not named:
+            prefix = datetime.datetime.now(AST).strftime("%Y%m%d") + SCRATCH_PREFIX
+            named = tempfile.mkdtemp(prefix=prefix, dir=cls._scratch_parent())
+        cls.work = pathlib.Path(named)
         cls.work.mkdir(parents=True, exist_ok=True)
         cls.started = []
         cls.metashape = os.environ.get("METASHAPE_PATH", METASHAPE_DEFAULT)
@@ -291,7 +298,10 @@ class RebuildRealRun(unittest.TestCase):
 
     @staticmethod
     def _scratch_parent():
-        os.makedirs(SCRATCH_PARENT, exist_ok=True)
+        """The module's scratch home, which drive_layout.py new-scratch makes; this test never makes it."""
+        if not os.path.isdir(SCRATCH_PARENT):
+            raise RuntimeError("%s is missing; make a scratch item for 3D_phase_1 with drive_layout.py "
+                               "new-scratch, or set %s" % (SCRATCH_PARENT, WORK_ENV))
         return SCRATCH_PARENT
 
     # -- guards and starting Metashape ---------------------------------------------
