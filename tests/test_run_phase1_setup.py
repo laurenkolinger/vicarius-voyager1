@@ -23,6 +23,9 @@ import registry_client  # noqa: E402
 import run_phase1  # noqa: E402
 import status_rows  # noqa: E402
 
+sys.path.insert(0, HERE)
+import places_fixture  # noqa: E402
+
 LIB_DIR = os.environ.get("VICARIUS_ROOT", "/mnt/rip/vicarius_drive/vicarius") + "/_METADATA/3d"
 sys.path.insert(0, LIB_DIR)
 import naming3d  # noqa: E402
@@ -53,6 +56,11 @@ class RunPhase1SetupTests(unittest.TestCase):
     def setUp(self):
         self.registry_root = tempfile.mkdtemp()
         os.environ["VICARIUS_3D_REGISTRY_ROOT"] = self.registry_root
+        # select_rows asks the 3D path library for every edit bench: made-up places in this temp root.
+        places = mock.patch.dict(os.environ,
+                                 {places_fixture.SETTINGS_ENV: places_fixture.write_places(self.registry_root)})
+        places.start()
+        self.addCleanup(places.stop)
         import importlib
         importlib.reload(registry_client)
         registry_client.configure({"processing": {"tcrmp": True}})

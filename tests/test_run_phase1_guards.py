@@ -31,6 +31,7 @@ import registry_client  # noqa: E402
 import run_phase1  # noqa: E402
 
 sys.path.insert(0, HERE)
+import places_fixture  # noqa: E402
 from status_seed import seed_status  # noqa: E402
 
 TEMPLATE_PARAMS = os.path.join(os.path.dirname(HERE), "analysis_params.yaml")
@@ -157,8 +158,14 @@ class _TcrmpLoopHarness(unittest.TestCase):
     READABLE_ID = "MRS_T1_2023ann"
 
     def setUp(self):
-        self.registry_root = tempfile.mkdtemp()
+        self.registry_root = os.path.realpath(tempfile.mkdtemp())
         os.environ["VICARIUS_3D_REGISTRY_ROOT"] = self.registry_root
+        # The edit bench check asks the 3D path library for every bench; it
+        # reads made-up places whose local folders sit in this temp root.
+        places = mock.patch.dict(os.environ,
+                                 {places_fixture.SETTINGS_ENV: places_fixture.write_places(self.registry_root)})
+        places.start()
+        self.addCleanup(places.stop)
         importlib.reload(registry_client)
         registry_client.configure({"processing": {"tcrmp": True}})
         self.assertTrue(registry_client.enabled())
@@ -1138,7 +1145,7 @@ MANUAL_TEXT = "\n".join([
     "  3. Save the project and quit Metashape",
     "",
     "  When done with all models, finish each transect in Start manual",
-    "  edit to return it to the Shelf; a driver batch then runs VOYAGER 2",
+    "  edit to return it to the server; a driver batch then runs VOYAGER 2",
     "  (3D_phase2) on it for the measurements and exports.",
     "",
     "=" * 60,
