@@ -2,7 +2,7 @@
 
 First-step 3D photogrammetry for TCRMP transect video: frames out of the video, a scaled and textured model per timepoint, a DEM inside the project, and one Metashape project per site and transect that later timepoints append to. Every timepoint's identity, progress, and numbers are read from and written back to the platform TCRMP 3D registry, so the atlas shows the work as it happens.
 
-- Tags: 3D | Version: 1.1.0 | Status: active | Owner: Lauren K Olinger | Created: 2026-02-13
+- Tags: 3D | Version: 1.2.0 | Status: active | Owner: Lauren K Olinger | Created: 2026-02-13
 - Repo: `/mnt/rip/vicarius_drive/vicarius/modules/3D_phase_1/github_repo`
 - Registry it reads and writes: `/mnt/rip/vicarius_drive/vicarius/_METADATA/3d/` (contract: [`../../../_METADATA/3d/README.md`](../../../_METADATA/3d/README.md))
 - Related study: `S2_3D_structure`

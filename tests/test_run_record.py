@@ -51,6 +51,9 @@ NOTE_SCRIPT_THAT_WORKS = "import sys\nsys.exit(0)\n"
 NOTE_SCRIPT_THAT_HANGS = "import time\ntime.sleep(60)\n"
 PROMPT_LIMIT_S = 20
 AST_OFFSET = "-04:00"
+# The manual's header line ("- Tags: 3D | Version: 1.2.0 | Status: ...") and its version label.
+README_HEADER_START = "- Tags:"
+README_VERSION_LABEL = "Version:"
 # A log a preview server once left at the top of the clone; git check-ignore exits 128 outside a checkout.
 STRAY_LOG = "preview_5098.log"
 GIT_NOT_A_CHECKOUT = 128
@@ -195,6 +198,12 @@ class TheModuleVersion(ModuleFolderTestCase):
         with open(REPO / "module.yaml", encoding="utf-8") as fh:
             expected = str(yaml.safe_load(fh)["version"])
         self.assertEqual(init_run.read_module_version(REPO), expected)
+
+    def test_the_manual_header_names_the_module_version(self):
+        header = next(line for line in (REPO / "README.md").read_text(encoding="utf-8").splitlines()
+                      if line.startswith(README_HEADER_START))
+        stated = header.split(README_VERSION_LABEL, 1)[1].split("|", 1)[0].strip()
+        self.assertEqual(stated, init_run.read_module_version(REPO))
 
 
 class TheDefaultPlatformRoot(unittest.TestCase):
