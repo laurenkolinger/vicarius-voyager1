@@ -429,7 +429,9 @@ def describe(result: RecordResult, folder: Path) -> str:
     if result.action in (ACTION_WOULD_WRITE, ACTION_WOULD_REPLACE_HALF_WRITTEN):
         return (f"Dry run: {result.action} {result.path} ({size} of {folder}, read in {result.seconds:.1f} s); "
                 "nothing was changed. Run again with --apply to write it.")
-    return f"Record {result.action}: {result.path} ({size}, in {result.seconds:.1f} s)."
+    if result.action == ACTION_REPLACED_HALF_WRITTEN:
+        return f"Record written over one cut off by a stopped run: {result.path} ({size}, in {result.seconds:.1f} s)."
+    return f"Record written: {result.path} ({size}, in {result.seconds:.1f} s)."
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
