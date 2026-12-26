@@ -31,6 +31,17 @@ Non-TCRMP work (a test cruise, someone else's footage, a rig calibration) uses t
 - **After that, step 2.** The driver (`vicarius/modules/driver`) pulls the edited psx from the Shelf onto the Voyager 2 stage and launches VOYAGER 2 (`3D_phase2`) there. VOYAGER 2 opens that local copy, creates the `{SITE}_{T#}_3doutput` folder beside the processing folder, and exports the orthomosaic, the DEM, the textured model, the markers CSV, and a report per timepoint. The driver then deposits the finished output folder back to the Shelf. See [`../../3D_phase2/github_repo/README.md`](../../3D_phase2/github_repo/README.md). The handoff this module wrote for it, `../STEP2_HANDOFF.md`, is now historical: VOYAGER 2 has its own contract in its own README and `module.yaml`.
 - **Predecessors.** `3D_phase1` and `3D_init` are frozen and archived under `vicarius/modules/_archive/`; this module is now the default first step. The module is built from the validated `3D_init` work plus the stricter alignment and scaling settings; the parameter chapter below says what changed and why.
 
+## Starting a new run and resuming one
+
+Starting a new Voyager 1 run and resuming one are different things, and the Voyager 1 window keeps them apart.
+
+- **Start** makes a new batch of the transects picked in the window: a new batch record, new folders and the parameter version chosen now. It needs admin mode.
+- **Resume** carries on a batch that already exists, with the transects, folders and parameters it was started with. Nothing is chosen again. Frame extraction skips a time point whose frames are already out, the build skips a time point already built, and a build that was cut off (a power cut, a crash) is started again from its last saved step; the registry badges such a row interrupted until then. Each relaunch opens its own run record, which names the code it ran.
+
+When a batch that still holds transects is paused, stopped or in error, Start does not make a second batch beside it. The window names the batch and why it stopped, and offers "Resume that batch", "Add these transects to that batch" (a batch on the new places checks the added transects as Start does) or "Scrap it and start this batch", which gives the old batch up before the new one starts. Resume, Add and Scrap need admin mode too.
+
+Resume never builds a finished time point a second time, and the Voyager 1 window never sends force: a finished time point is built again only after it is rewound in the Atlas control panel.
+
 ## Inputs
 
 ### TCRMP mode (default)
@@ -72,13 +83,19 @@ The folder holds six things and nothing else:
 | `analysis_params.yaml` | Copied from the module template the first time the folder is created, never overwritten afterwards. `processing.tcrmp` is set to `true` in it on every launch. This is the file `config.py` reads. |
 | `status.csv` | The per-folder truth, one row per timepoint, identity first. Columns are listed below. |
 | `console/` | One log file per step run, `step0_{YYYYMMDD_HHMMSS}.log` and `step1_{YYYYMMDD_HHMMSS}.log`. The atlas tails the newest of these. |
-| `frames/` | One subfolder per timepoint, named by readable id, holding frames named after the source video. |
+| `frames/` | One subfolder per timepoint, named by readable id, holding frames named after the source video, and beside each subfolder its frame record, `<readable id>.frame_record.json` (see The frame record, below). |
 | `reports/` | One `{readable_id}_step1.pdf` per timepoint, written by `chunk.exportReport`. |
 | the psx bundle | `{SITE}_{T#}_{first}_{last}.psx` plus its `{SITE}_{T#}_{first}_{last}.files` directory, at the top level of the folder. |
 
 Three hidden runtime files also appear; none of them is a product: `.venv/` (the Python 3.9 environment step 0 runs under, built once per folder), `.processing.lock` (the exclusive flock that stops two steps running against one folder), and `.pause_requested` while a pause is pending.
 
 Step 1 writes no `_3doutput` folder, no DEM raster on disk, and no orthomosaic; the DEM lives inside the psx.
+
+### The frame record
+
+When frame extraction finishes a time point, after its last video part and before the time point is marked extracted, Voyager 1 writes `frames/<readable id>.frame_record.json` beside the time point's frame folder: every frame's name, size and SHA-256, and for each video part whether the graphics card or the processor decoded it. The record sits beside the frame folder, never inside it, and no frame is ever opened for writing. The closing of a Voyager 2 build proves the frames it compresses against this record, so a finished season is checked against the frames exactly as they were drawn.
+
+When the frames of a time point are drawn again (after a rewind, or a run with force), the old record is set aside beside the new one as `<readable id>.frame_record.superseded-<YYYYMMDD-HHMMSS>.json` and is never read again; the step 0 log names it. A record that cannot be written never fails the extraction: the step 0 log carries a warning that names the tool that writes the record later, and the frames are kept as they are. A time point extracted before records existed is given one by the same tool, which changes no frame.
 
 ### psx range naming and rename on append
 
@@ -96,7 +113,9 @@ A transect processed in order produces: `MRS_T1_2023_2023.psx` after `MRS_T1_202
 
 ## Reference seasons
 
-A new season of a transect is aligned in Start manual edit to one or two finished seasons of the same transect. Voyager 1 puts those seasons into the new project as reference chunks. Both settings below are off by default and set only by the driver, for a build on the new places; with both off, Voyager 1 runs exactly as described above, and a launch from the module card sends neither.
+A new season of a transect is aligned in Start manual edit to one or two finished seasons of the same transect. Voyager 1 puts those seasons into the new project as reference chunks. Both settings below are off by default and set only by the driver, for a build on the new places; with both off, Voyager 1 runs exactly as described above, and a launch from the module card sends neither. The driver sets them only while its own setting for earlier seasons, `voyager1_reference_seasons` in the driver's `config/nas.yaml`, is 1 or 2; it ships at 0, so today no build is given reference seasons and every job builds as described above.
+
+With them on, each job builds in one Metashape project of its own: the job's new seasons are its own chunks, and the one or two newest finished seasons of the transect are joined to it as reference chunks, so Start manual edit aligns the new season to them in one project.
 
 | Setting | Flag | What it does |
 |---|---|---|
