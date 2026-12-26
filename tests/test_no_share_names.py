@@ -30,6 +30,7 @@ VICARIUS_ROOT_DEFAULT = "/mnt/rip/vicarius_drive/vicarius"
 LIBRARY_PARTS = ("_METADATA", "3d")
 SCANNER_FILE = "share_names.py"
 SETTINGS_FILE = "places3d.json"
+SCANNER_MODULES = ("share_names", "layout3d")   # the modules the scanner's import adds
 PATTERN_SHAPED_SHARE = "Archive" + "77_77TB"      # a made-up share of the scanner's own pattern, built at run time
 
 
@@ -48,13 +49,21 @@ def library_dir() -> Path:
 
 
 def load_scanner():
-    """The shared scanner module, imported from the library folder, which is taken off sys.path again."""
+    """The shared scanner module, imported from the library folder; sys.path and sys.modules are left as found.
+
+    Other tests of a suite may import a layout3d of their own (a fixture copy),
+    so the names this import adds are taken out of sys.modules again.
+    """
     folder = str(library_dir())
+    before = set(sys.modules)
     sys.path.insert(0, folder)
     try:
         return importlib.import_module("share_names")
     finally:
         sys.path.remove(folder)
+        for name in SCANNER_MODULES:
+            if name not in before:
+                sys.modules.pop(name, None)
 
 
 def settings_file():
@@ -88,6 +97,19 @@ class NoShareNamesTest(unittest.TestCase):
             (root / "probe.sh").write_text(f'ls "/volume2/{PATTERN_SHAPED_SHARE}"\n', encoding="utf-8")
             found = self.scanner.scan(root, self.settings, unreadable=[], left_out=[])
         self.assertEqual(found, [("probe.sh", 1, PATTERN_SHAPED_SHARE), ("tool.py", 1, planted)])
+
+    def test_loading_the_scanner_leaves_sys_path_and_modules_as_found(self) -> None:
+        """Loading the scanner adds no folder to sys.path and leaves no module it added in sys.modules."""
+        saved = {name: sys.modules.pop(name) for name in SCANNER_MODULES if name in sys.modules}
+        path_before = list(sys.path)
+        try:
+            load_scanner()
+            self.assertEqual(sys.path, path_before)
+            self.assertEqual([name for name in SCANNER_MODULES if name in sys.modules], [])
+        finally:
+            for name in SCANNER_MODULES:
+                sys.modules.pop(name, None)
+            sys.modules.update(saved)
 
     def test_no_share_names_in_code(self) -> None:
         """No code file names a share, none could not be read, and no code was left out of the scan."""
