@@ -38,6 +38,10 @@ GIT_TIMEOUT_S = 10
 MODULE_YAML = "module.yaml"
 # Every VICARIUS timestamp is Atlantic Standard Time, written with its offset.
 AST = timezone(timedelta(hours=-4))
+# The desktop's own commit, passed to every run it starts in this variable.
+DESKTOP_COMMIT_ENV = "VICARIUS_DESKTOP_COMMIT"
+# A full commit id: 40 hexadecimal characters (SHA-1) or 64 (SHA-256).
+COMMIT_ID = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 # user:password@ in front of a remote's host, which never belongs in a run record.
 URL_CREDENTIALS = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@")
 
@@ -167,6 +171,13 @@ def read_module_version(repo_path: Path):
     return str(version)
 
 
+def desktop_commit(environ=None) -> str:
+    """The desktop's commit from VICARIUS_DESKTOP_COMMIT, or "" when it is absent or not a full id."""
+    environ = os.environ if environ is None else environ
+    value = str(environ.get(DESKTOP_COMMIT_ENV) or "").strip().lower()
+    return value if COMMIT_ID.match(value) else ""
+
+
 def code_record(repo_path: Path, git_info: dict) -> dict:
     """The code a run was made with, under the names every VICARIUS run record uses.
 
@@ -175,16 +186,17 @@ def code_record(repo_path: Path, git_info: dict) -> dict:
         git_info: get_git_info(repo_path).
 
     Returns:
-        {"repository", "branch", "commit", "dirty", "module_version"}:
-        the origin remote without any credentials, the branch, the full
+        {"repository", "branch", "commit", "dirty", "module_version",
+        "desktop_commit"}: the origin remote without any credentials, the branch, the full
         commit, whether tracked files carried uncommitted changes
-        (tracked_changes), and the version in module.yaml. A fact git or
-        the file could not give is None. Never raises.
+        (tracked_changes), the version in module.yaml, and the full commit the desktop passed in
+        VICARIUS_DESKTOP_COMMIT ("" when it passed none or not a full id).
+        A fact git or the file could not give is None. Never raises.
 
     Example:
         {"repository": "https://github.com/laurenkolinger/vicarius-voyager1.git",
          "branch": "main", "commit": "3b523d399c4ac5d4d3785f2c73202ba0e993f17f",
-         "dirty": False, "module_version": "1.2.0"}
+         "dirty": False, "module_version": "1.2.0", "desktop_commit": ""}
     """
     remote = URL_CREDENTIALS.sub(r"\1", str(git_info.get("git_remote_url") or "").strip())
     return {
@@ -193,6 +205,7 @@ def code_record(repo_path: Path, git_info: dict) -> dict:
         "commit": git_info.get("git_commit_hash") or None,
         "dirty": tracked_changes(repo_path),
         "module_version": read_module_version(repo_path),
+        "desktop_commit": desktop_commit(),
     }
 
 

@@ -37,7 +37,7 @@ import shelve_run  # noqa: E402
 REAL_DEFAULT_ROOT = "/mnt/rip/vicarius_drive/vicarius"
 STALE_ROOT = "/mnt/" + "vicarius_drive"          # split so this file never matches its own sweep
 VERSION_KEYS = ["git_commit_hash", "git_commit_short", "git_branch", "git_remote_url", "git_tag", "is_clean"]
-CODE_KEYS = ["repository", "branch", "commit", "dirty", "module_version"]
+CODE_KEYS = ["repository", "branch", "commit", "dirty", "module_version", "desktop_commit"]
 FULL_COMMIT_LENGTH = 40
 MODULE_VERSION = "9.8.7"
 # A made-up name and word in front of a made-up host, joined here so that no scanner reads the
@@ -112,8 +112,17 @@ class TheCodeBlock(ModuleFolderTestCase):
         self.assertEqual(list(record["code"]), CODE_KEYS)
         self.assertEqual(record["code"], {
             "repository": REMOTE_WITHOUT_CREDENTIALS, "branch": "main", "commit": commit,
-            "dirty": False, "module_version": MODULE_VERSION})
+            "dirty": False, "module_version": MODULE_VERSION, "desktop_commit": ""})
         self.assertEqual(len(record["code"]["commit"]), FULL_COMMIT_LENGTH)
+
+    def test_the_desktops_commit_is_recorded_only_when_it_is_a_full_id(self):
+        self.make_checkout()
+        full = "ab" * 20
+        cases = [(full, full), (" " + full.upper() + "\n", full), ("6adc401", ""), ("", ""),
+                 ("g" * 40, ""), ("$(rm -rf /)", "")]
+        for number, (value, kept) in enumerate(cases):
+            with mock.patch.dict(os.environ, {init_run.DESKTOP_COMMIT_ENV: value}):
+                self.assertEqual(self.record(f"run_{number}")["code"]["desktop_commit"], kept, value)
 
     def test_the_version_block_keeps_its_keys_and_agrees_with_the_code_block(self):
         commit = self.make_checkout()
@@ -163,7 +172,8 @@ class TheCodeBlock(ModuleFolderTestCase):
         with mock.patch("sys.stderr"):
             record = self.record()
         self.assertEqual(record["code"], {"repository": None, "branch": None, "commit": None,
-                                          "dirty": None, "module_version": MODULE_VERSION})
+                                          "dirty": None, "module_version": MODULE_VERSION,
+                                          "desktop_commit": ""})
         self.assertEqual(record["run"]["name"], "run_one")
 
     def test_git_missing_or_slow_never_stops_the_record(self):
