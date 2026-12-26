@@ -48,6 +48,7 @@ from config import (
     FRAMES_PER_TRANSECT,
     USE_GPU,
     PARAMS,
+    OWN_PROJECT_PER_JOB,
     update_tracking,
     get_transect_status,
     step_log_path,
@@ -878,17 +879,40 @@ def check_temp_free_space(min_gb=None):
 # --- document inspection ----------------------------------------------------
 
 
+# The role psx_seasons.mark_reference writes into a reference chunk's metadata
+# (vicarius/_METADATA/3d/seasons/psx_seasons.py ROLE_KEY and REFERENCE_ROLE);
+# tests/test_layout2_project.py holds the two in agreement.
+CHUNK_ROLE_KEY = "vicarius_role"
+REFERENCE_ROLE = "reference"
+
+
+def is_reference_chunk(chunk):
+    """True for a chunk the reference step appended (its metadata role is reference).
+
+    Metashape's MetaData is not a dict, so its keys() are read first; a
+    chunk with no metadata, or another role, is one of the job's own.
+    """
+    meta = getattr(chunk, "meta", None)
+    if meta is None or CHUNK_ROLE_KEY not in list(meta.keys()):
+        return False
+    return meta[CHUNK_ROLE_KEY] == REFERENCE_ROLE
+
+
 def count_chunks_in_psx(psx_path):
     """How many chunks an existing psx holds, read in a throwaway read-only
     Document. A bundle that is missing or unopenable counts as 0: the run
     then reuses that path and process_model's quarantine branch deals with
-    the unusable bytes."""
+    the unusable bytes. In a project of its own (processing.own_project_per_job)
+    a reference chunk is not counted: the cap is on the job's own seasons."""
     if not os.path.exists(psx_path):
         return 0
     try:
         probe_doc = Metashape.Document()
         probe_doc.open(psx_path, read_only=True, ignore_lock=True)
-        count = len(probe_doc.chunks)
+        if OWN_PROJECT_PER_JOB:
+            count = sum(1 for chunk in probe_doc.chunks if not is_reference_chunk(chunk))
+        else:
+            count = len(probe_doc.chunks)
         probe_doc = None
         return count
     except Exception as e:
@@ -2006,7 +2030,9 @@ def preferred_psx(site, transect, readable_id=None):
     a path that is still on disk is offered. It outranks a scan of
     range-named files in current_psx, so a bundle the name scan cannot
     reconstruct (a numbered collision sibling, a bundle whose rename was
-    refused) is still the one appended to. None outside TCRMP mode.
+    refused) is still the one appended to. None outside TCRMP mode. In a
+    project of its own only a psx inside this folder is offered
+    (psx_in_this_folder).
     """
     rows = registry_client.rows_for(site=site, transect=transect) or []
     ordered = list(reversed(rows))
@@ -2014,9 +2040,25 @@ def preferred_psx(site, transect, readable_id=None):
         ordered.sort(key=lambda r: 0 if r.get("readable_id") == readable_id else 1)
     for row in ordered:
         candidate = (row.get("psx_file") or "").strip()
+        if OWN_PROJECT_PER_JOB and not psx_in_this_folder(candidate):
+            continue
         if candidate and os.path.exists(candidate):
             return candidate
     return None
+
+
+def psx_in_this_folder(candidate):
+    """True when `candidate` is a psx directly inside this processing folder.
+
+    In a project of its own (processing.own_project_per_job) the job never
+    appends into another season set's psx, so a sibling row's psx_file
+    elsewhere (a working copy in server form, an older project on this
+    machine) is passed over.
+    """
+    if not candidate or ":" in candidate.split("/", 1)[0]:
+        return False
+    folder = os.path.realpath(DIRECTORIES["psx_dir"])
+    return os.path.realpath(os.path.dirname(candidate)) == folder
 
 
 def frame_model_dirs():
