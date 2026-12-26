@@ -41,6 +41,7 @@ import registry_client  # noqa: E402
 import run_phase1  # noqa: E402
 from test_run_phase1_guards import _TcrmpLoopHarness, _args, _statvfs_result  # noqa: E402
 import test_step1_characterization as pin  # noqa: E402
+from places_fixture import WORKING_SHARE  # noqa: E402
 
 SIBLING = "MRS_T1_2022ann"
 OWN_KEY = "own_project_per_job"
@@ -143,7 +144,7 @@ class Step1OwnChunksTests(unittest.TestCase):
         Path(inside).write_text("x", encoding="utf-8")
         elsewhere = os.path.join(self.parent, "MRS_T1_2022_2022.psx")
         Path(elsewhere).write_text("x", encoding="utf-8")
-        rows = [{"readable_id": "MRS_T1_2021ann", "psx_file": "nas-host:/volume91/TCRMP_3D_working/MRS_T1/MRS_T1_3D/"
+        rows = [{"readable_id": "MRS_T1_2021ann", "psx_file": f"nas-host:/volume91/{WORKING_SHARE}/MRS_T1/MRS_T1_3D/"
                  "MRS_T1_2021_2021.psx"},
                 {"readable_id": "MRS_T1_2022ann", "psx_file": elsewhere}]
         with mock.patch.object(self.step1.registry_client, "rows_for", return_value=rows):

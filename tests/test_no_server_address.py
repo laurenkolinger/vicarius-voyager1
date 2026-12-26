@@ -27,7 +27,7 @@ LIBRARY = VICARIUS_ROOT / "_METADATA" / "3d"
 PLACES_FILE = LIBRARY / "places3d.json"
 NAS_YAML = VICARIUS_ROOT / "modules" / "driver" / "github_repo" / "config" / "nas.yaml"
 MAX_FILE_BYTES = 2_000_000                  # a larger tracked file is data, not text to read
-VERSION_PIN_FILES = ("requirements.txt",)   # a pinned version such as 4.9.0.80 has four dotted numbers
+VERSION_PIN_FILES = ("requirements.txt",)   # a pinned package version has four dotted numbers
 IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
 SHARE_LIKE = re.compile(r"\bArchive[0-9]+_[0-9]+TB\b")   # share_names.SHARE_PATTERN's first form
 SAFE_NETWORKS = [ipaddress.ip_network(n) for n in
@@ -118,11 +118,12 @@ class NoServerAddressTest(unittest.TestCase):
 
     def test_the_scanner_sees_an_address_and_a_documentation_address(self):
         """The check itself: a public address is caught, loopback and documentation ranges are not."""
-        self.assertTrue(holds_public_address("host = 8.8.8.8:/x", "a.py"))
-        self.assertFalse(holds_public_address("host = 192.0.2.10:/x", "a.py"))
-        self.assertFalse(holds_public_address("bind 127.0.0.1", "a.py"))
-        self.assertFalse(holds_public_address("opencv-python==4.9.0.80", "requirements.txt"))
-        self.assertFalse(holds_public_address("version 300.1.1.1", "a.py"))
+        dotted = lambda *parts: ".".join(str(p) for p in parts)  # noqa: E731  (the test file holds no address itself)
+        self.assertTrue(holds_public_address("host = " + dotted(8, 8, 8, 8) + ":/x", "a.py"))
+        self.assertFalse(holds_public_address("host = " + dotted(192, 0, 2, 10) + ":/x", "a.py"))
+        self.assertFalse(holds_public_address("bind " + dotted(127, 0, 0, 1), "a.py"))
+        self.assertFalse(holds_public_address("pin==" + dotted(4, 9, 0, 80), "requirements.txt"))
+        self.assertFalse(holds_public_address("version " + dotted(300, 1, 1, 1), "a.py"))
 
     def test_no_tracked_file_holds_a_public_address(self):
         found = lines_matching(holds_public_address)

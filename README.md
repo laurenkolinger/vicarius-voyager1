@@ -119,7 +119,7 @@ The step writes `reports/<SITE>_<T#>_reference_seasons_in.json` (the list it was
 Every Voyager 1 batch records its layout version when it is made, and the record never changes after that. The switch for new batches is `layout_version_for_new_batches` in the store settings, `/mnt/rip/vicarius_drive/vicarius/_METADATA/3d/places3d.json`.
 
 - **A batch on the old places** (no `layout_version` in its record, or 1): the driver deposits each processing folder into its Shelf folder (`driver_deposits` on the old deposit share) and writes `processing_location` there, as before. The move tool brings those transects to the working store later.
-- **A batch on the new places** (`layout_version` 2): the driver deposits each transect whole into the working store. The place is read from the store settings through the store plan the batch recorded at Start; today the working store is the shared folder `TCRMP_3D_working` on volume 1 of the server.
+- **A batch on the new places** (`layout_version` 2): the driver deposits each transect whole into the working store. The place is read from the store settings through the store plan the batch recorded at Start; the shared folder that holds it is the one the store settings name for the working store.
 
 A transect on the working store looks like this:
 
@@ -130,7 +130,7 @@ A transect on the working store looks like this:
     record/             batch.json, turn.json, deposit_check.json (the strict check), code.json (the code that ran)
 ```
 
-When the shared folder is itself named for the working tree, as `TCRMP_3D_working` is, the transect folder sits directly in it; on any other shared folder the path library adds a `TCRMP_3D_working` folder first. No module names a shared folder in its code: every path comes from the store settings.
+When the shared folder is itself named for the working tree (the working store's top folder, `TOP_BY_STORE` in the path library), the transect folder sits directly in it; on any other shared folder the path library adds the working tree's folder first. No module names a shared folder in its code: every path comes from the store settings.
 
 The deposit runs in this order:
 
@@ -145,7 +145,7 @@ The deposit runs in this order:
 Start of a Voyager 1 batch on the new places reads the working place before anything starts.
 
 - **The need**: each season of the batch takes `build_reserve_gb_per_timepoint` (250 GB, in the driver's `config/nas.yaml`), plus 12 GB for each reference season fetched for alignment, times 1.25. Three transects of four seasons need 3,750 GB.
-- **Refused**: when the working place has less than that room above its reserve (10,000 GB on `TCRMP_3D_working` in today's store settings), Start refuses the batch with one sentence naming the place, its free room, the need and the reserve, and nothing starts. Start also refuses a transect that already has an open working copy ("finish or close it first"), and a transect whose build still sits on an old place, which runs on the old places or is brought over by the move tool first.
+- **Refused**: when the working place has less than that room above its reserve (10,000 GB on the working place in today's store settings), Start refuses the batch with one sentence naming the place, its free room, the need and the reserve, and nothing starts. Start also refuses a transect that already has an open working copy ("finish or close it first"), and a transect whose build still sits on an old place, which runs on the old places or is brought over by the move tool first.
 - **Warned**: when the finished list or the products place lacks room for what the batch needs at its close, Start shows one amber line and the batch runs.
 - **Watched**: the Space cards of ATLAS and of the Voyager progress window show each place with its free room and the number of transects that still fit, amber under 10 and red under 3.
 

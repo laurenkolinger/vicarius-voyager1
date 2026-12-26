@@ -11,8 +11,21 @@ Outputs: <folder>/places3d.json, and the paths the tests compare against.
 Every server place here is invented (volumes 91 to 96); no place carries a
 server address.
 """
+import importlib
 import json
 import os
+import sys
+
+_LIBRARY = os.path.join(os.environ.get("VICARIUS_ROOT", "/mnt/rip/vicarius_drive/vicarius"), "_METADATA", "3d")
+if _LIBRARY not in sys.path:
+    sys.path.insert(0, _LIBRARY)
+layout3d = importlib.import_module("layout3d")
+
+# The made-up working share carries the name of the working tree's top folder, which is
+# what a share "named for the tree" is (layout3d.store_top); read from the path library so
+# that no file here types a real share name.
+WORKING_SHARE = layout3d.TOP_BY_STORE["working"].format(program=layout3d.DEFAULT_PROGRAM)
+WORKING_PLACE = WORKING_SHARE.lower()
 
 SETTINGS_ENV = "VICARIUS_3D_PLACES_FILE"   # layout3d.SETTINGS_ENV
 SETTINGS_NAME = "places3d.json"
@@ -37,10 +50,10 @@ def _document(folder):
         "program": "TCRMP",
         "layout_version_for_new_batches": 2,
         "local": [local("tear_processing", PROCESSING), local("tear_analysis", ANALYSIS)],
-        "places": [server("tcrmp_3d_working", "TCRMP_3D_working", 91),
+        "places": [server(WORKING_PLACE, WORKING_SHARE, 91),
                    server("archivea_test", "ArchiveA_TEST", 92),
                    server("archivep_test", "ArchiveP_TEST", 94)],
-        "stores": {"working": {"places": ["tcrmp_3d_working"]}, "finished": {"places": ["archivea_test"]},
+        "stores": {"working": {"places": [WORKING_PLACE]}, "finished": {"places": ["archivea_test"]},
                    "products": {"places": ["archivep_test"]}, "dropbox": {"places": []}, "cold": {"places": []},
                    "sketchfab": {"places": []}},
         "raw_video": [{"name": "raw_archivr_test", "kind": "server", "share": "ArchiveR_TEST",

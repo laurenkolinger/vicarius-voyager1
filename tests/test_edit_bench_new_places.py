@@ -102,7 +102,7 @@ class BenchCheckTests(_PlacesCase):
         self.assertIsNone(self._hold(pf.job_parent(self.tmp)), "the parent of the job benches is no bench")
 
     def test_a_server_copy_and_a_blank_location_are_let_through_as_today(self):
-        self.assertIsNone(self._hold("nas-standin:/volume91/TCRMP_3D_working/MRS_T1/MRS_T1_3D"))
+        self.assertIsNone(self._hold(f"nas-standin:/volume91/{pf.WORKING_SHARE}/MRS_T1/MRS_T1_3D"))
         self.assertIsNone(self._hold(""))
         self.assertIsNone(self._hold("   "))
         self.assertIsNone(run_phase1._sibling_hold(ROW, [{**_sibling("")[0], "processing_location": None}], {},
