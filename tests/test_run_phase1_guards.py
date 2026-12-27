@@ -1160,7 +1160,7 @@ MANUAL_TEXT = "\n".join([
 # The shared sibling table (spec D section 5.4): each case is the siblings of
 # a blank new MRS_T1 row, and whether the new row is held.
 BENCH = "/mnt/rip/driver_staging/editbench"
-SHELF = "146.226.147.140:/volume6/Archive8_12TB/driver_deposits/job/MRS_T1_3D"
+SHELF = "192.0.2.10:/volume6/ArchiveS_TEST/driver_deposits/job/MRS_T1_3D"   # a made-up server address (a documentation range) and share
 SIBLING_TABLE = [
     ("editing", "", "", True), ("review", "", "", True), ("upload", "", "", True), ("done", "", "", True),
     ("", BENCH + "/MRS_T1_3D", "", True), ("", "", "batch_v2_20261002-120000/turn001", True),

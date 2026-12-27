@@ -48,6 +48,7 @@ from pathlib import Path
 import yaml
 
 import gpu_claim
+import reference_seasons
 import registry_client
 import status_rows
 import videos as videos_mod
@@ -1176,7 +1177,25 @@ def _processing_folder_stamp(sibling_rows, readable_id: str, location: str) -> d
     return {"processing_location_verified": _shared_library("registry").now()}
 
 
-def prepare_tcrmp_folder(row: dict, run_id=None, params_version=None, params_file=None) -> Path:
+OWN_PROJECT_KEY = "processing.own_project_per_job"
+_OWN_PROJECT_LINE = re.compile(r"^\s*own_project_per_job\s*:", re.MULTILINE)
+
+
+def _set_own_project_flag(params_path: Path, own: bool) -> None:
+    """Write processing.own_project_per_job into a folder's parameters only when it matters.
+
+    True for a job of its own. False only when the file already names the
+    key (a folder once built as a job of its own), so a folder that never
+    was keeps the file it would have had before the setting existed.
+    """
+    if own:
+        set_params_path(params_path, OWN_PROJECT_KEY, "true")
+    elif _OWN_PROJECT_LINE.search(params_path.read_text(encoding="utf-8")):
+        set_params_path(params_path, OWN_PROJECT_KEY, "false")
+
+
+def prepare_tcrmp_folder(row: dict, run_id=None, params_version=None, params_file=None,
+                         job_ids=None) -> Path:
     """Ensure the processing folder for a TCRMP registry row exists as a
     SIBLING of its video's folder, has a ready .venv, and has its location
     recorded back into the registry - all before step 0 runs. Returns the
@@ -1204,6 +1223,14 @@ def prepare_tcrmp_folder(row: dict, run_id=None, params_version=None, params_fil
     (ensure_project_ready) is per-folder, not per-row, so a shared folder
     only pays for it once even when several timepoints are processed in the
     same run.
+
+    `job_ids` (a set of readable ids) is given only for a job of its own
+    (--own-project-per-job): then only a row of this job lends its folder,
+    and only a folder that exists on this machine, so a sibling of another
+    season set (its working copy in server form, an older project) is never
+    reused, and processing.own_project_per_job is written true into the
+    folder's parameters. Without it the rule above holds, and the parameter
+    file is left as it was (a folder made for a job of its own reads false).
     """
     registry_client.configure({"processing": {"tcrmp": True}})
     readable_id = row["readable_id"]
@@ -1215,7 +1242,11 @@ def prepare_tcrmp_folder(row: dict, run_id=None, params_version=None, params_fil
         )
 
     sibling_rows = registry_client.rows_for(site=site, transect=transect) or []
-    existing = next((r["processing_location"] for r in sibling_rows if r.get("processing_location")), None)
+    if job_ids is None:
+        existing = next((r["processing_location"] for r in sibling_rows if r.get("processing_location")), None)
+    else:
+        existing = next((r["processing_location"] for r in sibling_rows if r.get("readable_id") in job_ids
+                         and r.get("processing_location") and os.path.isdir(r["processing_location"])), None)
 
     if existing:
         project_dir = Path(existing)
@@ -1244,6 +1275,7 @@ def prepare_tcrmp_folder(row: dict, run_id=None, params_version=None, params_fil
     params_dst = project_dir / "analysis_params.yaml"
     seed_folder_params(project_dir, params_file)
     set_params_path(params_dst, "processing.tcrmp", "true")
+    _set_own_project_flag(params_dst, job_ids is not None)
 
     # protect_operator keeps any value a person or the sync driver already
     # put in an operator cell (processing_location is one): the module fills
@@ -1538,13 +1570,186 @@ def _bench_hold_words(location, edit_bench_root):
     return ON_EDIT_BENCH if _under(str(location or "").strip(), edit_bench_root) else None
 
 
+# ---------------------------------------------------------------------------
+# The reference step: finished seasons appended into a job's own project
+# ---------------------------------------------------------------------------
+REFERENCE_SCRIPT = "reference_seasons.py"
+REFERENCE_INPUT_SUFFIX = "_reference_seasons_in.json"
+REFERENCE_REPORT_SUFFIX = "_reference_seasons.json"
+RUN_RECORD_FILE = "analysis_params.yaml"
+RUN_RECORD_REFERENCES_KEY = "reference_seasons"
+
+
+def reference_project_paths(references) -> dict:
+    """{short id: where its finished season and project live}, built through the 3D path library.
+
+    Each entry: short_id, copy_id, place, season_folder (the season's folder
+    on its place), project (<short id>.psx in it) and fetched_psx (the copy
+    on this machine the step appends). Read before any Metashape start, so a
+    reference whose place is not a finished place stops the run first.
+
+    Raises:
+        RuntimeError: naming the season, when the places settings cannot be
+            read or the place is not a finished (or cold) place.
+    """
+    layout3d = _shared_library("layout3d")
+    naming = _naming3d()
+    try:
+        settings = layout3d.load_settings()
+        out = {}
+        for entry in references:
+            short_id = entry["short_id"]
+            parts = naming.id_parts(short_id)
+            place = layout3d.place_named(settings, entry["place"])
+            folder = layout3d.season_folder(place, f"{parts['year']}{parts['token']}", short_id)
+            project = layout3d.Located(place, f"{folder.relative}/{short_id}.psx")
+            out[short_id] = {"short_id": short_id, "copy_id": entry["copy_id"], "place": place.name,
+                             "season_folder": folder.path, "project": project.path, "fetched_psx": entry["psx"]}
+    except ValueError as exc:
+        raise RuntimeError(f"A reference season could not be placed through the places settings: {exc}") from exc
+    return out
+
+
+def _job_psx(project_dir: Path, job_ids) -> tuple:
+    """(the psx step 1 built for this job in `project_dir`, its transect name), or (None, None).
+
+    Raises:
+        RuntimeError: when the job's complete rows name more than one psx in the folder.
+    """
+    rows = [r for r in (registry_client.all_rows() or []) if r.get("readable_id") in job_ids
+            and r.get("step1_status") == "complete" and r.get("psx_file")
+            and os.path.normpath(os.path.dirname(r["psx_file"])) == os.path.normpath(str(project_dir))]
+    found = sorted({r["psx_file"] for r in rows})
+    if not found:
+        return None, None
+    if len(found) > 1:
+        raise RuntimeError(f"The job's seasons in {project_dir} sit in {len(found)} projects "
+                           f"({', '.join(os.path.basename(f) for f in found)}); the reference step appends "
+                           "into one project of the job's own.")
+    return found[0], f"{rows[0]['site']}_{rows[0]['transect']}"
+
+
+def _run_reference_step(project_dir: Path, psx: str, references: list, metashape_path: str,
+                        transect: str) -> dict:
+    """Run src/reference_seasons.py under Metashape on `psx` while holding the folder's lock; return its report.
+
+    Raises:
+        RuntimeError: when the lock is held elsewhere, or the step stopped (its reason quoted).
+    """
+    reports = project_dir / "reports"
+    listing = reports / f"{transect}{REFERENCE_INPUT_SUFFIX}"
+    report_path = reports / f"{transect}{REFERENCE_REPORT_SUFFIX}"
+    lock = acquire_processing_lock(project_dir)
+    if lock is None:
+        raise RuntimeError(f"{transect}: the reference step cannot start, because another process holds the "
+                           f"lock of {project_dir}.")
+    try:
+        listing.write_text(json.dumps(references, indent=1) + "\n", encoding="utf-8")
+        # A report left by an earlier run is never read as this run's answer.
+        report_path.unlink(missing_ok=True)
+        cmd = [metashape_path, "-r", str(SRC_DIR / REFERENCE_SCRIPT), "--psx", psx,
+               "--references", str(listing), "--report", str(report_path)]
+        print(f"  Running: {' '.join(cmd)}")
+        # The step asks nothing, so it never holds the run's keyboard.
+        done = subprocess.run(cmd, env=os.environ.copy(), cwd=str(GITHUB_REPO_DIR), stdin=subprocess.DEVNULL)
+    finally:
+        release_processing_lock(lock)
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        report = {"ok": False, "error": f"it wrote no readable report at {report_path} ({exc})"}
+    if done.returncode != 0 or not report.get("ok"):
+        raise RuntimeError(f"{transect}: the reference step stopped (exit {done.returncode}): "
+                           f"{report.get('error') or 'no reason given'}")
+    return report
+
+
+def record_reference_seasons(run_dir, entries: list) -> None:
+    """Add the reference seasons used to the run record (inprocess/run_*/analysis_params.yaml), keeping the rest.
+
+    A run without a record (its creation failed earlier) gets a printed line instead.
+    """
+    if not run_dir:
+        print("  Warning: this run has no run record, so the reference seasons used are not written into one.")
+        return
+    path = Path(run_dir) / RUN_RECORD_FILE
+    try:
+        record = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        record.setdefault(RUN_RECORD_REFERENCES_KEY, []).extend(entries)
+        path.write_text(yaml.dump(record, default_flow_style=False, sort_keys=False, allow_unicode=True),
+                        encoding="utf-8")
+    except (OSError, yaml.YAMLError) as exc:
+        print(f"  Warning: the reference seasons used could not be written into {path}: {exc}")
+
+
+def _job_ids(args, rows) -> set:
+    """The readable ids of this job: every --ids entry (finished seasons included), plus the rows selected."""
+    named = {i.strip() for i in (getattr(args, "ids", None) or "").split(",") if i.strip()}
+    return named | {r["readable_id"] for r in rows}
+
+
+def _finished_job_folders(job_ids) -> list:
+    """The processing folders of this job's seasons that finished step 1 before this run (a resumed job)."""
+    return [Path(r["processing_location"]) for r in (registry_client.all_rows() or [])
+            if r.get("readable_id") in job_ids and r.get("step1_status") == "complete"
+            and r.get("processing_location") and os.path.isdir(r["processing_location"])]
+
+
+def _reference_step_alone(args, references: list, metashape_path: str) -> None:
+    """The reference step for a job whose every season finished step 1 earlier (a run stopped before it).
+
+    Exits 1 with the reason when the step stops, as a failed run does.
+    """
+    job_ids = _job_ids(args, [])
+    if not job_ids:
+        return
+    try:
+        append_reference_seasons(_finished_job_folders(job_ids), job_ids, references, metashape_path, None)
+    except RuntimeError as exc:
+        print(f"\nERROR: {exc}")
+        sys.exit(1)
+
+
+def append_reference_seasons(project_dirs, job_ids, references: list, metashape_path: str, run_dir) -> None:
+    """The reference step for every processing folder this run built: once per folder, after step 1.
+
+    A folder whose job has no complete season, or whose transect has no
+    reference, is passed with one line. The seasons used go into the run record.
+
+    Raises:
+        RuntimeError: from reference_project_paths, _job_psx or _run_reference_step.
+    """
+    banner("REFERENCE SEASONS")
+    paths = reference_project_paths(references)
+    by_transect = {}
+    for entry in references:
+        by_transect.setdefault(reference_seasons.transect_of(entry["short_id"]), []).append(entry)
+    for project_dir in dict.fromkeys(project_dirs):
+        psx, transect = _job_psx(Path(project_dir), job_ids)
+        if psx is None:
+            print(f"  {project_dir}: no season of this job finished step 1, so no reference is appended.")
+            continue
+        chosen = by_transect.get(transect, [])
+        if not chosen:
+            print(f"  {transect}: no reference season was fetched; the build goes on without one.")
+            continue
+        report = _run_reference_step(Path(project_dir), psx, chosen, metashape_path, transect)
+        used = [entry["short_id"] for entry in report.get("appended", [])] + list(report.get("already", []))
+        print(f"  {transect}: {', '.join(used)} in {os.path.basename(psx)} as reference chunks.")
+        record_reference_seasons(run_dir, [dict(paths[sid], appended_into=psx) for sid in used])
+
+
 def run_tcrmp_mode(args, metashape_path: str) -> None:
     start_time = time.time()
 
     print("\nSelecting TCRMP timepoints from the registry...")
     rows = select_rows(args)
+    own_project = bool(getattr(args, "own_project_per_job", False))
+    references = getattr(args, "reference_list", None) or []
     if not rows:
         print("  No TCRMP timepoints selected (nothing pending, or the filters matched nothing).")
+        if own_project and references:
+            _reference_step_alone(args, references, metashape_path)
         return
     print(f"  Selected {len(rows)} timepoint(s):")
     for r in rows:
@@ -1586,6 +1791,7 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
     opened_params_for = set()
     processed_dirs = []
     disk_failed = []
+    job_ids = _job_ids(args, rows) if own_project else None
     try:
         for row in rows:
             readable_id = row["readable_id"]
@@ -1626,6 +1832,7 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
                 run_id=getattr(args, "run_id", None),
                 params_version=getattr(args, "params_version", None),
                 params_file=getattr(args, "params_file", None),
+                job_ids=job_ids,
             )
 
             # Hold the processing lock from here until step 1 launches, so
@@ -1690,6 +1897,10 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
             _reconcile_stage_after_step1(readable_id)
             print_manual_instructions(project_dir)
             processed_dirs.append(project_dir)
+
+        if own_project and references:
+            append_reference_seasons(processed_dirs + _finished_job_folders(job_ids), job_ids, references,
+                                     metashape_path, vicarius_run_dir)
 
     except PipelinePaused as e:
         banner("PHASE 1 PAUSED")
@@ -2162,6 +2373,18 @@ def build_parser() -> argparse.ArgumentParser:
         "mapping. A folder that already has analysis_params.yaml keeps it and the "
         "file is ignored with a printed note; --param overrides apply either way.",
     )
+    parser.add_argument(
+        "--own-project-per-job", dest="own_project_per_job", action="store_true", default=False,
+        help="TCRMP mode, sent only by the driver for a build on the new places: build the selected "
+        "timepoints in a processing folder and psx of their own, never in another season set's, and count "
+        "only their own chunks against processing.max_chunks_per_psx. Off by default.",
+    )
+    parser.add_argument(
+        "--reference-projects", dest="reference_projects", type=str, default=None, metavar="JSON",
+        help="TCRMP mode, sent only by the driver with --own-project-per-job: a JSON list of "
+        "{short_id, copy_id, psx, place}, one or two finished seasons of the transect fetched to this "
+        "machine. After step 1 each is appended into the job's project as a reference chunk, oldest first.",
+    )
     return parser
 
 
@@ -2173,8 +2396,28 @@ def finalize_args(parser: argparse.ArgumentParser, args) -> None:
         args.run_id = validate_run_id(args.run_id)
         args.params_version = validate_params_version(args.params_version)
         args.params_file = validate_params_file(args.params_file)
+        args.reference_list = validate_reference_projects(args.reference_projects, args.own_project_per_job)
     except ValueError as exc:
         parser.error(str(exc))
+
+
+def validate_reference_projects(text, own_project_per_job: bool) -> list:
+    """The checked --reference-projects list (oldest season first), [] when the flag is absent.
+
+    Only the shape is checked here (reference_seasons.check_references); the
+    files are read by the reference step after step 1.
+
+    Raises:
+        ValueError: for a list the reference step would refuse, or references
+            sent without --own-project-per-job (a reference season is appended
+            only into a project of the job's own).
+    """
+    if text is None:
+        return []
+    if not own_project_per_job:
+        raise ValueError("--reference-projects needs --own-project-per-job: reference seasons are appended "
+                         "only into a project of the job's own")
+    return reference_seasons.parse_reference_projects(text)
 
 
 # The two GPU right-of-way answers a run starts on, the answer that means a

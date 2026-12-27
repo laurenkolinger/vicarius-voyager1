@@ -211,6 +211,15 @@ if not isinstance(SUBDIVIDE_TASK, bool):
         f"got {SUBDIVIDE_TASK!r}")
 USE_GPU = PARAMS['processing']['use_gpu']
 MAX_CHUNKS_PER_PSX = PARAMS['processing'].get('max_chunks_per_psx', 4)
+# processing.own_project_per_job: written true into a processing folder by
+# run_phase1.py only when the driver sends --own-project-per-job (a build on
+# the new places). True: step 1 counts only the job's own chunks against
+# max_chunks_per_psx and appends only into a psx inside this folder. Absent
+# or false: step 1 behaves exactly as it did before the setting existed.
+OWN_PROJECT_PER_JOB = PARAMS['processing'].get('own_project_per_job', False)
+if not isinstance(OWN_PROJECT_PER_JOB, bool):
+    raise ValueError(
+        f"processing.own_project_per_job in {YAML_PATH} must be true or false, got {OWN_PROJECT_PER_JOB!r}")
 
 # --- Runtime Variables ---
 TIMESTAMP = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
