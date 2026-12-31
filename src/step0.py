@@ -44,7 +44,9 @@ every timepoint failed. A timepoint that fails is closed out in the registry
 with stage="failed" and a note, so the atlas stops counting it as live.
 """
 
+import errno
 import os
+import pwd
 import sys
 import math
 import logging
@@ -68,7 +70,12 @@ import frame_record
 import manifest
 import registry_client
 import videos
-from step0_naming import effective_frame_count, frame_output_pattern, identity_for, lone_part_note, names_a_single_part
+from step0_naming import (RecordingFolderLinkLoop, RecordingFolderMissing, RecordingFolderNotReadable,
+                         RecordingFolderUnreachable, RecordingMissing, RecordingNotReadable, disk_not_connected_refusal,
+                         effective_frame_count, folder_not_readable_refusal, link_loop_refusal,
+                         frame_output_pattern, identity_for, lone_part_note, missing_folder_refusal,
+                         missing_recording_refusal, names_a_single_part, recording_not_readable_refusal,
+                         refusal_reason, unreachable_folder_refusal)
 
 # Configure logging
 logging.basicConfig(
@@ -124,6 +131,235 @@ def registry_note(readable_id, text):
     if len(combined) > NOTE_MAX_CHARS:
         combined = combined[-NOTE_MAX_CHARS:]
     registry_client.update(readable_id, notes=combined)
+
+
+def _probe_recording(readable_id, path):
+    """videos.probe(path); when the probe fails because the recording is not there, a refusal that says so.
+
+    ffprobe always fails on a file that does not exist; its own message
+    names the path but not what to do. Checked in this order, each with
+    its sentence from step0_naming: a disk the path sits on that is not
+    mounted (RecordingFolderUnreachable, naming the mount, see
+    _unmounted_mount), a link on the way that points back to itself
+    (RecordingFolderLinkLoop, naming the link), a folder on the way that the account
+    Voyager 1 runs as may not read (RecordingFolderNotReadable, naming that
+    folder and the account), a recording that is there but may not be read
+    (RecordingNotReadable), a folder that is there without the file
+    (RecordingMissing), a folder whose storage is gone
+    (RecordingFolderUnreachable, see _folder_unreachable), and a folder
+    that does not exist (RecordingFolderMissing). A probe that fails on a
+    file that is there and may be read raises its own error unchanged, or,
+    when ffprobe wrote why, RecordingProbeFailed carrying ffprobe's words.
+    Whatever follows, ffprobe's own error is one warning line first.
+    """
+    try:
+        return videos.probe(path)
+    except Exception as exc:
+        said = _probe_error_text(exc)
+        logging.warning(f"ffprobe could not read {path} for {readable_id}: {said}")
+        folder = os.path.dirname(path) or "."
+        mount = _unmounted_mount(folder)
+        if mount is not None:
+            raise RecordingFolderUnreachable(disk_not_connected_refusal(readable_id, path, mount)) from exc
+        link = _looping_link(folder)
+        if link is not None:
+            raise RecordingFolderLinkLoop(link_loop_refusal(readable_id, path, link)) from exc
+        blocked = _first_unreadable_folder(folder)
+        if blocked is not None:
+            raise RecordingFolderNotReadable(
+                folder_not_readable_refusal(readable_id, path, blocked, _account())) from exc
+        if os.path.isfile(path):
+            if not os.access(path, os.R_OK):
+                raise RecordingNotReadable(recording_not_readable_refusal(readable_id, path, _account())) from exc
+            if _ffprobe_stderr(exc):
+                raise RecordingProbeFailed(f"ffprobe could not read {path}: {_ffprobe_stderr(exc)}") from exc
+            raise
+        if os.path.isdir(folder):
+            raise RecordingMissing(missing_recording_refusal(readable_id, path)) from exc
+        if _folder_unreachable(folder):
+            raise RecordingFolderUnreachable(unreachable_folder_refusal(readable_id, path)) from exc
+        raise RecordingFolderMissing(missing_folder_refusal(readable_id, path)) from exc
+
+
+FFPROBE_TEXT_MAX_CHARS = 400
+
+
+class RecordingProbeFailed(RuntimeError):
+    """ffprobe could not read a recording that is there and may be read; the text carries ffprobe's own words."""
+
+
+def _ffprobe_stderr(exc):
+    """What ffprobe wrote to its error stream, on one line and capped, or "" when the error carries none."""
+    raw = getattr(exc, "stderr", None)
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    text = " ".join(str(raw or "").split())
+    return text[-FFPROBE_TEXT_MAX_CHARS:]
+
+
+def _probe_error_text(exc):
+    """ffprobe's own error as one line: the exception's class and text, then ffprobe's error stream when it wrote one."""
+    words = _ffprobe_stderr(exc)
+    text = f"{type(exc).__name__}: {exc}"
+    return f"{text} ffprobe said: {words}" if words else text
+
+
+FSTAB_PATH = "/etc/fstab"
+MOUNTINFO_PATH = "/proc/self/mountinfo"
+# fstab fields: device, mount point, ...; mountinfo fields: id, parent, major:minor, root, mount point, ...
+FSTAB_MOUNT_FIELD = 1
+MOUNTINFO_MOUNT_FIELD = 4
+MOUNT_TABLE_MAX_BYTES = 1024 * 1024
+
+
+def _read_fstab():
+    """The text of /etc/fstab (at most MOUNT_TABLE_MAX_BYTES)."""
+    with open(FSTAB_PATH, encoding="utf-8", errors="replace") as handle:
+        return handle.read(MOUNT_TABLE_MAX_BYTES)
+
+
+def _read_mountinfo():
+    """The text of /proc/self/mountinfo (at most MOUNT_TABLE_MAX_BYTES)."""
+    with open(MOUNTINFO_PATH, encoding="utf-8", errors="replace") as handle:
+        return handle.read(MOUNT_TABLE_MAX_BYTES)
+
+
+def _unescape_mount(field):
+    """A mount point as both tables write it, with a space, tab, newline or backslash as an octal escape (\\040)."""
+    for code in ("040", "011", "012", "134"):
+        field = field.replace("\\" + code, chr(int(code, 8)))
+    return field
+
+
+def _mount_points(text, field):
+    """The absolute mount points in one table's text, column `field`; lines that do not read are skipped."""
+    points = set()
+    for line in str(text).splitlines():
+        parts = line.split()
+        if not parts or parts[0].startswith("#") or len(parts) <= field:
+            continue
+        point = _unescape_mount(parts[field])
+        if os.path.isabs(point):
+            points.add(os.path.normpath(point))
+    return points
+
+
+def _resolved(path):
+    """The path with every link along it followed (os.path.realpath), or the path as written when that fails."""
+    try:
+        return os.path.realpath(path)
+    except (OSError, ValueError):  # silent-ok: a path that cannot be followed is compared as written
+        return os.path.normpath(path)
+
+
+def _unmounted_mount(folder):
+    """The mount point /etc/fstab names for folder that is not mounted now, or None.
+
+    Links are followed first, on the folder and on each mount folder
+    /etc/fstab names, because the kernel lists a mount at the folder a link
+    points to: a mount folder that is a link (L1) and a recording path that
+    reaches another disk through a link (L2) are then both read where they
+    really are. The deepest named mount point at or above the folder is
+    looked up in /proc/self/mountinfo, at its followed place or as written;
+    when it is in neither, its disk is not connected, and it is named as
+    /etc/fstab writes it. Tables that cannot be read give None, and the
+    other checks decide as before.
+    """
+    try:
+        named, mounted = _mount_points(_read_fstab(), FSTAB_MOUNT_FIELD), _mount_points(
+            _read_mountinfo(), MOUNTINFO_MOUNT_FIELD)
+    except (OSError, ValueError) as exc:  # silent-ok: without the tables the other checks decide, and the line says why
+        logging.info(f"Step 0 could not read the mount tables ({type(exc).__name__}: {exc}); "
+                     "an unmounted disk is not looked for.")
+        return None
+    current = _resolved(os.path.abspath(folder))
+    under = []
+    for written in named:
+        point = _resolved(written)
+        if point != os.sep and (current == point or current.startswith(point.rstrip(os.sep) + os.sep)):
+            under.append((point, written))
+    if not under:
+        return None
+    point, written = max(under, key=lambda pair: len(pair[0]))
+    return None if point in mounted or written in mounted else written
+
+
+def _looping_link(folder):
+    """The first link, from the top down, on the way into folder that points back to itself, or None."""
+    current = os.path.abspath(folder)
+    chain = []
+    while True:
+        chain.append(current)
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    for candidate in reversed(chain):
+        if not os.path.islink(candidate):
+            continue
+        try:
+            os.stat(candidate)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return candidate
+    return None
+
+
+def _account():
+    """The name of the account this process runs as, or its number when the name cannot be read."""
+    try:
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except (KeyError, OSError):
+        return str(os.geteuid())
+
+
+def _first_unreadable_folder(folder):
+    """The first folder, from the top down, on the way into folder that this account may not enter, or None.
+
+    The walk stops with None at the first part that is not a folder (it is
+    missing or its storage is gone; the other refusals say which), so only
+    a folder that is there and refuses this account is ever named.
+    """
+    current = os.path.abspath(folder)
+    parts = []
+    while True:
+        parts.append(current)
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    for candidate in reversed(parts):
+        if not os.path.isdir(candidate):
+            return None
+        if not os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _folder_unreachable(folder):
+    """True when folder is not there because its storage is gone, False when it simply does not exist.
+
+    Walking up from folder: a folder that errors other than "no such file"
+    or "permission denied" (a dropped network share, an I/O error) or a
+    link that points nowhere is storage gone; reaching a folder that is
+    there, through ordinary "no such file" answers, means the folder was
+    never made. A permission error is never storage gone: the caller names
+    it first (_first_unreadable_folder).
+    """
+    current = os.path.abspath(folder)
+    while True:
+        if os.path.islink(current) and not os.path.exists(current):
+            return True
+        try:
+            os.stat(current)
+            return False
+        except (FileNotFoundError, PermissionError):
+            parent = os.path.dirname(current)
+            if parent == current:
+                return False
+            current = parent
+        except OSError:
+            return True
 
 
 def registry_failure(readable_id, message):
@@ -526,7 +762,7 @@ def process_timepoint(readable_id, video_paths, row=None, tcrmp=True):
         registry_client.update(readable_id, console_log=step_log_path("step0"))
 
         first_path = video_paths[0]
-        probe_info = videos.probe(first_path)
+        probe_info = _probe_recording(readable_id, first_path)
 
         width, height = probe_info.get("width"), probe_info.get("height")
         codec = probe_info.get("codec")
@@ -545,7 +781,7 @@ def process_timepoint(readable_id, video_paths, row=None, tcrmp=True):
         part_details = []
         total_duration = 0.0
         for path in video_paths:
-            info = probe_info if path == first_path else videos.probe(path)
+            info = probe_info if path == first_path else _probe_recording(readable_id, path)
             part_duration = info.get("duration_s") or 0.0
             total_duration += part_duration
             part_details.append({
@@ -697,7 +933,10 @@ def process_timepoint(readable_id, video_paths, row=None, tcrmp=True):
         # The registry already says stage="extracting" from the top of this
         # function. Left there, the atlas counts this row as a live run for
         # ever. Writing the failure closes it out; a no-op outside TCRMP mode.
-        registry_failure(readable_id, f"step 0 failed: {str(e)}")
+        if isinstance(e, RecordingMissing):
+            registry_failure(readable_id, f"step 0 could not start: {refusal_reason(e)}")
+        else:
+            registry_failure(readable_id, f"step 0 failed: {str(e)}")
         return readable_id, False
 
 
@@ -738,7 +977,7 @@ def _tcrmp_work_items():
         except ValueError as e:
             logging.error(str(e))
             print(f"ERROR: {e}")
-            refused.append((row.get("readable_id") or "", str(e)))
+            refused.append((row.get("readable_id") or "", refusal_reason(e)))
             continue
         if names_a_single_part(original_videos):
             note = lone_part_note(original_videos, readable_id)

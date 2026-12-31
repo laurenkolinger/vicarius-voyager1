@@ -60,6 +60,10 @@ import selection_utils
 import rebuild_stages
 import manifest
 import gap_fill
+import heartbeat
+import time_point_result
+import card_check
+import continuation
 
 # Minimum free space on the temp volume (TMPDIR or /tmp) before we start.
 # Metashape spills depth_maps_pyramids here; running out mid-build is the
@@ -104,6 +108,9 @@ DEPTH_QUALITY = {1: "UltraHigh", 2: "High", 4: "Medium", 8: "Low", 16: "Lowest"}
 # when the process exits, so a paused run frees the GPU + the lock.
 PAUSE_EXIT_CODE = 42
 PAUSE_SENTINEL = ".pause_requested"
+# A continuation step 1 refuses (src/continuation.py) exits with this code after one sentence; the project is
+# left exactly as its last save had it.
+CONTINUATION_REFUSED_EXIT = 2
 
 # GPU traffic (TODO T20260930-132925): Metashape ignores CUDA_VISIBLE_DEVICES,
 # so the cards a launcher pinned there (card UUIDs or nvidia-smi indexes)
@@ -196,8 +203,13 @@ def range_psx_paths(project_dir, site, transect):
 
 
 def current_psx(project_dir, site, transect, year, cap, count_chunks,
-                preferred=None, label=None, has_label=None):
+                preferred=None, label=None, has_label=None, continuation_psx=None):
     """Resolve the psx a site and transect's next timepoint belongs in.
+
+    In a continuation, `continuation_psx` is the project it continues and
+    is the only answer: it must be a project in project_dir that exists and
+    holds fewer than `cap` chunks, or continuation.ContinuationRefused is
+    raised; a continuation never starts a new project or picks another.
 
     Returns (path, is_new). `preferred` is the psx the registry already
     records for this site and transect: when it exists on disk and still
@@ -220,6 +232,8 @@ def current_psx(project_dir, site, transect, year, cap, count_chunks,
     (two timepoints of one year with a cap of 1) gets a numbered sibling
     rather than being opened and appended to.
     """
+    if continuation_psx is not None:
+        return _continuation_psx(project_dir, cap, count_chunks, continuation_psx), False
     if preferred and os.path.exists(preferred):
         if count_chunks(preferred) < cap:
             return preferred, False
@@ -240,6 +254,21 @@ def current_psx(project_dir, site, transect, year, cap, count_chunks,
         suffix += 1
         path = os.path.join(project_dir, f"{stem}_{suffix}.psx")
     return path, True
+
+
+def _continuation_psx(project_dir, cap, count_chunks, psx):
+    """The continued project when it may take one more chunk; continuation.ContinuationRefused otherwise."""
+    if os.path.dirname(os.path.normpath(psx)) != os.path.normpath(project_dir):
+        raise continuation.ContinuationRefused(f"The project {psx} is not in this processing folder {project_dir}, "
+                                               "so nothing was built.")
+    if not os.path.isfile(psx):
+        raise continuation.ContinuationRefused(f"The project {psx} is not on disk, and a continuation adds to the "
+                                               "project it names and never starts a new one.")
+    count = count_chunks(psx)
+    if count >= cap:
+        raise continuation.ContinuationRefused(f"The project {psx} already holds {count} chunks, the limit of {cap} "
+                                               "(processing.max_chunks_per_psx), so nothing was built.")
+    return psx
 
 
 def psx_range_target(path, years):
@@ -465,6 +494,122 @@ def now_stamp():
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+# The heartbeat of each time point this process builds, and the one whose stage was set last:
+# progress callbacks report to that one.
+_HEARTBEATS = {}
+_CURRENT_HEARTBEAT = {"beat": None}
+# The timer that writes the current heartbeat once a minute while no event comes (heartbeat.Ticker).
+_TICKER = {"ticker": None}
+# The reason code of a built result whose end-of-call bookkeeping failed.
+FINALIZATION_FAILED = "finalization_failed"
+
+
+def _heartbeat_for(transect_id):
+    """The heartbeat of a time point, made on first use; None, with a warning, when it cannot be made.
+
+    A heartbeat handed out also starts the timer, when it is not running,
+    that writes the current one once a minute while no event comes.
+    """
+    if transect_id not in _HEARTBEATS:
+        try:
+            path = heartbeat.heartbeat_path(DIRECTORIES["console"], transect_id)
+            _HEARTBEATS[transect_id] = heartbeat.Heartbeat(path, transect_id)
+        except Exception as exc:  # whatever the cause, a heartbeat never stops the build it reports on
+            logging.warning(f"No heartbeat file for {transect_id} ({type(exc).__name__}: {exc}); "
+                            "the build goes on without one.")
+            _HEARTBEATS[transect_id] = None
+    if _HEARTBEATS[transect_id] is not None:
+        _start_ticker()
+    return _HEARTBEATS[transect_id]
+
+
+def _start_ticker():
+    """Start the heartbeat timer once per call; a timer that cannot start is warned about and the build goes on."""
+    if _TICKER["ticker"] is not None:
+        return
+    try:
+        ticker = heartbeat.Ticker(lambda: [_CURRENT_HEARTBEAT["beat"]])
+        ticker.start()
+        _TICKER["ticker"] = ticker
+    except Exception as exc:  # the timer is a measurement; the build never waits on it
+        logging.warning(f"The heartbeat timer could not start ({type(exc).__name__}: {exc}); heartbeats are "
+                        "written on step 1's own events only.")
+
+
+def _close_heartbeats():
+    """At the end of a step 1 call: stop the timer and write every waiting change at once (the final states)."""
+    ticker, _TICKER["ticker"] = _TICKER["ticker"], None
+    if ticker is not None:
+        ticker.stop()
+    heartbeat.flush_pending(list(_HEARTBEATS.values()), final=True)
+
+
+def _flush_heartbeats():
+    """Let every heartbeat of this process write a change that waited for its minute (a finished sibling's last state)."""
+    heartbeat.flush_pending(list(_HEARTBEATS.values()))
+
+
+def _set_stage(transect_id, stage):
+    """Give the registry row its stage word, and the time point's heartbeat the same phase."""
+    registry_client.stage(transect_id, 1, stage)
+    beat = _heartbeat_for(transect_id)
+    _CURRENT_HEARTBEAT["beat"] = beat
+    if beat is not None:
+        beat.phase(stage)
+    _flush_heartbeats()
+
+
+def _record_registry_word(transect_id, word, psx_path, reason="", reason_code=""):
+    """Give the time point's built result the registry word just written; never raises (see time_point_result)."""
+    time_point_result.record_registry_word(DIRECTORIES["base"], transect_id, word, psx_path, reason=reason,
+                                           reason_code=reason_code, say=logging.warning)
+
+
+def _finish_registry(results, final_psx_path):
+    """Write each finished time point's numbers to the registry, then its result's registry word.
+
+    The registry row goes first and the result second, so a process ended
+    between the two leaves a result that names the registry write as
+    pending, never one that says complete ahead of the registry.
+    """
+    finished = datetime.datetime.now()
+    for transect_id, facts in results.items():
+        facts["end_time"] = finished.strftime("%Y-%m-%d %H:%M:%S")
+        facts["seconds"] = round((finished - facts["started_at"]).total_seconds(), 1)
+        registry_success(transect_id, facts, final_psx_path)
+        _record_registry_word(transect_id, "complete", final_psx_path)
+
+
+def _fail_registry(results, exc):
+    """Record a failed end of the call against every time point it built: the registry first, then each result."""
+    for transect_id in results:
+        try:
+            registry_failure(
+                transect_id,
+                f"reconstruction completed and verified on disk, but step 1 "
+                f"finalization (psx rename or registry write-back) failed: {exc}",
+            )
+        except Exception as note_exc:
+            logging.error(
+                f"Could not record the finalization failure for {transect_id}: {note_exc}")
+            continue
+        _record_registry_word(
+            transect_id, "failed", None,
+            reason=(f"Its build is saved and verified on disk, but step 1 could not finish the psx rename or "
+                    f"the registry write-back: {exc}"),
+            reason_code=FINALIZATION_FAILED)
+
+
+def _record_proven_build(transect_id, psx_path):
+    """Write the time point's built result the moment step 1's own check has found its saved chunk.
+
+    The run's facts come from the launcher (time_point_result.CONTEXT_ENV);
+    a step 1 started by hand writes none. Never raises: the record of a
+    build never stops the build.
+    """
+    time_point_result.record_proven_build(DIRECTORIES["base"], transect_id, psx_path, say=logging.warning)
+
+
 def _progress_logger(label, min_interval_s=30):
     """A throttled progress callback for Metashape's long build calls.
 
@@ -479,9 +624,13 @@ def _progress_logger(label, min_interval_s=30):
     worst case a progress line is lost, never the reconstruction.
     """
     state = {"last": None, "logged_done": False}
+    beat = _CURRENT_HEARTBEAT["beat"]
 
     def callback(pct):
         try:
+            if beat is not None:
+                beat.progress(label, pct)
+                _flush_heartbeats()
             if pct >= 100:
                 if state["logged_done"]:
                     return
@@ -506,6 +655,15 @@ def _progress_logger(label, min_interval_s=30):
 # --- gap fill after the alignment -------------------------------------------
 
 
+def _with_gap_fill_block(params, block):
+    """A copy of `params` whose processing.gap_fill is `block`, the rest of processing kept."""
+    base = params if isinstance(params, dict) else {}
+    processing = base.get("processing")
+    processing = dict(processing) if isinstance(processing, dict) else {}
+    processing[gap_fill.GAP_FILL_KEY] = block
+    return {**base, "processing": processing}
+
+
 def gap_fill_params(params):
     """The analysis parameters the gap fill reads, with its settings known to read.
 
@@ -514,24 +672,32 @@ def gap_fill_params(params):
 
     Returns:
         `params` itself when its processing.gap_fill block reads (a missing
-        block reads as the code defaults); otherwise a copy whose block is the
-        code defaults (gap_fill.DEFAULT_MAX_ROUNDS rounds, rematch
-        gap_fill.DEFAULT_REMATCH), after a warning naming what did not read.
-        The rest of processing, the match defaults included, is kept.
+        block reads as the code defaults). Otherwise a copy in which each
+        setting that does not read takes its code default alone
+        (gap_fill.SETTINGS), after one warning naming each, and every setting
+        that reads keeps its value: a valid time limit of 0 or 30 stays 0 or
+        30. A block that is not a mapping takes every default. The rest of
+        processing, the match defaults included, is kept.
     """
     try:
         gap_fill.gap_fill_settings(params)
         return params
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError):  # silent-ok: each setting is read again on its own below, and the warning names it
+        pass
+    defaults = {key: default for key, default, _read in gap_fill.SETTINGS}
+    try:
+        values, errors = gap_fill.read_each_setting(params)
+    except TypeError as exc:
         logging.warning(f"processing.gap_fill in analysis_params.yaml does not read ({exc}); the gap fill uses "
                         f"its defaults of {gap_fill.DEFAULT_MAX_ROUNDS} rounds with the rematch "
-                        f"{'on' if gap_fill.DEFAULT_REMATCH else 'off'}")
-    base = params if isinstance(params, dict) else {}
-    processing = base.get("processing")
-    processing = dict(processing) if isinstance(processing, dict) else {}
-    processing[gap_fill.GAP_FILL_KEY] = {gap_fill.MAX_ROUNDS_KEY: gap_fill.DEFAULT_MAX_ROUNDS,
-                                         gap_fill.REMATCH_KEY: gap_fill.DEFAULT_REMATCH}
-    return {**base, "processing": processing}
+                        f"{'on' if gap_fill.DEFAULT_REMATCH else 'off'} and a round time limit of "
+                        f"{gap_fill.DEFAULT_ROUND_TIME_LIMIT_MINUTES} min")
+        return _with_gap_fill_block(params, defaults)
+    block = {key: values.get(key, defaults[key]) for key in defaults}
+    logging.warning("Some gap fill settings in analysis_params.yaml do not read, and each takes its default alone: "
+                    + ", ".join(f"{errors[key]} (default {defaults[key]!r})" for key in errors)
+                    + ". Every other gap fill setting keeps its value.")
+    return _with_gap_fill_block(params, block)
 
 
 def log_gap_fill_counts(transect_id, result, region_kept):
@@ -541,8 +707,13 @@ def log_gap_fill_counts(transect_id, result, region_kept):
                  f"gained, region {'kept' if region_kept else 'not kept'}")
 
 
+# process_transect's answer for a time point whose chunk a stopped gap fill round left worse:
+# failed like None, and its chunk is never saved (process_model takes it out of the project).
+CHUNK_LEFT_WORSE = object()
+
+
 def fill_alignment_gaps(transect_id, chunk):
-    """Run the gap fill on a freshly aligned chunk and log what it did; a failure never stops the run.
+    """Run the gap fill on a freshly aligned chunk and log what it did; only a partial put-back stops the time point.
 
     The registry row keeps the aligning stage meanwhile: the gap fill is
     part of the alignment.
@@ -553,28 +724,75 @@ def fill_alignment_gaps(transect_id, chunk):
 
     Returns:
         gap_fill.gap_fill_alignment's counts ({total, aligned_before, rounds,
-        aligned_after, gained}), the counts carried by a region that could not
+        aligned_after, gained, ended_by, unaligned, ...}; a round stopped at
+        its time limit is said once in the log and the heartbeat, and the
+        counts are recorded for the result file, see report_gap_fill), the
+        counts carried by a region that could not
         be put back, or None when the gap fill raised anything else. Every
-        failure is a warning naming the transect and the error, and the
+        such failure is a warning naming the transect and the error, and the
         alignment stays as the gap fill left it. A region that was not put
         back costs nothing here: process_transect resets the region itself
         right after.
+
+    Raises:
+        gap_fill.AlignmentRestoreError: when a stopped round left the
+            alignment worse and it could not be put back whole; logged as an
+            error and recorded first. The time point fails, and
+            process_model never saves its chunk (CHUNK_LEFT_WORSE).
     """
+    beat = _CURRENT_HEARTBEAT["beat"]
+    chunk_label = str(getattr(chunk, "label", "") or "chunk")
+
+    def on_round(number, aligned, total):
+        """Tell the heartbeat a gap fill round began, with the aligned count going in."""
+        if beat is not None:
+            beat.sub_step(f"Gap fill round {number} for {chunk_label}", number)
+            beat.cameras(aligned, total)
+
     try:
         result = gap_fill.gap_fill_alignment(chunk, gap_fill_params(PARAMS), log=logging.info,
-                                             progress=_progress_logger)
+                                             progress=_progress_logger, on_round=on_round)
+    except gap_fill.AlignmentRestoreError as exc:
+        logging.error(f"Gap fill for model {transect_id}: {exc}")
+        report_gap_fill(transect_id, exc.result)
+        raise
     except gap_fill.RegionRestoreError as exc:
         cause = exc.__cause__ if exc.__cause__ is not None else exc
         logging.warning(f"Gap fill for model {transect_id} could not put the region back ({type(cause).__name__}: "
                         f"{cause}); the run goes on with the alignment as it stands")
         log_gap_fill_counts(transect_id, exc.result, region_kept=False)
+        report_gap_fill(transect_id, exc.result)
         return exc.result
     except Exception as exc:
         logging.warning(f"Gap fill for model {transect_id} failed ({type(exc).__name__}: {exc}); the run goes on "
                         "with the alignment as it stands")
         return None
     log_gap_fill_counts(transect_id, result, region_kept=True)
+    if beat is not None:
+        beat.cameras(result["aligned_after"], result["total"])
+    report_gap_fill(transect_id, result)
     return result
+
+
+def report_gap_fill(transect_id, result):
+    """Say once that a round stopped at its time limit (log and heartbeat), and record the gap fill; never raises.
+
+    The record (time_point_result.record_gap_fill) is what the time point's
+    result file carries as build.gap_fill, whatever its outcome.
+    """
+    try:
+        if result.get("ended_by") == gap_fill.ENDED_TIME_LIMIT:
+            number, left = len(result["rounds"]), result.get("unaligned")
+            logging.warning(f"Gap fill for model {transect_id}: round {number} stopped at its time limit of "
+                            f"{result.get('limit_minutes')} min, {left} photos left unaligned; the build goes on "
+                            f"with the {result.get('aligned_after')} photos aligned")
+            beat = _CURRENT_HEARTBEAT["beat"]
+            if beat is not None:
+                beat.note(f"gap fill round {number} stopped at its time limit, {left} photos left unaligned")
+        time_point_result.record_gap_fill(DIRECTORIES["base"], transect_id, result, say=logging.warning)
+    except Exception as exc:
+        logging.warning(f"Gap fill for model {transect_id}: its report could not be made ({type(exc).__name__}: "
+                        f"{exc}); the build goes on")
 
 
 # --- registry write-back ----------------------------------------------------
@@ -866,11 +1084,11 @@ def check_temp_free_space(min_gb=None):
     except OSError as e:
         raise RuntimeError(f"Cannot stat TMPDIR={tmpdir}: {e}")
     free_gb = free_bytes / (1024 ** 3)
-    logging.info(f"Temp volume free space: {free_gb:.1f} GB at {tmpdir}")
+    logging.info(f"Temp volume free space: {free_gb:.1f} GiB at {tmpdir}")
     if free_gb < min_gb:
         raise RuntimeError(
-            f"Refusing to start: only {free_gb:.1f} GB free at {tmpdir}, "
-            f"need at least {min_gb} GB for Metashape intermediates. "
+            f"Refusing to start: only {free_gb:.1f} GiB free at {tmpdir}, "
+            f"need at least {min_gb} GiB for Metashape intermediates. "
             f"Free space or point TMPDIR at a larger volume "
             f"(export TMPDIR=/path/with/space before launching)."
         )
@@ -1051,6 +1269,31 @@ def assigned_card_buses(visible, run=None):
             card an entry names.
     """
     entries = [entry.strip() for entry in visible.split(",") if entry.strip()]
+    bus_of = {}
+    for index, uuid, bus in card_table(run):
+        bus_of[index] = bus_of[uuid] = bus
+    missing = [entry for entry in entries if entry not in bus_of]
+    if missing:
+        raise GpuAssignmentError(f"{CUDA_VISIBLE_DEVICES_ENV} names {', '.join(missing)}, "
+                                 f"which nvidia-smi does not list")
+    return [bus_of[entry] for entry in entries]
+
+
+def card_table(run=None):
+    """
+    Every card nvidia-smi lists, as (index, uuid, PCI bus number).
+
+    Args:
+        run: the command runner; None means subprocess.run, read when
+            called so a patched one is honoured. Tests pass a stand-in.
+
+    Returns:
+        list[tuple[str, str, int]]: the index and uuid as nvidia-smi prints
+            them, and the bus read as hex.
+
+    Raises:
+        GpuAssignmentError: nvidia-smi cannot be run or read.
+    """
     run = run if run is not None else subprocess.run
     try:
         done = run(list(CARD_BUS_QUERY), capture_output=True, text=True, timeout=CARD_BUS_TIMEOUT_S, check=False)
@@ -1058,21 +1301,58 @@ def assigned_card_buses(visible, run=None):
         raise GpuAssignmentError(f"nvidia-smi could not be asked for the cards' PCI bus ({e})") from e
     if done.returncode != 0:
         raise GpuAssignmentError(f"nvidia-smi exited {done.returncode} when asked for the cards' PCI bus")
-    bus_of = {}
+    table = []
     for line in (done.stdout or "").splitlines():
         fields = [field.strip() for field in line.split(",")]
         try:
             if len(fields) != CARD_BUS_FIELDS:
                 raise ValueError("not three fields")
-            bus_of[fields[0]] = bus_of[fields[1]] = pci_bus_number(fields[2])
+            table.append((fields[0], fields[1], pci_bus_number(fields[2])))
         except ValueError as e:
             raise GpuAssignmentError(f"nvidia-smi printed a card line that does not parse ({e}): "
                                      f"{line.strip()[:80]!r}") from e
-    missing = [entry for entry in entries if entry not in bus_of]
-    if missing:
-        raise GpuAssignmentError(f"{CUDA_VISIBLE_DEVICES_ENV} names {', '.join(missing)}, "
-                                 f"which nvidia-smi does not list")
-    return [bus_of[entry] for entry in entries]
+    return table
+
+
+def check_granted_cards(gpu_mask, gpu_devices, run=None):
+    """
+    Refuse before the build when Metashape would use a card this run was not granted (package V09).
+
+    The grant (CUDA_VISIBLE_DEVICES and the GPU claim of this process or an
+    ancestor) is read by the platform's confinement tool through card_check.
+
+    Args:
+        gpu_mask (int): the mask setup_gpu is about to give Metashape.
+        gpu_devices (list): Metashape.app.enumGPUDevices().
+        run: the command runner nvidia-smi is asked through (card_table).
+
+    Returns:
+        None. Logs the agreement, or a warning when there is no grant to
+        compare, it cannot be read, or the check itself raises anything; the
+        build then goes on as before.
+
+    Raises:
+        GpuAssignmentError: the cards disagree, with the sentence that says how.
+    """
+    def card_lines():
+        try:
+            return card_table(run)
+        except GpuAssignmentError as e:
+            raise card_check.CardListUnreadable(str(e)) from e
+
+    try:
+        verdict = card_check.before_build(gpu_mask, gpu_devices, card_lines, os.environ, os.getpid())
+        word, sentence = verdict["verdict"], str(verdict["sentence"])
+    except Exception as e:  # the card check is never the reason a build does not start, but for a known grant
+        logging.warning(f"GPU card check: the check itself failed ({type(e).__name__}: {e}); Step 1 builds on the "
+                        "cards Metashape is set to use.")
+        return
+    if word == card_check.DISAGREE:
+        raise GpuAssignmentError(sentence)
+    if word == card_check.AGREE:
+        logging.info(f"GPU card check: {sentence}")
+    else:
+        logging.warning(f"GPU card check: {sentence} Step 1 builds on the cards Metashape is set to use.")
 
 
 def metashape_gpu_mask(buses, devices):
@@ -1123,7 +1403,8 @@ def setup_gpu(gpu_devices=None, run=None):
 
     Raises:
         GpuAssignmentError: a pinned card is not one both nvidia-smi and
-            Metashape list; the mask is then left as it was.
+            Metashape list, or the mask would use a card this run was not
+            granted (check_granted_cards); the mask is then left as it was.
     """
     if not USE_GPU:
         logging.info("GPU processing disabled in config")
@@ -1143,6 +1424,7 @@ def setup_gpu(gpu_devices=None, run=None):
         # Each bit in the mask corresponds to a GPU: every one is enabled.
         gpu_mask = (1 << len(gpu_devices)) - 1
 
+    check_granted_cards(gpu_mask, gpu_devices, run)
     Metashape.app.gpu_mask = gpu_mask
 
     # Enable GPU for depth maps and mesh generation
@@ -1280,7 +1562,7 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
         # products_cfg.gradual_selection_mode. The pre-rename config token
         # is also accepted here (same branch), for back-compat with
         # existing analysis_params.yaml files.
-        registry_client.stage(transect_id, 1, "filtering")
+        _set_stage(transect_id, "filtering")
         gradual_selection_mode = products_cfg.get("gradual_selection_mode", "legacy")
         if gradual_selection_mode in ("capped", "noaa"):
             logging.info("Filtering points and optimizing cameras (capped iterative selection)")
@@ -1347,7 +1629,7 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
     if "depth_maps" in run:
         # Build depth maps
         logging.info(f"Building depth maps for model {transect_id}")
-        registry_client.stage(transect_id, 1, "depth_maps")
+        _set_stage(transect_id, "depth_maps")
         chunk.buildDepthMaps(
             downscale=METASHAPE_DEFAULTS["depth_downscale"],
             filter_mode=getattr(Metashape, METASHAPE_DEFAULTS["depth_filter_mode"]),
@@ -1362,7 +1644,7 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
     if "mesh" in run:
         # Build model
         logging.info(f"Building model for {transect_id}")
-        registry_client.stage(transect_id, 1, "mesh")
+        _set_stage(transect_id, "mesh")
         chunk.buildModel(
             source_data=Metashape.DepthMapsData,
             surface_type=getattr(Metashape, METASHAPE_DEFAULTS["surface_type"]),
@@ -1400,7 +1682,7 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
     if "scaling" in run:
         if products_cfg.get("scale_in_step1", True):
             logging.info(f"Scaling {transect_id} from coded targets")
-            registry_client.stage(transect_id, 1, "scaling")
+            _set_stage(transect_id, "scaling")
             try:
                 scale_status, scale_error, scale_bars = scale_utils.apply_scale(
                     Metashape, chunk, model_cfg, logging.info, removable=removable_marker)
@@ -1444,7 +1726,7 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
     if "dem" in run and products_cfg.get("build_dem", True):
         units_note = "" if scale_status == scale_utils.PASS else " (unscaled units)"
         logging.info("Building DEM from depth maps")
-        registry_client.stage(transect_id, 1, "dem")
+        _set_stage(transect_id, "dem")
         dem_kwargs = {
             "source_data": Metashape.DepthMapsData,
             "interpolation": Metashape.EnabledInterpolation,
@@ -1473,7 +1755,7 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
     # nothing downstream needs them. Removal attribute per probe_results.
     if "delete_depth_maps" in run and products_cfg.get("delete_depth_maps", True):
         logging.info(f"Deleting depth maps for model {transect_id}")
-        registry_client.stage(transect_id, 1, "delete_depth_maps")
+        _set_stage(transect_id, "delete_depth_maps")
         removed = False
         for attr in ("depth_maps_sets", "depth_maps"):
             assets = getattr(chunk, attr, None)
@@ -1498,7 +1780,7 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
         faces_full = chunk.model.statistics().faces
         decimation_factor = int(products_cfg.get("decimation_factor", 10))
         if decimation_factor > 1:
-            registry_client.stage(transect_id, 1, "decimating")
+            _set_stage(transect_id, "decimating")
             target_faces = max(1, faces_full // decimation_factor)
             logging.info(f"Decimating mesh {faces_full:,} to {target_faces:,} faces (factor {decimation_factor})")
             chunk.decimateModel(
@@ -1536,7 +1818,7 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
 
     # Texture sizing (flow item 10): computed pages at 8192 from mesh
     # area when scaled; fixed pages when the scale needs manual work.
-    registry_client.stage(transect_id, 1, "texturing")
+    _set_stage(transect_id, "texturing")
     try:
         area_m2 = float(chunk.model.area())
     except Exception as exc:
@@ -1662,9 +1944,11 @@ def process_transect(transect_id, chunk, doc, psx_path):
         psx_path (str): The path the document is saved to
 
     Returns:
-        dict: the run's facts (timings, scale, counts) on success, or None on
-        failure. The tracking row is written either way; "Step 1 complete"
-        stays False until the caller has verified the save on disk.
+        dict: the run's facts (timings, scale, counts) on success, None on
+        failure, or CHUNK_LEFT_WORSE when a stopped gap fill round left the
+        alignment worse and it could not be put back whole (the caller never
+        saves that chunk). The tracking row is written either way; "Step 1
+        complete" stays False until the caller has verified the save on disk.
     """
     try:
         start_time = datetime.datetime.now()
@@ -1702,7 +1986,7 @@ def process_transect(transect_id, chunk, doc, psx_path):
 
         # Match photos and align cameras
         logging.info(f"Matching photos for model {transect_id}")
-        registry_client.stage(transect_id, 1, "matching")
+        _set_stage(transect_id, "matching")
         chunk.matchPhotos(
             downscale=METASHAPE_DEFAULTS["downscale"],
             keypoint_limit=METASHAPE_DEFAULTS["keypoint_limit"],
@@ -1713,7 +1997,7 @@ def process_transect(transect_id, chunk, doc, psx_path):
             progress=_progress_logger(f"Matching photos for {transect_id}")
         )
         logging.info(f"Aligning cameras for model {transect_id}")
-        registry_client.stage(transect_id, 1, "aligning")
+        _set_stage(transect_id, "aligning")
         chunk.alignCameras(
             adaptive_fitting=METASHAPE_DEFAULTS["adaptive_fitting"],
             progress=_progress_logger(f"Aligning cameras for {transect_id}")
@@ -1752,10 +2036,105 @@ def process_transect(transect_id, chunk, doc, psx_path):
             "Notes": status_note(transect_id, error_msg),
         })
         registry_failure(transect_id, error_msg)
+        if isinstance(e, gap_fill.AlignmentRestoreError):
+            return CHUNK_LEFT_WORSE
         return None
 
 
-def process_model(transect_ids, psx_path):
+def _drop_chunk_left_worse(doc, chunk, transect_id):
+    """Take a chunk a stopped gap fill round left worse out of the open project, so no later save carries it.
+
+    The chunk was added in this run and never saved, so taking it out leaves
+    the project as its last save had it for this time point; the time point
+    is already marked failed. Reopening the project from its last save was
+    the other way, and it reloads every chunk of the document under the
+    references step 1 still holds, which no stand-in can prove.
+
+    Raises:
+        RuntimeError: when the chunk cannot be taken out; step 1 then stops
+            for this project without saving anything more.
+    """
+    try:
+        doc.remove([chunk])
+    except Exception as exc:
+        raise RuntimeError(f"The chunk of {transect_id}, left worse by a stopped gap fill round, could not be taken "
+                           f"out of the open project ({type(exc).__name__}: {exc}), so step 1 stops here without "
+                           "saving anything more") from exc
+    logging.error(f"The chunk of {transect_id} was left worse by a stopped gap fill round and was never saved: it is "
+                  "taken out of the open project, so no save carries it, and the project keeps its last saved state "
+                  "for this time point")
+
+
+def _save_built_chunk(doc, chunk, transect_id, facts, psx_path, results):
+    """Write the step 1 report of a built time point, save the project, and record the build once the reopened
+    project proves the chunk (results[transect_id] = facts), or record the failed proof."""
+    update_tracking(transect_id, {"PSX file": psx_path})
+
+    # Create the step 1 report for this timepoint
+    logging.info(f"Generating step 1 report for {transect_id}")
+    _set_stage(transect_id, "report")
+    try:
+        reports_dir = DIRECTORIES["reports"]
+        os.makedirs(reports_dir, exist_ok=True)
+
+        report_file_path = os.path.join(reports_dir, f"{transect_id}_step1.pdf")
+        chunk.exportReport(report_file_path, title=f"Model {transect_id} - Step 1 Report")
+
+        update_tracking(transect_id, {"Report file": report_file_path})
+        facts["report_file"] = report_file_path
+
+        logging.info(f"Report generated: {report_file_path}")
+        manifest.append_event(PROJECT_NAME, transect_id, "report", "created", report_file_path)
+    except Exception as e:
+        logging.error(f"Error generating report for {transect_id}: {str(e)}")
+
+    # Save the document after this chunk, then re-open it in a
+    # throwaway Document to confirm the chunk is there with model +
+    # texture before flipping "Step 1 complete" to True. Without
+    # this gate, a doc.save() that fails mid-write (e.g. parallel
+    # process, full disk, crash) leaves a tracking row that says
+    # "complete" but points at unusable bytes.
+    logging.info(f"Saving document to {psx_path} after processing {transect_id}")
+    _set_stage(transect_id, "saving")
+    Metashape.app.update()
+    doc.save(psx_path)
+
+    logging.info(f"Verifying saved chunk {transect_id} in {os.path.basename(psx_path)}")
+    _set_stage(transect_id, "verifying")
+    if verify_psx_chunk(psx_path, transect_id):
+        update_tracking(transect_id, {
+            "Status": "Step 1 complete",
+            "Step 1 complete": "True",
+        })
+        results[transect_id] = facts
+        logging.info(f"Step 1 verified for {transect_id} in {psx_path}")
+        _record_proven_build(transect_id, psx_path)
+        beat = _heartbeat_for(transect_id)
+        if beat is not None:
+            beat.checkpoint()
+        manifest.append_event(PROJECT_NAME, transect_id, "psx", "updated", psx_path,
+                              details="step1 complete, verified")
+    else:
+        error_time = now_stamp()
+        note = (
+            f"doc.save returned but reopen could not find chunk "
+            f"{transect_id} with model+texture in {psx_path}. "
+            f"Treat as needs-rerun."
+        )
+        update_tracking(transect_id, {
+            "Status": "Step 1 save verification failed",
+            "Step 1 complete": "False",
+            "Step 1 error time": error_time,
+            "Notes": status_note(transect_id, note),
+        })
+        registry_failure(transect_id, note)
+        logging.error(
+            f"Step 1 save verification FAILED for {transect_id} - "
+            f"row left as Step 1 complete=False"
+        )
+
+
+def process_model(transect_ids, psx_path, continuation=None):
     """
     Process timepoints into one psx and close it before returning.
 
@@ -1767,12 +2146,17 @@ def process_model(transect_ids, psx_path):
     Args:
         transect_ids (list): timepoint ids to process into this psx
         psx_path (str): where the psx lives before any range rename
+        continuation: a continuation.Continuation, or None; with one the
+            work goes to continue_model, which never quarantines, renames
+            or saves anything but a proven new chunk.
 
     Returns:
         tuple: (psx path after the rename, {transect_id: facts})
     """
     if not transect_ids:
         return psx_path, {}
+    if continuation is not None:
+        return continue_model(transect_ids, psx_path, continuation)
 
     os.makedirs(os.path.dirname(psx_path) or ".", exist_ok=True)
 
@@ -1878,67 +2262,11 @@ def process_model(transect_ids, psx_path):
 
         facts = process_transect(transect_id, chunk, doc, psx_path)
 
+        if facts is CHUNK_LEFT_WORSE:
+            _drop_chunk_left_worse(doc, chunk, transect_id)
+            continue
         if facts is not None:
-            update_tracking(transect_id, {"PSX file": psx_path})
-
-            # Create the step 1 report for this timepoint
-            logging.info(f"Generating step 1 report for {transect_id}")
-            registry_client.stage(transect_id, 1, "report")
-            try:
-                reports_dir = DIRECTORIES["reports"]
-                os.makedirs(reports_dir, exist_ok=True)
-
-                report_file_path = os.path.join(reports_dir, f"{transect_id}_step1.pdf")
-                chunk.exportReport(report_file_path, title=f"Model {transect_id} - Step 1 Report")
-
-                update_tracking(transect_id, {"Report file": report_file_path})
-                facts["report_file"] = report_file_path
-
-                logging.info(f"Report generated: {report_file_path}")
-                manifest.append_event(PROJECT_NAME, transect_id, "report", "created", report_file_path)
-            except Exception as e:
-                logging.error(f"Error generating report for {transect_id}: {str(e)}")
-
-            # Save the document after this chunk, then re-open it in a
-            # throwaway Document to confirm the chunk landed with model +
-            # texture before flipping "Step 1 complete" to True. Without
-            # this gate, a doc.save() that fails mid-write (e.g. parallel
-            # process, full disk, crash) leaves a tracking row that says
-            # "complete" but points at unusable bytes.
-            logging.info(f"Saving document to {psx_path} after processing {transect_id}")
-            registry_client.stage(transect_id, 1, "saving")
-            Metashape.app.update()
-            doc.save(psx_path)
-
-            logging.info(f"Verifying saved chunk {transect_id} in {os.path.basename(psx_path)}")
-            registry_client.stage(transect_id, 1, "verifying")
-            if verify_psx_chunk(psx_path, transect_id):
-                update_tracking(transect_id, {
-                    "Status": "Step 1 complete",
-                    "Step 1 complete": "True",
-                })
-                results[transect_id] = facts
-                logging.info(f"Step 1 verified for {transect_id} in {psx_path}")
-                manifest.append_event(PROJECT_NAME, transect_id, "psx", "updated", psx_path,
-                                      details="step1 complete, verified")
-            else:
-                error_time = now_stamp()
-                note = (
-                    f"doc.save returned but reopen could not find chunk "
-                    f"{transect_id} with model+texture in {psx_path}. "
-                    f"Treat as needs-rerun."
-                )
-                update_tracking(transect_id, {
-                    "Status": "Step 1 save verification failed",
-                    "Step 1 complete": "False",
-                    "Step 1 error time": error_time,
-                    "Notes": status_note(transect_id, note),
-                })
-                registry_failure(transect_id, note)
-                logging.error(
-                    f"Step 1 save verification FAILED for {transect_id} - "
-                    f"row left as Step 1 complete=False"
-                )
+            _save_built_chunk(doc, chunk, transect_id, facts, psx_path, results)
         else:
             # process_transect already marked the row (and the registry) as
             # failed; just save the doc so any partial chunk artifacts are
@@ -1997,28 +2325,144 @@ def process_model(transect_ids, psx_path):
 
         # Wall time for the timepoint, measured here so the atlas sees the
         # save, the verification and the rename, not the reconstruction alone.
-        finished = datetime.datetime.now()
-        for transect_id, facts in results.items():
-            facts["end_time"] = finished.strftime("%Y-%m-%d %H:%M:%S")
-            facts["seconds"] = round((finished - facts["started_at"]).total_seconds(), 1)
-            registry_success(transect_id, facts, final_psx_path)
+        _finish_registry(results, final_psx_path)
 
     except Exception as exc:
         logging.error(
             f"Step 1 finalization failed for {os.path.basename(psx_path)}: {exc}")
         traceback.print_exc()
-        for transect_id in results:
-            try:
-                registry_failure(
-                    transect_id,
-                    f"reconstruction completed and verified on disk, but step 1 "
-                    f"finalization (psx rename or registry write-back) failed: {exc}",
-                )
-            except Exception as note_exc:
-                logging.error(
-                    f"Could not record the finalization failure for {transect_id}: {note_exc}")
+        _fail_registry(results, exc)
 
     return final_psx_path, results
+
+
+def _open_continued(psx_path, cont):
+    """The continued project opened writable, never past another program's lock, with exactly its expected chunks.
+
+    Raises:
+        continuation.ContinuationRefused: when Metashape cannot open it (it
+            is never quarantined) or reads its chunks otherwise; nothing is
+            saved either way.
+    """
+    doc = Metashape.Document()
+    try:
+        doc.open(psx_path, read_only=False, ignore_lock=False)
+    except (RuntimeError, OSError) as exc:
+        raise continuation.ContinuationRefused(
+            f"The project {psx_path} could not be opened ({type(exc).__name__}: {exc}), so it is left exactly as it "
+            "is and nothing was built.") from exc
+    labels = [chunk.label for chunk in doc.chunks]
+    if labels != list(cont.expect):
+        raise continuation.ContinuationRefused(
+            f"Metashape reads the chunks of {psx_path} as {', '.join(labels) or 'none'}, not as "
+            f"{', '.join(cont.expect)}, so nothing was built or saved.")
+    return doc
+
+
+# What a way-back refusal right before the save leaves undone: the chunk was built in memory only.
+NOT_SAVED = "the built chunk was not saved and the project is left as its last save had it"
+
+
+def _check_hold(cont, transect_id):
+    """Refuse unless every registry row of the transect still carries this turn's hold, read right now.
+
+    Step 1 holds the folder's project lock here, and this runs right before
+    the project is opened, so a hold taken away since the launcher checked
+    it stops the build before Metashape touches the project.
+
+    Raises:
+        continuation.ContinuationRefused: one sentence; nothing is opened.
+    """
+    try:
+        rows, facts = registry_client.all_rows(), registry_client.all_fact_sections_by_id()
+    except Exception as exc:  # silent-ok: the refusal names the error; a hold that cannot be read is not proven
+        # Built apart: an expression inside an f-string's braces stays on one line for Metashape's Python 3.9.
+        hold = cont.hold_id or "of this turn"
+        raise continuation.ContinuationRefused(
+            f"The registry could not be read ({type(exc).__name__}: {exc}), so the hold {hold} on the rows of "
+            f"{transect_id}'s transect cannot be proven and nothing was built.") from exc
+    sentence = continuation.transect_hold_refusal(cont, rows, facts)
+    if sentence:
+        raise continuation.ContinuationRefused(sentence)
+    logging.info(f"Every row of {transect_id}'s transect still carries the hold {cont.hold_id}")
+
+
+def continue_model(transect_ids, psx_path, cont):
+    """Add the one missing time point of a continuation to its project as a new chunk.
+
+    Right before the project is opened, every row of the transect must
+    still carry cont.hold_id (_check_hold). The project is opened writable
+    and never past another program's lock; a project Metashape cannot open
+    is refused, never quarantined. Its chunks must read exactly as
+    cont.expect. The new chunk is saved only once it is built and only when
+    the driver's saved copies of the files a save rewrites are there and
+    equal the before record (continuation.way_back_refusal), since
+    Metashape's save is in place and not atomic; the project is then proven
+    by reopening it. A failed build is never saved, so the project keeps
+    its last save. No chunk is removed or replaced, the project is never
+    renamed, and the last save is the one after the proven build.
+
+    Returns:
+        (psx_path, {transect_id: facts}) for a proven build, (psx_path, {})
+        for a failed one.
+
+    Raises:
+        continuation.ContinuationRefused: one sentence, before anything is
+            saved.
+    """
+    if list(transect_ids) != list(cont.new_ids) or os.path.normpath(psx_path) != os.path.normpath(cont.psx):
+        raise continuation.ContinuationRefused(
+            f"Step 1 was asked to build {', '.join(transect_ids)} into {psx_path}, but the continuation names "
+            f"{', '.join(cont.new_ids)} in {cont.psx}, so nothing was built.")
+    transect_id = transect_ids[0]
+    checkpoint_pause(f"before model {transect_id} in {os.path.basename(psx_path)}")
+    if get_transect_status(transect_id).get("Step 1 complete", "False") == "True":
+        raise continuation.ContinuationRefused(f"status.csv already reads {transect_id} as built, so nothing was "
+                                               "built.")
+    _check_hold(cont, transect_id)
+    doc = _open_continued(psx_path, cont)
+    logging.info(f"Opened {psx_path} to add {transect_id} after its {len(cont.expect)} built chunk(s)")
+    results, refusal = {}, ""
+    chunk = doc.addChunk()
+    facts = process_transect(transect_id, chunk, doc, psx_path)
+    if facts is CHUNK_LEFT_WORSE:
+        _drop_chunk_left_worse(doc, chunk, transect_id)
+    elif facts is None:
+        logging.error(f"{transect_id} was not built, and the project {psx_path} is not saved, so its built chunks "
+                      "stay exactly as its last save had them")
+    else:
+        refusal = continuation.way_back_refusal(cont, NOT_SAVED)
+        if refusal:
+            logging.error(refusal)
+        else:
+            logging.info(f"The way back is there: the saved copies of {psx_path} in "
+                         f"{os.path.dirname(cont.manifest)}/{continuation.SAVED_FOLDER} equal the before record")
+            _save_built_chunk(doc, chunk, transect_id, facts, psx_path, results)
+    chunk = None
+    doc = None
+    gc.collect()
+    if refusal:
+        registry_failure(transect_id, refusal)
+        raise continuation.ContinuationRefused(refusal)
+    if results:
+        try:
+            _finish_registry(results, psx_path)
+        except Exception as exc:  # silent-ok: recorded against the time point; the build is already proven on disk
+            logging.error(f"Step 1 finalization failed for {os.path.basename(psx_path)}: {exc}")
+            traceback.print_exc()
+            _fail_registry(results, exc)
+    return psx_path, results
+
+
+def _build(transect_ids, psx_path, continuation=None):
+    """process_model, then the heartbeats' final writes and the timer's stop, whether it returned or raised."""
+    try:
+        if continuation is None:
+            # An ordinary build calls process_model exactly as before the continuation existed.
+            return process_model(transect_ids, psx_path)
+        return process_model(transect_ids, psx_path, continuation=continuation)
+    finally:
+        _close_heartbeats()
 
 
 def preferred_psx(site, transect, readable_id=None):
@@ -2122,6 +2566,45 @@ def print_manual_gate(processed):
     print()
 
 
+def _refuse_continuation(sentence):
+    """Say why the continuation is refused, in the log and on the console, and exit; nothing was saved."""
+    logging.error(f"Step 1 refused the continuation: {sentence}")
+    print(f"ERROR: step 1 refused the continuation: {sentence}")
+    sys.exit(CONTINUATION_REFUSED_EXIT)
+
+
+def _saved_chunk_count(psx_path):
+    """How many chunks the saved project holds, read from its files without Metashape."""
+    return len(time_point_result.psx_chunk_labels(psx_path))
+
+
+def _continuation_or_exit():
+    """The continuation the launcher handed over (continuation.ENV_NAME), None without one; a value that cannot
+    be read refuses."""
+    try:
+        return continuation.from_env()
+    except ValueError as exc:
+        _refuse_continuation(f"the continuation could not be read ({exc}).")
+
+
+def _check_continuation_or_exit(cont, tcrmp, unprocessed):
+    """Refuse the continuation unless step 1 would build exactly its one time point into a project that still
+    reads as the launcher checked it (continuation.check_project, this process holding the folder's lock)."""
+    if not tcrmp:
+        _refuse_continuation("a continuation runs only in registry mode (processing.tcrmp), so nothing was built.")
+    if list(unprocessed) != list(cont.new_ids):
+        _refuse_continuation(f"status.csv reads {', '.join(unprocessed) or 'nothing'} as not built, but the "
+                             f"continuation adds only {', '.join(cont.new_ids)}, so nothing was built.")
+    try:
+        continuation.check_project(cont, cap=MAX_CHUNKS_PER_PSX, frames_dir=DIRECTORIES["frames"],
+                                   processing_lock=False)
+    except continuation.ContinuationRefused as exc:
+        _refuse_continuation(str(exc))
+    except (OSError, ValueError) as exc:
+        _refuse_continuation(f"the check of the project could not finish ({type(exc).__name__}: {exc}), so "
+                             "nothing was built.")
+
+
 def main():
     """Reconstruct every pending timepoint in this processing folder."""
     # Preflight: confirm temp volume has room for Metashape intermediates,
@@ -2142,6 +2625,7 @@ def main():
 
     tcrmp = bool(PARAMS.get("processing", {}).get("tcrmp", False))
     registry_client.configure(PARAMS)
+    cont = _continuation_or_exit()
 
     transect_dirs = frame_model_dirs()
     if not transect_dirs:
@@ -2156,6 +2640,8 @@ def main():
         if status.get("Step 1 complete", "False") != "True":
             unprocessed_transects.append(transect_id)
 
+    if cont is not None:
+        _check_continuation_or_exit(cont, tcrmp, unprocessed_transects)
     if not unprocessed_transects:
         logging.info("All models have already been processed")
         return
@@ -2179,17 +2665,25 @@ def main():
             except ValueError as e:
                 logging.error(f"Skipping {transect_id}: {e}")
                 continue
-            psx_path, is_new = current_psx(
-                project_dir, parts["site"], parts["transect"], parts["year"],
-                MAX_CHUNKS_PER_PSX, count_chunks_in_psx,
-                preferred=preferred_psx(parts["site"], parts["transect"], transect_id),
-                label=transect_id,
-            )
-            logging.info(
-                f"{transect_id}: {'starting' if is_new else 'appending to'} "
-                f"{os.path.basename(psx_path)}"
-            )
-            final_psx_path, results = process_model([transect_id], psx_path)
+            try:
+                if cont is not None:
+                    psx_path, is_new = current_psx(project_dir, parts["site"], parts["transect"], parts["year"],
+                                                   MAX_CHUNKS_PER_PSX, _saved_chunk_count,
+                                                   continuation_psx=cont.psx)
+                else:
+                    psx_path, is_new = current_psx(
+                        project_dir, parts["site"], parts["transect"], parts["year"],
+                        MAX_CHUNKS_PER_PSX, count_chunks_in_psx,
+                        preferred=preferred_psx(parts["site"], parts["transect"], transect_id),
+                        label=transect_id,
+                    )
+                logging.info(
+                    f"{transect_id}: {'starting' if is_new else 'appending to'} "
+                    f"{os.path.basename(psx_path)}"
+                )
+                final_psx_path, results = _build([transect_id], psx_path, continuation=cont)
+            except continuation.ContinuationRefused as exc:
+                _refuse_continuation(str(exc))
             for done_id, facts in results.items():
                 processed.append((done_id, final_psx_path, facts))
     else:
@@ -2197,7 +2691,7 @@ def main():
         for psx_path, batch in non_tcrmp_batches(unprocessed_transects, timestamp):
             checkpoint_pause(f"before {os.path.basename(psx_path)}")
             logging.info(f"Starting {os.path.basename(psx_path)} with {len(batch)} model(s)")
-            final_psx_path, results = process_model(batch, psx_path)
+            final_psx_path, results = _build(batch, psx_path)
             for done_id, facts in results.items():
                 processed.append((done_id, final_psx_path, facts))
 
@@ -2206,7 +2700,8 @@ def main():
     # the CSV and the PSX files on disk (the 2026-05 FLC T6 mode).
     logging.info("Running Step 1 completeness sweep against tracking CSV...")
     sweep_failures = []
-    for transect_id in transect_dirs:
+    # A continuation proves only the time point it added: the built ones were proven against their before record.
+    for transect_id in (list(cont.new_ids) if cont is not None else transect_dirs):
         status = get_transect_status(transect_id)
         if status.get("Step 1 complete", "False") != "True":
             continue

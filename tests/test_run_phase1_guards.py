@@ -54,6 +54,45 @@ def _args(**kw):
     return argparse.Namespace(**base)
 
 
+class DiskFloorUnitTests(unittest.TestCase):
+    """The floor is counted in binary units (1024 cubed bytes), so every sentence and page says GiB."""
+
+    def test_the_floor_is_counted_in_gib_and_said_in_gib(self):
+        project = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(project), True)
+        shutil.copy(TEMPLATE_PARAMS, str(project / "analysis_params.yaml"))
+        just_under = 200 * 1024 ** 3 - 1
+        with mock.patch.object(run_phase1.os, "statvfs",
+                               return_value=os.statvfs_result((4096, 1, 0, 0, just_under, 0, 0, 0, 0, 255))):
+            message = run_phase1.check_free_disk(project)
+        self.assertIn("200.0 GiB free, at least 200 GiB required", message)
+        self.assertNotIn(" GB ", message)
+
+    def test_the_readme_module_file_and_template_say_gib(self):
+        readme = (Path(TEMPLATE_PARAMS).parent / "README.md").read_text(encoding="utf-8")
+        self.assertIn("minimum free GiB on the working volume", readme)
+        self.assertIn("(default 200 GiB, 0 disables", readme)
+        self.assertNotIn("200 GB is sized", readme)
+        module = (Path(TEMPLATE_PARAMS).parent / "module.yaml").read_text(encoding="utf-8")
+        self.assertIn("how many GiB are free", module)
+        template = Path(TEMPLATE_PARAMS).read_text(encoding="utf-8")
+        self.assertIn("fewer GiB free than this", template)
+
+    def test_step1_says_gib_for_the_temporary_folder(self):
+        from test_progress_logging import MINIMAL_PARAMS, load_module
+        project = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(project), True)
+        (project / "analysis_params.yaml").write_text(MINIMAL_PARAMS)
+        with contextlib.redirect_stdout(io.StringIO()):
+            step1 = load_module("step1", str(project))
+        usage = mock.Mock(free=10 * 1024 ** 3)
+        with mock.patch.object(step1.shutil, "disk_usage", return_value=usage):
+            with self.assertRaises(RuntimeError) as caught:
+                step1.check_temp_free_space(min_gb=50)
+        self.assertIn("only 10.0 GiB free", str(caught.exception))
+        self.assertIn("at least 50 GiB", str(caught.exception))
+
+
 class DiskCheckUnitTests(unittest.TestCase):
     """check_free_disk / read_min_free_disk_gb with a mocked statvfs."""
 
@@ -73,8 +112,8 @@ class DiskCheckUnitTests(unittest.TestCase):
                                return_value=_statvfs_result(199)):
             message = run_phase1.check_free_disk(bare)
         self.assertIsNotNone(message)
-        self.assertIn("199.0 GB free", message)
-        self.assertIn("at least 200 GB required", message)
+        self.assertIn("199.0 GiB free", message)
+        self.assertIn("at least 200 GiB required", message)
 
     def test_passes_when_enough_space(self):
         with mock.patch.object(run_phase1.os, "statvfs",
@@ -88,8 +127,8 @@ class DiskCheckUnitTests(unittest.TestCase):
             message = run_phase1.check_free_disk(self.project_dir)
         self.assertEqual(
             message,
-            f"not enough free disk space for {self.project_dir}: 50.0 GB "
-            "free, at least 200 GB required (processing.min_free_disk_gb)",
+            f"not enough free disk space for {self.project_dir}: 50.0 GiB "
+            "free, at least 200 GiB required (processing.min_free_disk_gb)",
         )
 
     def test_unreachable_folder_returns_a_message_instead_of_raising(self):
@@ -115,7 +154,7 @@ class DiskCheckUnitTests(unittest.TestCase):
         with mock.patch.object(run_phase1.os, "statvfs",
                                return_value=_statvfs_result(300)):
             message = run_phase1.check_free_disk(self.project_dir)
-        self.assertIn("at least 400 GB required", message)
+        self.assertIn("at least 400 GiB required", message)
         with mock.patch.object(run_phase1.os, "statvfs",
                                return_value=_statvfs_result(450)):
             self.assertIsNone(run_phase1.check_free_disk(self.project_dir))
@@ -355,7 +394,7 @@ class DiskFailsafeLoopTests(_TcrmpLoopHarness):
             row = registry_client.row(rid)
             self.assertEqual(row["stage"], "failed", rid)
             self.assertIn("not enough free disk space for", row["notes"])
-            self.assertIn("50.0 GB free", row["notes"])
+            self.assertIn("50.0 GiB free", row["notes"])
             self.assertEqual(row["step1_status"], "failed")
             self.assertIn("processing.min_free_disk_gb", row["notes"])
 

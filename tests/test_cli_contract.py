@@ -10,13 +10,18 @@ src/run_phase1.py and checks, without starting a run or opening Metashape:
   `input()` and `getpass()` patched to fail, so a launch from the VICARIUS
   form can never stop at a prompt;
 * a bad run id and a missing parameter file are refused (exit 2) with a
-  message that names the flag.
+  message that names the flag;
+* every flag of the parser's continuation group is declared in the flag
+  map as a hidden blank text parameter with no analysis_path, so the
+  ordinary form never sends one, and a continuation from a launch the
+  driver did not start is refused (exit 2).
 
 `main()` is never called. Run it as a script or through pytest.
 """
 import argparse
 import contextlib
 import io
+import os
 import sys
 import tempfile
 import unittest
@@ -56,6 +61,32 @@ def flag_map_flags(contract: dict) -> list:
 def _must_not_prompt(*_args, **_kwargs):
     """Stand-in for input() and getpass(): any call is a prompt a UI launch cannot answer."""
     raise AssertionError("the command line asked for input at a prompt")
+
+
+CONTINUATION_VALUES = {
+    "--continue-project": "/nonexistent/BTY_T2_3D/BTY_T2_2023_2025.psx",
+    "--expect-chunks": "BTY_T2_2023ann,BTY_T2_2024ann,BTY_T2_2025_pbl",
+    "--before-manifest": "/nonexistent/BTY_T2/record/continuation_20261231-090000/before_manifest.json",
+    "--hold-id": "batch_20261231-090000/turn001",
+}
+STARTED_BY_ENV = "VOYAGER1_STARTED_BY"
+RUN_ID_ENV = "VOYAGER1_RUN_ID"
+
+
+def continuation_actions(parser: argparse.ArgumentParser) -> list:
+    """The argparse actions of the parser's continuation group (run_phase1.CONTINUATION_GROUP)."""
+    groups = [g for g in parser._action_groups if g.title == run_phase1.CONTINUATION_GROUP]
+    if len(groups) != 1:
+        raise AssertionError(f"the parser has {len(groups)} groups titled {run_phase1.CONTINUATION_GROUP!r}")
+    return list(groups[0]._group_actions)
+
+
+def continuation_argv() -> list:
+    """A continuation's command line as the driver's turn sends it."""
+    argv = ["--tcrmp", "--yes", "--purpose", "contract test", "--ids", "BTY_T2_2024_pbl"]
+    for flag, value in CONTINUATION_VALUES.items():
+        argv += [flag, value]
+    return argv
 
 
 def option_table(parser: argparse.ArgumentParser) -> dict:
@@ -124,9 +155,13 @@ class CliContractTest(unittest.TestCase):
     def test_all_flags_together_parse_without_a_prompt(self):
         options = option_table(run_phase1.build_parser())
         argv = []
+        continuing = {opt for action in continuation_actions(run_phase1.build_parser())
+                      for opt in action.option_strings}
         for flag in flag_map_flags(self.contract):
             if flag == "--no-tcrmp":
                 continue  # the opposite of --tcrmp; the two never travel together
+            if flag in continuing:
+                continue  # a continuation never travels with --force or --own-project-per-job
             if options[flag].nargs == 0:
                 argv.append(flag)
             else:
@@ -172,6 +207,47 @@ class CliContractTest(unittest.TestCase):
             _, code, err = run_parse(["--params-file", str(path)])
             self.assertEqual(code, EXIT_USAGE, f"{path.name} was accepted")
             self.assertIn("--params-file", err)
+
+    def test_every_continuation_flag_of_the_parser_is_declared_in_the_flag_map(self):
+        flag_map = self.contract["cli"]["flag_map"]
+        params = {p["name"]: p for p in self.contract["parameters"]}
+        actions = continuation_actions(run_phase1.build_parser())
+        self.assertEqual(sorted(o for a in actions for o in a.option_strings), sorted(CONTINUATION_VALUES))
+        for action in actions:
+            (flag,) = action.option_strings
+            self.assertEqual(flag_map.get(f"{action.dest}_flag"), flag, f"{flag} is not declared as {action.dest}_flag")
+            self.assertIn(action.dest, params, f"{flag} has no parameter {action.dest} for the runner to send")
+            self.assertEqual(params[action.dest]["type"], "string")
+
+    def test_no_continuation_parameter_is_offered_or_sent_by_the_form(self):
+        params = {p["name"]: p for p in self.contract["parameters"]}
+        for action in continuation_actions(run_phase1.build_parser()):
+            param = params[action.dest]
+            # The desktop's runner sends a text flag only when its value is not blank, and a --param pair
+            # only for a parameter that carries an analysis_path.
+            self.assertTrue(param.get("hidden"), f"{action.dest} is not hidden")
+            self.assertEqual(param.get("default"), "", f"{action.dest} is not blank by default")
+            self.assertNotIn("analysis_path", param)
+            self.assertTrue(" ".join(param["description"].split()).startswith("Leave this blank; the driver"),
+                            param["description"])
+
+    def test_a_continuation_the_driver_did_not_start_is_refused(self):
+        for environ in ({}, {STARTED_BY_ENV: "desktop"}, {RUN_ID_ENV: "TCRMP_3sep26_LO_MRS3_23ann-25pbl"}):
+            with self.subTest(environ=environ), mock.patch.dict("os.environ", environ, clear=False):
+                for name in (STARTED_BY_ENV, RUN_ID_ENV):
+                    if name not in environ:
+                        os.environ.pop(name, None)
+                args, code, err = run_parse(continuation_argv())
+                self.assertEqual(code, EXIT_USAGE, err)
+                self.assertIn("--continue-project is sent only by the driver", err)
+                self.assertIn("not started by the driver", err)
+
+    def test_a_continuation_the_driver_started_parses(self):
+        with mock.patch.dict("os.environ", {STARTED_BY_ENV: "driver"}):
+            args, code, err = run_parse(continuation_argv())
+        self.assertEqual(code, 0, err)
+        self.assertEqual(args.continuation.hold_id, CONTINUATION_VALUES["--hold-id"])
+        self.assertEqual(args.continuation.psx, CONTINUATION_VALUES["--continue-project"])
 
     def test_prompt_guard_really_fails(self):
         with mock.patch("builtins.input", _must_not_prompt):
