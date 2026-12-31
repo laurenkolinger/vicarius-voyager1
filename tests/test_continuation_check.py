@@ -56,7 +56,7 @@ HOLD = "batch_20261231-090000/turn001"
 OTHER_HOLD = "batch_20261231-080000/turn002"
 COPY = "C20261229-203909-1"
 STAMP_FOLDER = "continuation_20261231-090000"
-SERVER_FORM = "nas.example:/volume1/TCRMP_3D_working/BTY_T2/BTY_T2_3D"
+SERVER_FORM = "nas.example:/volume1/models3d/BTY_T2/BTY_T2_3D"
 PARAMS_TEXT = "processing:\n  tcrmp: true\n  max_chunks_per_psx: 4\n"
 PSX_TEXT = ('<?xml version="1.0" encoding="UTF-8"?>\n'
             '<document version="1.2.0" path="{projectname}.files/project.zip"/>\n')
