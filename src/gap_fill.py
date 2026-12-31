@@ -228,7 +228,7 @@ def _restore_region(chunk, values: tuple, say, label: str, result: dict) -> None
         raise RegionRestoreError(message, result) from exc
 
 
-def gap_fill_alignment(chunk, cfg, log=None, progress=None) -> dict:
+def gap_fill_alignment(chunk, cfg, log=None, progress=None, on_round=None) -> dict:
     """Align the chunk's unaligned cameras again, round after round, until a round adds none.
 
     Each round resets the unaligned cameras' alignment, re-matches them
@@ -247,6 +247,8 @@ def gap_fill_alignment(chunk, cfg, log=None, progress=None) -> dict:
         cfg: the analysis parameters (gap_fill_settings and the match defaults).
         log: a callable taking one line; None logs at INFO.
         progress: a factory (label) -> Metashape progress callback, or None.
+        on_round: a callable (round number, aligned, total) told as each
+            round begins, or None; step 1 hands it to the heartbeat.
 
     Returns:
         {"total", "aligned_before", "rounds": [{"aligned_after"}],
@@ -274,9 +276,16 @@ def gap_fill_alignment(chunk, cfg, log=None, progress=None) -> dict:
     if not unaligned:
         say(f"Gap fill for {label}: every enabled camera is aligned ({before} of {total}); nothing to do")
         return result
+    # Said before the first round, not only in the summary after the last:
+    # on 2026-12-28 BTY_T1_2023ann spent 8 hours inside round 1 and the
+    # going-in count reached no log, because the summary is written at the end.
+    say(f"Gap fill for {label}: {before} of {total} aligned going in, {len(unaligned)} unaligned, "
+        f"up to {settings['max_rounds']} round(s)")
     current = before
     region_values = _region_values(chunk)
     for number in range(1, settings["max_rounds"] + 1):
+        if on_round is not None:
+            on_round(number, current, total)
         for camera in unaligned:
             camera.transform = None
         if settings["rematch"] and number == 1:

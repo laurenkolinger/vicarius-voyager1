@@ -60,6 +60,7 @@ import selection_utils
 import rebuild_stages
 import manifest
 import gap_fill
+import heartbeat
 
 # Minimum free space on the temp volume (TMPDIR or /tmp) before we start.
 # Metashape spills depth_maps_pyramids here; running out mid-build is the
@@ -465,6 +466,33 @@ def now_stamp():
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+# The heartbeat of each time point this process builds, and the one whose stage was set last:
+# progress callbacks report to that one.
+_HEARTBEATS = {}
+_CURRENT_HEARTBEAT = {"beat": None}
+
+
+def _heartbeat_for(transect_id):
+    """The heartbeat of a time point, made on first use; None, with a warning, when it cannot be made."""
+    if transect_id not in _HEARTBEATS:
+        try:
+            path = heartbeat.heartbeat_path(DIRECTORIES["console"], transect_id)
+            _HEARTBEATS[transect_id] = heartbeat.Heartbeat(path, transect_id)
+        except (ValueError, KeyError) as exc:
+            logging.warning(f"No heartbeat file for {transect_id} ({exc}); the build goes on without one.")
+            _HEARTBEATS[transect_id] = None
+    return _HEARTBEATS[transect_id]
+
+
+def _set_stage(transect_id, stage):
+    """Give the registry row its stage word, and the time point's heartbeat the same phase."""
+    registry_client.stage(transect_id, 1, stage)
+    beat = _heartbeat_for(transect_id)
+    _CURRENT_HEARTBEAT["beat"] = beat
+    if beat is not None:
+        beat.phase(stage)
+
+
 def _progress_logger(label, min_interval_s=30):
     """A throttled progress callback for Metashape's long build calls.
 
@@ -479,9 +507,12 @@ def _progress_logger(label, min_interval_s=30):
     worst case a progress line is lost, never the reconstruction.
     """
     state = {"last": None, "logged_done": False}
+    beat = _CURRENT_HEARTBEAT["beat"]
 
     def callback(pct):
         try:
+            if beat is not None:
+                beat.progress(label, pct)
             if pct >= 100:
                 if state["logged_done"]:
                     return
@@ -560,9 +591,17 @@ def fill_alignment_gaps(transect_id, chunk):
         back costs nothing here: process_transect resets the region itself
         right after.
     """
+    beat = _CURRENT_HEARTBEAT["beat"]
+    chunk_label = str(getattr(chunk, "label", "") or "chunk")
+
+    def on_round(number, aligned, total):
+        if beat is not None:
+            beat.sub_step(f"Gap fill round {number} for {chunk_label}", number)
+            beat.cameras(aligned, total)
+
     try:
         result = gap_fill.gap_fill_alignment(chunk, gap_fill_params(PARAMS), log=logging.info,
-                                             progress=_progress_logger)
+                                             progress=_progress_logger, on_round=on_round)
     except gap_fill.RegionRestoreError as exc:
         cause = exc.__cause__ if exc.__cause__ is not None else exc
         logging.warning(f"Gap fill for model {transect_id} could not put the region back ({type(cause).__name__}: "
@@ -574,6 +613,8 @@ def fill_alignment_gaps(transect_id, chunk):
                         "with the alignment as it stands")
         return None
     log_gap_fill_counts(transect_id, result, region_kept=True)
+    if beat is not None:
+        beat.cameras(result["aligned_after"], result["total"])
     return result
 
 
@@ -1280,7 +1321,7 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
         # products_cfg.gradual_selection_mode. The pre-rename config token
         # is also accepted here (same branch), for back-compat with
         # existing analysis_params.yaml files.
-        registry_client.stage(transect_id, 1, "filtering")
+        _set_stage(transect_id, "filtering")
         gradual_selection_mode = products_cfg.get("gradual_selection_mode", "legacy")
         if gradual_selection_mode in ("capped", "noaa"):
             logging.info("Filtering points and optimizing cameras (capped iterative selection)")
@@ -1347,7 +1388,7 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
     if "depth_maps" in run:
         # Build depth maps
         logging.info(f"Building depth maps for model {transect_id}")
-        registry_client.stage(transect_id, 1, "depth_maps")
+        _set_stage(transect_id, "depth_maps")
         chunk.buildDepthMaps(
             downscale=METASHAPE_DEFAULTS["depth_downscale"],
             filter_mode=getattr(Metashape, METASHAPE_DEFAULTS["depth_filter_mode"]),
@@ -1362,7 +1403,7 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
     if "mesh" in run:
         # Build model
         logging.info(f"Building model for {transect_id}")
-        registry_client.stage(transect_id, 1, "mesh")
+        _set_stage(transect_id, "mesh")
         chunk.buildModel(
             source_data=Metashape.DepthMapsData,
             surface_type=getattr(Metashape, METASHAPE_DEFAULTS["surface_type"]),
@@ -1400,7 +1441,7 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
     if "scaling" in run:
         if products_cfg.get("scale_in_step1", True):
             logging.info(f"Scaling {transect_id} from coded targets")
-            registry_client.stage(transect_id, 1, "scaling")
+            _set_stage(transect_id, "scaling")
             try:
                 scale_status, scale_error, scale_bars = scale_utils.apply_scale(
                     Metashape, chunk, model_cfg, logging.info, removable=removable_marker)
@@ -1444,7 +1485,7 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
     if "dem" in run and products_cfg.get("build_dem", True):
         units_note = "" if scale_status == scale_utils.PASS else " (unscaled units)"
         logging.info("Building DEM from depth maps")
-        registry_client.stage(transect_id, 1, "dem")
+        _set_stage(transect_id, "dem")
         dem_kwargs = {
             "source_data": Metashape.DepthMapsData,
             "interpolation": Metashape.EnabledInterpolation,
@@ -1473,7 +1514,7 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
     # nothing downstream needs them. Removal attribute per probe_results.
     if "delete_depth_maps" in run and products_cfg.get("delete_depth_maps", True):
         logging.info(f"Deleting depth maps for model {transect_id}")
-        registry_client.stage(transect_id, 1, "delete_depth_maps")
+        _set_stage(transect_id, "delete_depth_maps")
         removed = False
         for attr in ("depth_maps_sets", "depth_maps"):
             assets = getattr(chunk, attr, None)
@@ -1498,7 +1539,7 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
         faces_full = chunk.model.statistics().faces
         decimation_factor = int(products_cfg.get("decimation_factor", 10))
         if decimation_factor > 1:
-            registry_client.stage(transect_id, 1, "decimating")
+            _set_stage(transect_id, "decimating")
             target_faces = max(1, faces_full // decimation_factor)
             logging.info(f"Decimating mesh {faces_full:,} to {target_faces:,} faces (factor {decimation_factor})")
             chunk.decimateModel(
@@ -1536,7 +1577,7 @@ def run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products
 
     # Texture sizing (flow item 10): computed pages at 8192 from mesh
     # area when scaled; fixed pages when the scale needs manual work.
-    registry_client.stage(transect_id, 1, "texturing")
+    _set_stage(transect_id, "texturing")
     try:
         area_m2 = float(chunk.model.area())
     except Exception as exc:
@@ -1702,7 +1743,7 @@ def process_transect(transect_id, chunk, doc, psx_path):
 
         # Match photos and align cameras
         logging.info(f"Matching photos for model {transect_id}")
-        registry_client.stage(transect_id, 1, "matching")
+        _set_stage(transect_id, "matching")
         chunk.matchPhotos(
             downscale=METASHAPE_DEFAULTS["downscale"],
             keypoint_limit=METASHAPE_DEFAULTS["keypoint_limit"],
@@ -1713,7 +1754,7 @@ def process_transect(transect_id, chunk, doc, psx_path):
             progress=_progress_logger(f"Matching photos for {transect_id}")
         )
         logging.info(f"Aligning cameras for model {transect_id}")
-        registry_client.stage(transect_id, 1, "aligning")
+        _set_stage(transect_id, "aligning")
         chunk.alignCameras(
             adaptive_fitting=METASHAPE_DEFAULTS["adaptive_fitting"],
             progress=_progress_logger(f"Aligning cameras for {transect_id}")
@@ -1883,7 +1924,7 @@ def process_model(transect_ids, psx_path):
 
             # Create the step 1 report for this timepoint
             logging.info(f"Generating step 1 report for {transect_id}")
-            registry_client.stage(transect_id, 1, "report")
+            _set_stage(transect_id, "report")
             try:
                 reports_dir = DIRECTORIES["reports"]
                 os.makedirs(reports_dir, exist_ok=True)
@@ -1906,12 +1947,12 @@ def process_model(transect_ids, psx_path):
             # process, full disk, crash) leaves a tracking row that says
             # "complete" but points at unusable bytes.
             logging.info(f"Saving document to {psx_path} after processing {transect_id}")
-            registry_client.stage(transect_id, 1, "saving")
+            _set_stage(transect_id, "saving")
             Metashape.app.update()
             doc.save(psx_path)
 
             logging.info(f"Verifying saved chunk {transect_id} in {os.path.basename(psx_path)}")
-            registry_client.stage(transect_id, 1, "verifying")
+            _set_stage(transect_id, "verifying")
             if verify_psx_chunk(psx_path, transect_id):
                 update_tracking(transect_id, {
                     "Status": "Step 1 complete",
@@ -1919,6 +1960,9 @@ def process_model(transect_ids, psx_path):
                 })
                 results[transect_id] = facts
                 logging.info(f"Step 1 verified for {transect_id} in {psx_path}")
+                beat = _heartbeat_for(transect_id)
+                if beat is not None:
+                    beat.checkpoint()
                 manifest.append_event(PROJECT_NAME, transect_id, "psx", "updated", psx_path,
                                       details="step1 complete, verified")
             else:
