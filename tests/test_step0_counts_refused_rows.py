@@ -297,6 +297,89 @@ class AMissingRecordingIsRefusedWithWhatToDo(RefusedRowTestCase):
             success, notes = self._refuse(os.path.join(self.project_dir, "nfs", "MRS_T1_2023ann", MERGED))
         self.assertIn("[recording_folder_unreachable]", notes[0])
 
+    def _mounts(self, fstab, mounted):
+        """Give step 0 a made-up /etc/fstab (mount points) and /proc/self/mountinfo (the ones mounted now)."""
+        fstab_text = "".join(f"UUID=x {point} ext4 defaults,nofail 0 2\n" for point in fstab)
+        info_text = "".join(f"{n} 1 8:{n} / {point} rw,relatime shared:{n} - ext4 /dev/sd{n} rw\n"
+                            for n, point in enumerate(["/"] + list(mounted), start=20))
+        for name, text in (("_read_fstab", fstab_text), ("_read_mountinfo", info_text)):
+            patcher = mock.patch.object(self.step0, name, return_value=text)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_a_disk_that_is_not_mounted_is_storage_gone_and_never_a_folder_to_fill(self):
+        """K1: with its disk unmounted, the empty mount folder must never be offered as the place for the recording."""
+        disk = os.path.join(self.project_dir, "tear")
+        os.makedirs(disk)
+        self._mounts(fstab=[disk], mounted=[])
+        folder = os.path.join(disk, "3d", "MRS_T1_2023ann")
+        success, notes = self._refuse(os.path.join(folder, MERGED))
+        self.assertFalse(success)
+        self.assertEqual(notes, [f"step 0 could not start: [recording_folder_unreachable] MRS_T1_2023ann was not "
+                                 f"extracted because the disk that holds its recording {MERGED}, {disk}, is not "
+                                 f"connected, so connect that disk at {disk} and run this time point again."])
+        os.makedirs(folder)
+        success, notes = self._refuse(os.path.join(folder, MERGED))
+        self.assertIn(f"the disk that holds its recording {MERGED}, {disk}, is not connected", notes[0])
+        for wrong in ("put the recording", "copy that recording", ";"):
+            self.assertNotIn(wrong, notes[0].split("] ", 1)[1])
+
+    def test_a_disk_that_is_mounted_changes_nothing(self):
+        disk = os.path.join(self.project_dir, "tear")
+        os.makedirs(disk)
+        self._mounts(fstab=[disk, os.path.join(self.project_dir, "other")], mounted=[disk])
+        success, notes = self._refuse(os.path.join(disk, "3d", "MRS_T1_2023ann", MERGED))
+        self.assertIn("[recording_folder_missing]", notes[0])
+
+    def test_the_deepest_mount_point_of_the_path_is_the_one_named(self):
+        outer = os.path.join(self.project_dir, "rip")
+        inner = os.path.join(outer, "nas")
+        os.makedirs(inner)
+        self._mounts(fstab=[outer, inner], mounted=[outer])
+        success, notes = self._refuse(os.path.join(inner, "MRS_T1_2023ann", MERGED))
+        self.assertIn(f", {inner}, is not connected", notes[0])
+
+    def test_mount_tables_that_cannot_be_read_change_nothing(self):
+        for name in ("_read_fstab", "_read_mountinfo"):
+            with self.subTest(name=name):
+                with mock.patch.object(self.step0, name, side_effect=OSError(13, "Permission denied")):
+                    success, notes = self._refuse(os.path.join(self.project_dir, "nowhere", "MRS_T1_2023ann", MERGED))
+                self.assertIn("[recording_folder_missing]", notes[0])
+
+    def test_hostile_mount_tables_never_raise(self):
+        for fstab, info in (("\x00\n#\n  \n/dev/a\n", "garbage\n1 2 3\n"), ("a " * 5000, "\\040" * 99),
+                            ("UUID=x relative/path ext4 d 0 0\n", "")):
+            with self.subTest(fstab=fstab[:20]):
+                with mock.patch.object(self.step0, "_read_fstab", return_value=fstab), \
+                        mock.patch.object(self.step0, "_read_mountinfo", return_value=info):
+                    success, notes = self._refuse(os.path.join(self.project_dir, "nowhere", "MRS_T1_2023ann", MERGED))
+                self.assertIn("[recording_folder_missing]", notes[0])
+
+    def test_a_mount_point_with_a_space_in_its_name_is_read(self):
+        disk = os.path.join(self.project_dir, "my disk")
+        os.makedirs(disk)
+        escaped = disk.replace(" ", "\\040")
+        with mock.patch.object(self.step0, "_read_fstab", return_value=f"UUID=x {escaped} ext4 d 0 2\n"), \
+                mock.patch.object(self.step0, "_read_mountinfo", return_value="20 1 8:1 / / rw - ext4 /dev/a rw\n"):
+            success, notes = self._refuse(os.path.join(disk, "MRS_T1_2023ann", MERGED))
+        self.assertIn(f", {disk}, is not connected", notes[0])
+
+    def test_a_link_that_points_to_itself_names_the_link(self):
+        """K2: a link loop is a wrong link, never storage to reconnect."""
+        link = os.path.join(self.project_dir, "loop")
+        os.symlink(link, link)
+        success, notes = self._refuse(os.path.join(link, "MRS_T1_2023ann", MERGED))
+        self.assertFalse(success)
+        self.assertEqual(notes, [f"step 0 could not start: [recording_folder_link_loop] MRS_T1_2023ann was not "
+                                 f"extracted because the link {link}, on the way to its recording {MERGED}, points "
+                                 "back to itself, so correct that link and run this time point again."])
+        first, second = os.path.join(self.project_dir, "a"), os.path.join(self.project_dir, "b")
+        os.symlink(second, first)
+        os.symlink(first, second)
+        success, notes = self._refuse(os.path.join(first, "x", MERGED))
+        self.assertIn(f"because the link {first}, on the way", notes[0])
+        self.assertNotIn("reconnect", notes[0])
+
     def _locked(self, folder, mode=0o000):
         """chmod folder (or file) to mode for this test, put back to 0o755 before the folder is removed."""
         os.chmod(folder, mode)

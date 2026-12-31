@@ -278,6 +278,19 @@ class MissingRecordingTests(unittest.TestCase):
         self.assertEqual(file_held, "MRS_T1_2023ann was not extracted because the account bizon that Voyager 1 runs as "
                                     "may not read its recording X.MOV in /mnt/tear/3d/v, so give bizon read access to "
                                     "that file and run this time point again.")
+        unmounted = step0_naming.disk_not_connected_refusal("MRS_T1_2023ann", "/mnt/tear/3d/v/X.MOV", "/mnt/tear")
+        self.assertEqual(unmounted, "MRS_T1_2023ann was not extracted because the disk that holds its recording "
+                                    "X.MOV, /mnt/tear, is not connected, so connect that disk at /mnt/tear and run "
+                                    "this time point again.")
+        loop = step0_naming.link_loop_refusal("MRS_T1_2023ann", "/mnt/tear/3d/v/X.MOV", "/mnt/tear/3d")
+        self.assertEqual(loop, "MRS_T1_2023ann was not extracted because the link /mnt/tear/3d, on the way to its "
+                               "recording X.MOV, points back to itself, so correct that link and run this time point "
+                               "again.")
+        self.assertEqual(step0_naming.refusal_reason(step0_naming.RecordingFolderLinkLoop(loop)),
+                         "[recording_folder_link_loop] " + loop)
+        for other_sentence in (unmounted, loop):
+            for wrong in ("put the recording", "reconnect", ";"):
+                self.assertNotIn(wrong, other_sentence)
         for permission_sentence in (held, here, file_held):
             for wrong in ("copy", "reconnect", ";"):
                 self.assertNotIn(wrong, permission_sentence)
