@@ -624,6 +624,22 @@ class WayBackRefusalTests(_Project):
         sentence = self.refused("saved copy", manifest=manifest)
         self.assertIn("does not match the before record (its SHA-256), so it is no way back", sentence)
 
+    def test_a_saved_copy_hard_linked_to_the_live_project_file_is_refused(self):
+        manifest = write_manifest(self.psx)
+        copy = self.saved(manifest, f"{STEM}.psx")
+        copy.unlink()
+        os.link(self.psx, copy)
+        sentence = self.refused("saved copy", manifest=manifest)
+        self.assertIn(f"is the project's own {STEM}.psx under a second name (a hard link)", sentence)
+        self.assertEqual(sentence.count(". "), 0)
+
+    def test_a_saved_copy_with_a_second_name_elsewhere_is_refused(self):
+        manifest = write_manifest(self.psx)
+        copy = self.saved(manifest, "status.csv")
+        os.link(copy, self.root / "status_elsewhere.csv")
+        sentence = self.refused("saved copy", manifest=manifest)
+        self.assertIn("has 2 names on its disk (a hard link)", sentence)
+
     def test_a_saved_copy_that_is_a_link_is_refused(self):
         manifest = write_manifest(self.psx)
         copy = self.saved(manifest, "status.csv")
@@ -1124,6 +1140,15 @@ class Step1Tests(unittest.TestCase):
         self.c = a_continuation(self.psx, self.manifest)
         self.step1 = load_step1(self.folder)
 
+    def process_unpatched_registry(self, world):
+        """process() with the registry's fact reader left to the caller's own patch."""
+        rows, _holds = held_registry()
+        with mock.patch.object(self.step1.registry_client, "all_rows", return_value=rows), \
+                mock.patch.object(self.step1, "checkpoint_pause"), \
+                mock.patch.object(self.step1, "get_transect_status", return_value={}), \
+                mock.patch.object(self.step1, "Metashape", world.module()):
+            return self.step1.process_model([GAP], str(self.psx), continuation=self.c)
+
     def process(self, world, facts=None, registry=None, **patches):
         step1 = self.step1
         quiet = {"process_transect": mock.DEFAULT, "verify_psx_chunk": mock.DEFAULT,
@@ -1243,6 +1268,44 @@ class Step1Tests(unittest.TestCase):
             self.process(world, facts={"started_at": None, "report_file": ""})
         self.assertIn("saved copy", str(caught.exception))
         self.assertNotIn("save", [call[0] for call in world.calls])
+
+    def refused_at_the_save(self):
+        """The sentence step 1 gives when the check right before its save refuses; nothing is saved."""
+        world = FakeWorld()
+        with self.assertRaises(continuation.ContinuationRefused) as caught:
+            self.process(world, facts={"started_at": None, "report_file": ""})
+        self.assertNotIn("save", [call[0] for call in world.calls])
+        return str(caught.exception)
+
+    def test_a_link_on_the_way_to_a_saved_copy_says_the_chunk_was_not_saved(self):
+        saved = self.manifest.parent / SAVED_FOLDER
+        (saved / f"{STEM}.files").rename(saved / "real_files")
+        os.symlink(saved / "real_files", saved / f"{STEM}.files")
+        sentence = self.refused_at_the_save()
+        self.assertIn("passes through the link", sentence)
+        self.assertIn(self.step1.NOT_SAVED, sentence)
+
+    def test_a_before_record_gone_at_the_save_says_the_chunk_was_not_saved(self):
+        self.manifest.unlink()
+        sentence = self.refused_at_the_save()
+        self.assertIn("could not be read", sentence)
+        self.assertIn(self.step1.NOT_SAVED, sentence)
+
+    def test_a_before_record_that_is_not_json_at_the_save_says_the_chunk_was_not_saved(self):
+        self.manifest.write_text("not json")
+        sentence = self.refused_at_the_save()
+        self.assertIn("could not be read as JSON", sentence)
+        self.assertIn(self.step1.NOT_SAVED, sentence)
+
+    def test_a_registry_that_cannot_be_read_stops_the_build_before_the_project_is_opened(self):
+        world = FakeWorld()
+        with mock.patch.object(self.step1.registry_client, "all_fact_sections_by_id", side_effect=OSError("gone")):
+            with self.assertRaises(continuation.ContinuationRefused) as caught:
+                self.process_unpatched_registry(world)
+        self.assertEqual(str(caught.exception),
+                         f"The registry could not be read (OSError: gone), so the hold {HOLD} on the rows of "
+                         f"{GAP}'s transect cannot be proven and nothing was built.")
+        self.assertEqual(world.calls, [])
 
     def test_the_result_step1_writes_names_the_way_back(self):
         block = {"project": str(self.psx), "before_record": str(self.manifest),
