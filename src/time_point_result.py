@@ -37,6 +37,10 @@ The contract (also in README.md, section "The result of each time point"):
     code_commit       the full commit the run used, or ""
     code_dirty        true when the module folder had unsaved changes, false,
                       or null when unknown
+    code_gpu_mask     (a result step 1 writes) the Metashape gpu_mask the
+                      build used, bit i for Metashape's device i, or null
+    code_gpu_cards    (with code_gpu_mask) the nvidia-smi card numbers that
+                      mask enables, matched by PCI bus, or null
     processing_folder the absolute path of the time point's processing folder
     extraction        {status: ok|refused|failed|not_run, frames: int,
                        frame_record: path or null}
@@ -94,6 +98,10 @@ import damaged_files
 SCHEMA = "voyager1_time_point_result"
 SCHEMA_VERSION = 2
 CONTINUATION_KEY = "continuation"
+# The code facts step 1 adds for the cards its build used (step1.GPU_USED); optional result fields, so the
+# schema stays 2 and every reader that does not know them reads the result as before.
+GPU_MASK_KEY = "gpu_mask"
+GPU_CARDS_KEY = "gpu_cards"
 CONTINUATION_FIELDS = ("project", "before_record", "saved_copies")
 MAX_SAVED_COPIES = 8                      # a continuation saves four; more is not one
 MAX_PATH_CHARS = 4096
@@ -603,6 +611,31 @@ def _write_json(path: Path, doc: Mapping) -> None:
             os.unlink(temp)
 
 
+def _card_number(value) -> bool:
+    """True for a card index or card mask: a whole number of 0 or more, never true or false."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _gpu_facts(code: Mapping) -> dict:
+    """The card mask step 1 gave Metashape and the cards it enables, as result fields; {} when the code facts carry
+    no mask (a result the launcher writes, or a step 1 from before the mask was recorded)."""
+    if GPU_MASK_KEY not in code:
+        return {}
+    mask, cards = code.get(GPU_MASK_KEY), code.get(GPU_CARDS_KEY)
+    return {"code_gpu_mask": mask if _card_number(mask) else None,
+            "code_gpu_cards": [int(c) for c in cards] if isinstance(cards, list) and all(map(_card_number, cards))
+            else None}
+
+
+def _check_gpu_facts(result: Mapping) -> None:
+    """ResultError when a result's code_gpu_mask or code_gpu_cards is there and is not a card mask or card list."""
+    if "code_gpu_mask" in result and result["code_gpu_mask"] is not None and not _card_number(result["code_gpu_mask"]):
+        raise ResultError("The result's code_gpu_mask is not a card mask (a whole number of 0 or more) or null.")
+    cards = result.get("code_gpu_cards")
+    if cards is not None and not (isinstance(cards, list) and all(map(_card_number, cards))):
+        raise ResultError("The result's code_gpu_cards is not a list of card numbers or null.")
+
+
 def _skeleton(short_id: str, processing_folder, run, setup_run_id: str, run_folder: str,
               code: Optional[Mapping], extraction: Mapping, step1_exit, psx, step1_status: str,
               continuation: Optional[Mapping] = None) -> dict:
@@ -616,6 +649,7 @@ def _skeleton(short_id: str, processing_folder, run, setup_run_id: str, run_fold
         "run": run_block(run), "setup_run_id": str(setup_run_id or ""), "run_folder": str(run_folder or ""),
         "code_commit": str(code.get("commit") or ""),
         "code_dirty": code.get("dirty") if isinstance(code.get("dirty"), bool) else None,
+        **_gpu_facts(code),
         "processing_folder": str(processing_folder or ""),
         "extraction": {"status": "not_run", "frames": int(extraction.get("frames") or 0),
                        "frame_record": extraction.get("frame_record")},
@@ -751,6 +785,7 @@ def validate(result) -> dict:
         raise ResultError("The result's build.gap_fill is not a mapping or null.")
     if CONTINUATION_KEY in result:
         _checked_continuation(result[CONTINUATION_KEY])
+    _check_gpu_facts(result)
     if not isinstance(result.get("reason"), str) or not isinstance(result.get("reason_code", ""), str):
         raise ResultError("The result's reason or reason_code is not text.")
     if aware_time(result.get("written_at")) is None:
@@ -840,7 +875,7 @@ def read_result(path) -> dict:
 
 
 def record_proven_build(processing_folder, short_id: str, psx: str, environ: Optional[Mapping] = None,
-                        say: Callable[[str], None] = print) -> Optional[Path]:
+                        say: Callable[[str], None] = print, code_extra: Optional[Mapping] = None) -> Optional[Path]:
     """Write the built result of a time point step 1 has just proven; never raises.
 
     The run's facts come from CONTEXT_ENV, which the launcher sets for step
@@ -855,9 +890,11 @@ def record_proven_build(processing_folder, short_id: str, psx: str, environ: Opt
         say(f"No result file for {short_id} from step 1: the run's facts ({CONTEXT_ENV}) were not passed.")
         return None
     try:
+        code = dict(context.get("code") or {}, **{key: value for key, value in (code_extra or {}).items()
+                                                  if key in (GPU_MASK_KEY, GPU_CARDS_KEY)})
         result = proven_build(short_id, processing_folder, psx, run=context["run"],
                               setup_run_id=context.get("setup_run_id") or "",
-                              run_folder=context.get("run_folder") or "", code=context.get("code"),
+                              run_folder=context.get("run_folder") or "", code=code,
                               continuation=context.get(CONTINUATION_KEY))
         return write_result(processing_folder, result)
     except Exception as exc:  # silent-ok: say() gives the one line; a record never stops a build

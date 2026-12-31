@@ -603,11 +603,13 @@ def _fail_registry(results, exc):
 def _record_proven_build(transect_id, psx_path):
     """Write the time point's built result the moment step 1's own check has found its saved chunk.
 
-    The run's facts come from the launcher (time_point_result.CONTEXT_ENV);
-    a step 1 started by hand writes none. Never raises: the record of a
-    build never stops the build.
+    The run's facts come from the launcher (time_point_result.CONTEXT_ENV),
+    joined by the card mask setup_gpu set (GPU_USED); a step 1 started by
+    hand writes none. Never raises: the record of a build never stops the
+    build.
     """
-    time_point_result.record_proven_build(DIRECTORIES["base"], transect_id, psx_path, say=logging.warning)
+    time_point_result.record_proven_build(DIRECTORIES["base"], transect_id, psx_path, say=logging.warning,
+                                          code_extra=dict(GPU_USED))
 
 
 def _progress_logger(label, min_interval_s=30):
@@ -1232,6 +1234,11 @@ class GpuAssignmentError(RuntimeError):
     """A card the launcher pinned cannot be found, so Metashape would not stay on it."""
 
 
+# The Metashape card mask setup_gpu set and the card indexes it enables (None when they could not be matched);
+# empty until setup_gpu runs. Every built result of this process records them (time_point_result code_gpu_*).
+GPU_USED = {}
+
+
 def pci_bus_number(bus_id):
     """
     The PCI bus number of one nvidia-smi pci.bus_id.
@@ -1316,10 +1323,14 @@ def card_table(run=None):
 
 def check_granted_cards(gpu_mask, gpu_devices, run=None):
     """
-    Refuse before the build when Metashape would use a card this run was not granted (package V09).
+    Compare the cards Metashape is set to use with this run's grant and say it in one line (package V09).
 
     The grant (CUDA_VISIBLE_DEVICES and the GPU claim of this process or an
     ancestor) is read by the platform's confinement tool through card_check.
+    Voyager 1 runs on both cards (Lauren, 2026-12-31: "it must run on both
+    cards"), so nothing here stops a build: a claim naming fewer cards than
+    the mask is one warning line, and the launcher has already asked VICARIUS
+    to widen that claim (both_cards).
 
     Args:
         gpu_mask (int): the mask setup_gpu is about to give Metashape.
@@ -1327,12 +1338,11 @@ def check_granted_cards(gpu_mask, gpu_devices, run=None):
         run: the command runner nvidia-smi is asked through (card_table).
 
     Returns:
-        None. Logs the agreement, or a warning when there is no grant to
-        compare, it cannot be read, or the check itself raises anything; the
-        build then goes on as before.
-
-    Raises:
-        GpuAssignmentError: the cards disagree, with the sentence that says how.
+        list[int]: the card indexes the mask enables, as the check matched
+        them by PCI bus; [] when the check could not match them. Logs the
+        agreement, or a warning when the cards differ, when there is no grant
+        to compare, when it cannot be read, or when the check itself raises
+        anything; the build goes on in every case.
     """
     def card_lines():
         try:
@@ -1343,16 +1353,18 @@ def check_granted_cards(gpu_mask, gpu_devices, run=None):
     try:
         verdict = card_check.before_build(gpu_mask, gpu_devices, card_lines, os.environ, os.getpid())
         word, sentence = verdict["verdict"], str(verdict["sentence"])
-    except Exception as e:  # the card check is never the reason a build does not start, but for a known grant
+        selected = [int(card) for card in verdict.get("selected") or []]
+    except Exception as e:  # silent-ok: the card check is never the reason a build does not start; said here
         logging.warning(f"GPU card check: the check itself failed ({type(e).__name__}: {e}); Step 1 builds on the "
                         "cards Metashape is set to use.")
-        return
-    if word == card_check.DISAGREE:
-        raise GpuAssignmentError(sentence)
+        return []
     if word == card_check.AGREE:
         logging.info(f"GPU card check: {sentence}")
+    elif word == card_check.DISAGREE:
+        logging.warning(f"GPU card check: {sentence}")
     else:
         logging.warning(f"GPU card check: {sentence} Step 1 builds on the cards Metashape is set to use.")
+    return selected
 
 
 def metashape_gpu_mask(buses, devices):
@@ -1403,8 +1415,10 @@ def setup_gpu(gpu_devices=None, run=None):
 
     Raises:
         GpuAssignmentError: a pinned card is not one both nvidia-smi and
-            Metashape list, or the mask would use a card this run was not
-            granted (check_granted_cards); the mask is then left as it was.
+            Metashape list; the mask is then left as it was.
+
+    Records the mask and its cards in GPU_USED, which every built result of
+    this process carries (_record_proven_build).
     """
     if not USE_GPU:
         logging.info("GPU processing disabled in config")
@@ -1424,8 +1438,10 @@ def setup_gpu(gpu_devices=None, run=None):
         # Each bit in the mask corresponds to a GPU: every one is enabled.
         gpu_mask = (1 << len(gpu_devices)) - 1
 
-    check_granted_cards(gpu_mask, gpu_devices, run)
+    cards = check_granted_cards(gpu_mask, gpu_devices, run)
     Metashape.app.gpu_mask = gpu_mask
+    GPU_USED.clear()
+    GPU_USED.update(gpu_mask=int(gpu_mask), gpu_cards=cards or None)
 
     # Enable GPU for depth maps and mesh generation
     Metashape.app.cpu_enable = False
