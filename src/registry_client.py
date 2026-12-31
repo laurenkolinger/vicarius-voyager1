@@ -200,6 +200,25 @@ def fact_sections_by_id(section):
     return grouped
 
 
+def all_fact_sections_by_id():
+    """Every section's facts of every row as {readable_id: {section: {key: {"value": ...}}}}, in one read.
+
+    The selection reads two sections at once (the voyager2 reservation and
+    the continuation hold), and the hold section may not be one the
+    installed registry library knows yet, so every line is read and
+    grouped here instead of asking for a section by name.
+
+    Returns None outside TCRMP mode.
+    """
+    if not enabled():
+        return None
+    grouped = {}
+    for line in _registry.facts():
+        grouped.setdefault(line["readable_id"], {}).setdefault(line["section"], {})[line["key"]] = {
+            "value": line["value"]}
+    return grouped
+
+
 def registry_root():
     """The folder the registry library reads and writes (None outside TCRMP mode)."""
     if not enabled():
