@@ -264,14 +264,14 @@ class ContractTests(_Folder):
         self.assertEqual(tpr.read_result(path)["outcome"], "refused")
 
     def test_never_written_outside_a_real_local_folder(self):
-        nas_style = "192.0.2.1:/volume1/TCRMP_3D_working/MRS_T1/MRS_T1_3D"
+        nas_style = "storage:/volume9/example/MRS_T1/MRS_T1_3D"
         for bad in (nas_style, "relative/folder", str(self.folder / "missing"), str(self.folder / "file")):
             (self.folder / "file").write_text("")
             with self.subTest(bad):
                 with self.assertRaises(tpr.ResultError):
                     tpr.write_result(bad, self._good())
         self.assertFalse(Path("relative").exists())
-        self.assertFalse(Path("192.0.2.1:").exists())
+        self.assertFalse(Path("storage:").exists())
 
     def test_a_failed_write_names_the_path_and_leaves_no_temp(self):
         with mock.patch.object(tpr.os, "replace", side_effect=OSError(28, "No space left on device")):
