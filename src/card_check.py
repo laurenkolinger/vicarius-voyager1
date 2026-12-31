@@ -38,6 +38,7 @@ import importlib.util
 import os
 import sys
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Callable, Optional
 
 VICARIUS_ROOT_ENV = "VICARIUS_ROOT"
@@ -58,6 +59,11 @@ RUN_ID_UNSAFE = (";", "\n", "\r", "\t")
 ASSIGNED_FIELD = "cards_assigned"
 # No more of a malformed value than this is quoted in a warning.
 QUOTE_LIMIT = 80
+# What can be done from the desktop after a refusal (the GPU window, vicarius_ui_os/templates/popout_gpu.html,
+# and its GPU traffic matrix, whose VOYAGER 1 row says which cards Voyager 1 may use).
+DESKTOP_STEP = ("Start the run again from the desktop when VOYAGER 1 may use each of those cards and they are free: "
+                "the GPU window's GPU traffic matrix shows which cards the VOYAGER 1 row may use and which job holds "
+                "each card.")
 
 
 class CardCheckUnavailable(RuntimeError):
@@ -218,18 +224,6 @@ def claim_grant(tool, claim: dict, cards: dict, claims_path) -> tuple[list[int],
     return granted, True, ""
 
 
-def _sources(env, claim: Optional[dict], granted: list[int], named: bool) -> str:
-    """What each grant source names, in words."""
-    parts = []
-    if env.cards is not None:
-        parts.append(f"{PIN_ENV} names {_phrase(env.cards)}")
-    if claim is not None and named:
-        parts.append(f"the claim of run {_run_id(claim)} was granted {_phrase(granted)}")
-    elif claim is not None:
-        parts.append(f"the claim of run {_run_id(claim)} names no card of its own, so it covers every card")
-    return " and ".join(parts)
-
-
 def _read_grant(tool, environ: dict, pid: int, claims_path: Path, read_proc,
                 tiers) -> tuple[str, Optional[dict], list[str]]:
     """The pin, the usable claim, and notes on what could not be read."""
@@ -251,7 +245,7 @@ def _read_grant(tool, environ: dict, pid: int, claims_path: Path, read_proc,
 
 def before_build(mask: int, devices: list, card_lines: Callable[[], list], environ: dict, pid: int,
                  claims_path=None, read_proc=None, tool=None, tiers=None) -> dict:
-    """Compare the cards Metashape is set to use with the cards this run was granted.
+    """Compare the cards Metashape is set to use with the cards this run was granted; never raises.
 
     Parameters:
         mask: the gpu_mask step 1 is about to give Metashape.
@@ -266,12 +260,50 @@ def before_build(mask: int, devices: list, card_lines: Callable[[], list], envir
 
     Returns:
         {"verdict": "agree" | "disagree" | "cannot_tell", "granted", "selected",
-         "sentence"}. "disagree" means Metashape would use a card outside the grant.
+         "sentence"}. "disagree" only when the grant is known and Metashape
+        would use a card outside it; any doubt, an exception out of the tool
+        included, is "cannot_tell" with the reason.
     """
     try:
         tool = tool or load_tool()
     except CardCheckUnavailable as exc:
         return _verdict(CANNOT_TELL, f"Step 1 cannot read this run's card grant because {exc}.")
+    try:
+        return _compare(tool, mask, devices, card_lines, environ, pid, claims_path, read_proc, tiers)
+    except Exception as exc:  # the check is doubt on any failure of its own or of the tool; the sentence says which
+        return _verdict(CANNOT_TELL, f"Step 1 could not compare the cards with this run's grant "
+                                     f"({type(exc).__name__}: {_quote(str(exc))[1:-1]}).")
+
+
+def _claim_view(tool, claim: dict, cards: dict, claims_path) -> tuple[Optional[dict], str, str]:
+    """The claim as the tool is to judge it, the words for what it grants, and doubt ("" when the grant is known).
+
+    The cards it grants are its cards_assigned (claim_grant), narrowed to its
+    own card mask when it carries one (gpu_mask, or compute.gpu_mask, read by
+    the tool's mask_cards), so a build inside that mask is inside the grant.
+    The view carries them as both "cards" (read by the tool on main) and
+    "cards_assigned" (read by the tool's fix branch).
+    """
+    assigned, named, doubt = claim_grant(tool, claim, cards, claims_path)
+    if doubt:
+        return None, "", doubt
+    compute = claim.get("compute") if isinstance(claim.get("compute"), Mapping) else {}
+    raw_mask = claim.get("gpu_mask", compute.get("gpu_mask"))
+    mask_named = tool.mask_cards(raw_mask, cards) if raw_mask is not None else None
+    granted = sorted(set(assigned) & mask_named) if mask_named is not None else assigned
+    words = (f"the claim of run {_run_id(claim)} was granted {_phrase(assigned)}" if named else
+             f"the claim of run {_run_id(claim)} names no card of its own, so it covers every card")
+    if mask_named is not None:
+        words += f", and its card mask allows {_phrase(mask_named)}"
+        if not granted:
+            return None, "", f"{words}, so the two share no card"
+    uuid_of = {index: uuid for uuid, index in cards.items()}
+    return dict(claim, cards=granted, cards_assigned=[uuid_of[c] for c in granted]), words, ""
+
+
+def _compare(tool, mask: int, devices: list, card_lines: Callable[[], list], environ: dict, pid: int,
+             claims_path, read_proc, tiers) -> dict:
+    """before_build's comparison, with the tool loaded; may raise whatever the tool raises."""
     claims_path = Path(claims_path or CLAIMS_PATH or tool.CLAIMS_PATH)
     pin, claim, notes = _read_grant(tool, environ, pid, claims_path, read_proc, tiers)
     if not pin and claim is None:
@@ -289,25 +321,21 @@ def before_build(mask: int, devices: list, card_lines: Callable[[], list], envir
                                      f"{' and '.join(unmatched)}.", selected=selected)
     pin_environ = {key: environ[key] for key in (PIN_ENV, ORDER_ENV) if key in environ and pin}
     env = tool.environment_grant(b"\0".join(f"{k}={v}".encode() for k, v in pin_environ.items()), cards)
-    claim_view, claim_cards, named = None, [], False
+    claim_view, claim_words = None, ""
     if claim is not None:
-        claim_cards, named, doubt = claim_grant(tool, claim, cards, claims_path)
+        claim_view, claim_words, doubt = _claim_view(tool, claim, cards, claims_path)
         if doubt:
             return _verdict(CANNOT_TELL, f"Step 1 cannot read this run's card grant: {doubt}.", selected=selected)
-        # The tool on main reads a claim's grant from "cards"; its fix branch reads cards_assigned itself.
-        claim_view = dict(claim, cards=claim_cards)
     row = tool.ProcessRow(pid=pid, held=selected)
-    limits = tool.independent_limits(claim_view, {}, cards, env)
-    tool.judge(row, env, claim_view, cards, limits)
-    sources = _sources(env, claim, claim_cards, named)
+    tool.judge(row, env, claim_view, cards, tool.independent_limits(claim_view, {}, cards, env))
+    sources = " and ".join(part for part in ((f"{PIN_ENV} names {_phrase(env.cards)}" if env.cards is not None
+                                              else ""), claim_words) if part)
     if row.verdict == tool.UNKNOWN:
         return _verdict(CANNOT_TELL, f"Step 1 cannot compare the cards with this run's grant because {row.reason}.",
                         selected=selected)
     if row.verdict in (tool.CONFINED, tool.INSIDE_CLAIM):
         return _verdict(AGREE, f"Metashape is set to use {_phrase(selected)}, inside the cards this run was granted "
                                f"({sources}).", row.granted, selected)
-    if row.verdict == tool.OUTSIDE_LIMIT:
-        exceeded = [f"{description} only" for description, allowed, _ in limits if not set(selected) <= allowed]
-        sources = " and ".join([sources] + exceeded) if exceeded else sources
     return _verdict(DISAGREE, f"Step 1 did not start the build because Metashape is set to use {_phrase(selected)}, "
-                              f"but this run was granted {_phrase(row.granted)} ({sources}).", row.granted, selected)
+                              f"but this run was granted {_phrase(row.granted)} ({sources}). {DESKTOP_STEP}",
+                    row.granted, selected)

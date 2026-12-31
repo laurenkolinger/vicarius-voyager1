@@ -1244,7 +1244,8 @@ def check_granted_cards(gpu_mask, gpu_devices, run=None):
 
     Returns:
         None. Logs the agreement, or a warning when there is no grant to
-        compare or it cannot be read; the build then goes on as before.
+        compare, it cannot be read, or the check itself raises anything; the
+        build then goes on as before.
 
     Raises:
         GpuAssignmentError: the cards disagree, with the sentence that says how.
@@ -1255,13 +1256,19 @@ def check_granted_cards(gpu_mask, gpu_devices, run=None):
         except GpuAssignmentError as e:
             raise card_check.CardListUnreadable(str(e)) from e
 
-    verdict = card_check.before_build(gpu_mask, gpu_devices, card_lines, os.environ, os.getpid())
-    if verdict["verdict"] == card_check.DISAGREE:
-        raise GpuAssignmentError(verdict["sentence"])
-    if verdict["verdict"] == card_check.AGREE:
-        logging.info(f"GPU card check: {verdict['sentence']}")
+    try:
+        verdict = card_check.before_build(gpu_mask, gpu_devices, card_lines, os.environ, os.getpid())
+        word, sentence = verdict["verdict"], str(verdict["sentence"])
+    except Exception as e:  # the card check is never the reason a build does not start, but for a known grant
+        logging.warning(f"GPU card check: the check itself failed ({type(e).__name__}: {e}); Step 1 builds on the "
+                        "cards Metashape is set to use.")
+        return
+    if word == card_check.DISAGREE:
+        raise GpuAssignmentError(sentence)
+    if word == card_check.AGREE:
+        logging.info(f"GPU card check: {sentence}")
     else:
-        logging.warning(f"GPU card check: {verdict['sentence']} Step 1 builds on the cards Metashape is set to use.")
+        logging.warning(f"GPU card check: {sentence} Step 1 builds on the cards Metashape is set to use.")
 
 
 def metashape_gpu_mask(buses, devices):

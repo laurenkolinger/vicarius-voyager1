@@ -98,7 +98,10 @@ class BeforeBuildTests(_Claims):
         self.assertEqual((verdict["verdict"], verdict["granted"], verdict["selected"]), ("disagree", [0], [0, 1]))
         self.assertEqual(verdict["sentence"],
                          "Step 1 did not start the build because Metashape is set to use cards 0 and 1, but this run "
-                         "was granted card 0 (the claim of run batch_x-turn004 was granted card 0).")
+                         "was granted card 0 (the claim of run batch_x-turn004 was granted card 0). Start the run "
+                         "again from the desktop when VOYAGER 1 may use each of those cards and they are free: the GPU "
+                         "window's GPU traffic matrix shows which cards the VOYAGER 1 row may use and which job holds "
+                         "each card.")
 
     def test_two_granted_cards_agree(self):
         self.claim([0, 1])
