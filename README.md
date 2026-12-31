@@ -716,6 +716,33 @@ Two tools start a real Metashape. Neither has been run yet. Both run on the proc
 
 The first use on a real project is by an admin from the manual edit step, after the driver has restarted on the bench lane. Merge this module only between batches: a Voyager 1 batch that starts its next turn on changed code would run the lifted function.
 
+## Adding a missing time point to a deposited project
+
+When a batch built every time point of a transect but one, the driver adds the missing one to the deposited project as a new chunk. A continuation never rebuilds, renames or removes a chunk that is already built. The driver starts `src/run_phase1.py` with `--ids <the missing time point>` and four flags:
+
+- `--continue-project <absolute .psx>`: the project to add to. It sits in `<SITE>_<T#>_3D/` and its name carries the year range of its chunks.
+- `--expect-chunks <id,id,...>`: the labels the saved project's chunks must carry, in key order.
+- `--before-manifest <absolute .json>`: the driver's before record, at `<transect folder>/record/continuation_<YYYYMMDD-HHMMSS>/before_manifest.json`. It lists every file of the project folder with its kind, link target, size, modification time and SHA-256, and the project's chunk table.
+- `--hold-id <batch id>/turn<NNN>`: the hold the driver wrote on every row of the transect, in the registry facts section `continuation` (keys `held_by` and `copy`). Any continuation hold on a transect holds it against every other run; `--hold-id` lets only its own turn through.
+
+A continuation never runs with `--force`, `--own-project-per-job` or `--no-tcrmp`. Before anything is touched, `src/continuation.py` refuses it with one sentence, exit code 2 and a refused result in the run's own folder when:
+
+- the saved chunk list differs from `--expect-chunks` in any way: a chunk missing, extra, renamed or out of order, a label twice, the missing time point already a chunk, or more chunks after the addition than `processing.max_chunks_per_psx`;
+- a built chunk has no photos, no frame or no model file, or a built time point has no frame record;
+- the project is open elsewhere: Metashape's `<stem>.files/lock` is there, another process holds one of its files or names it on its command line, or another process holds the folder's `.processing.lock`;
+- the before record is incomplete or describes another folder, or a file differs from it in kind, link, size, time or SHA-256, apart from the files a build rewrites (the `.psx`, its `project.zip`, `status.csv`, `analysis_params.yaml`, `.processing.lock`); a file the record does not list is refused unless a build adds it;
+- the time points asked are not exactly one time point of this transect inside the project's year range;
+- a row of the transect lacks this turn's hold or carries another;
+- a path is relative, passes through a link, or is not where the layout puts it.
+
+The SHA-256 of every file is read by four readers at once, with a progress line each minute.
+
+Step 1 checks the project again while it holds the folder's lock, opens it writable and never past another program's lock, and refuses when Metashape reads its chunks otherwise. It builds the one time point into a new chunk, saves only once that chunk is built, and proves the save by reopening the project. A failed build is never saved, a project Metashape cannot open is refused and never quarantined, and the project is never renamed. After the run the driver compares the folder with its before record again; a build adds only the new chunk's folder `<stem>.files/<key>/`, `frames/<id>/`, files in `console/`, `frames/<id>.frame_record.json`, `reports/<id>_step1.pdf`, `results/<id>.json` and `results/<id>.gap_fill.json`.
+
+Outside a continuation, a time point whose transect's registry rows name a processing folder that is not an absolute path (the server form a deposit writes, `<server>:<path>`, or a relative path) is refused before any folder is made.
+
+Tests: `tests/test_continuation_check.py`, on stand-ins for Metashape; nothing in it starts Metashape.
+
 ## Gotchas and troubleshooting
 
 - **`frames_per_transect` must stay below the source frame count.** Step 0 turns the count into an ffmpeg `fps` filter rate of `frames_per_transect / duration`. Ask for more frames than the source holds and ffmpeg duplicates frames to fill the rate, which adds cameras without adding information and quietly degrades the alignment. A 4 to 7 minute transect at 59.94 fps holds about 14,400 to 25,200 frames, so the default 1000 has enormous headroom; the trap is a short clip, a proxy, or a test video. Set `0` to mark a timepoint complete with no frames at all.

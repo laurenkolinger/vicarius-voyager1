@@ -63,6 +63,7 @@ import gap_fill
 import heartbeat
 import time_point_result
 import card_check
+import continuation
 
 # Minimum free space on the temp volume (TMPDIR or /tmp) before we start.
 # Metashape spills depth_maps_pyramids here; running out mid-build is the
@@ -107,6 +108,9 @@ DEPTH_QUALITY = {1: "UltraHigh", 2: "High", 4: "Medium", 8: "Low", 16: "Lowest"}
 # when the process exits, so a paused run frees the GPU + the lock.
 PAUSE_EXIT_CODE = 42
 PAUSE_SENTINEL = ".pause_requested"
+# A continuation step 1 refuses (src/continuation.py) exits with this code after one sentence; the project is
+# left exactly as its last save had it.
+CONTINUATION_REFUSED_EXIT = 2
 
 # GPU traffic (TODO T20260930-132925): Metashape ignores CUDA_VISIBLE_DEVICES,
 # so the cards a launcher pinned there (card UUIDs or nvidia-smi indexes)
@@ -199,8 +203,13 @@ def range_psx_paths(project_dir, site, transect):
 
 
 def current_psx(project_dir, site, transect, year, cap, count_chunks,
-                preferred=None, label=None, has_label=None):
+                preferred=None, label=None, has_label=None, continuation_psx=None):
     """Resolve the psx a site and transect's next timepoint belongs in.
+
+    In a continuation, `continuation_psx` is the project it continues and
+    is the only answer: it must be a project in project_dir that exists and
+    holds fewer than `cap` chunks, or continuation.ContinuationRefused is
+    raised; a continuation never starts a new project or picks another.
 
     Returns (path, is_new). `preferred` is the psx the registry already
     records for this site and transect: when it exists on disk and still
@@ -223,6 +232,8 @@ def current_psx(project_dir, site, transect, year, cap, count_chunks,
     (two timepoints of one year with a cap of 1) gets a numbered sibling
     rather than being opened and appended to.
     """
+    if continuation_psx is not None:
+        return _continuation_psx(project_dir, cap, count_chunks, continuation_psx), False
     if preferred and os.path.exists(preferred):
         if count_chunks(preferred) < cap:
             return preferred, False
@@ -243,6 +254,21 @@ def current_psx(project_dir, site, transect, year, cap, count_chunks,
         suffix += 1
         path = os.path.join(project_dir, f"{stem}_{suffix}.psx")
     return path, True
+
+
+def _continuation_psx(project_dir, cap, count_chunks, psx):
+    """The continued project when it may take one more chunk; continuation.ContinuationRefused otherwise."""
+    if os.path.dirname(os.path.normpath(psx)) != os.path.normpath(project_dir):
+        raise continuation.ContinuationRefused(f"The project {psx} is not in this processing folder {project_dir}, "
+                                               "so nothing was built.")
+    if not os.path.isfile(psx):
+        raise continuation.ContinuationRefused(f"The project {psx} is not on disk, and a continuation adds to the "
+                                               "project it names and never starts a new one.")
+    count = count_chunks(psx)
+    if count >= cap:
+        raise continuation.ContinuationRefused(f"The project {psx} already holds {count} chunks, the limit of {cap} "
+                                               "(processing.max_chunks_per_psx), so nothing was built.")
+    return psx
 
 
 def psx_range_target(path, years):
@@ -2039,7 +2065,76 @@ def _drop_chunk_left_worse(doc, chunk, transect_id):
                   "for this time point")
 
 
-def process_model(transect_ids, psx_path):
+def _save_built_chunk(doc, chunk, transect_id, facts, psx_path, results):
+    """Write the step 1 report of a built time point, save the project, and record the build once the reopened
+    project proves the chunk (results[transect_id] = facts), or record the failed proof."""
+    update_tracking(transect_id, {"PSX file": psx_path})
+
+    # Create the step 1 report for this timepoint
+    logging.info(f"Generating step 1 report for {transect_id}")
+    _set_stage(transect_id, "report")
+    try:
+        reports_dir = DIRECTORIES["reports"]
+        os.makedirs(reports_dir, exist_ok=True)
+
+        report_file_path = os.path.join(reports_dir, f"{transect_id}_step1.pdf")
+        chunk.exportReport(report_file_path, title=f"Model {transect_id} - Step 1 Report")
+
+        update_tracking(transect_id, {"Report file": report_file_path})
+        facts["report_file"] = report_file_path
+
+        logging.info(f"Report generated: {report_file_path}")
+        manifest.append_event(PROJECT_NAME, transect_id, "report", "created", report_file_path)
+    except Exception as e:
+        logging.error(f"Error generating report for {transect_id}: {str(e)}")
+
+    # Save the document after this chunk, then re-open it in a
+    # throwaway Document to confirm the chunk is there with model +
+    # texture before flipping "Step 1 complete" to True. Without
+    # this gate, a doc.save() that fails mid-write (e.g. parallel
+    # process, full disk, crash) leaves a tracking row that says
+    # "complete" but points at unusable bytes.
+    logging.info(f"Saving document to {psx_path} after processing {transect_id}")
+    _set_stage(transect_id, "saving")
+    Metashape.app.update()
+    doc.save(psx_path)
+
+    logging.info(f"Verifying saved chunk {transect_id} in {os.path.basename(psx_path)}")
+    _set_stage(transect_id, "verifying")
+    if verify_psx_chunk(psx_path, transect_id):
+        update_tracking(transect_id, {
+            "Status": "Step 1 complete",
+            "Step 1 complete": "True",
+        })
+        results[transect_id] = facts
+        logging.info(f"Step 1 verified for {transect_id} in {psx_path}")
+        _record_proven_build(transect_id, psx_path)
+        beat = _heartbeat_for(transect_id)
+        if beat is not None:
+            beat.checkpoint()
+        manifest.append_event(PROJECT_NAME, transect_id, "psx", "updated", psx_path,
+                              details="step1 complete, verified")
+    else:
+        error_time = now_stamp()
+        note = (
+            f"doc.save returned but reopen could not find chunk "
+            f"{transect_id} with model+texture in {psx_path}. "
+            f"Treat as needs-rerun."
+        )
+        update_tracking(transect_id, {
+            "Status": "Step 1 save verification failed",
+            "Step 1 complete": "False",
+            "Step 1 error time": error_time,
+            "Notes": status_note(transect_id, note),
+        })
+        registry_failure(transect_id, note)
+        logging.error(
+            f"Step 1 save verification FAILED for {transect_id} - "
+            f"row left as Step 1 complete=False"
+        )
+
+
+def process_model(transect_ids, psx_path, continuation=None):
     """
     Process timepoints into one psx and close it before returning.
 
@@ -2051,12 +2146,17 @@ def process_model(transect_ids, psx_path):
     Args:
         transect_ids (list): timepoint ids to process into this psx
         psx_path (str): where the psx lives before any range rename
+        continuation: a continuation.Continuation, or None; with one the
+            work goes to continue_model, which never quarantines, renames
+            or saves anything but a proven new chunk.
 
     Returns:
         tuple: (psx path after the rename, {transect_id: facts})
     """
     if not transect_ids:
         return psx_path, {}
+    if continuation is not None:
+        return continue_model(transect_ids, psx_path, continuation)
 
     os.makedirs(os.path.dirname(psx_path) or ".", exist_ok=True)
 
@@ -2166,70 +2266,7 @@ def process_model(transect_ids, psx_path):
             _drop_chunk_left_worse(doc, chunk, transect_id)
             continue
         if facts is not None:
-            update_tracking(transect_id, {"PSX file": psx_path})
-
-            # Create the step 1 report for this timepoint
-            logging.info(f"Generating step 1 report for {transect_id}")
-            _set_stage(transect_id, "report")
-            try:
-                reports_dir = DIRECTORIES["reports"]
-                os.makedirs(reports_dir, exist_ok=True)
-
-                report_file_path = os.path.join(reports_dir, f"{transect_id}_step1.pdf")
-                chunk.exportReport(report_file_path, title=f"Model {transect_id} - Step 1 Report")
-
-                update_tracking(transect_id, {"Report file": report_file_path})
-                facts["report_file"] = report_file_path
-
-                logging.info(f"Report generated: {report_file_path}")
-                manifest.append_event(PROJECT_NAME, transect_id, "report", "created", report_file_path)
-            except Exception as e:
-                logging.error(f"Error generating report for {transect_id}: {str(e)}")
-
-            # Save the document after this chunk, then re-open it in a
-            # throwaway Document to confirm the chunk landed with model +
-            # texture before flipping "Step 1 complete" to True. Without
-            # this gate, a doc.save() that fails mid-write (e.g. parallel
-            # process, full disk, crash) leaves a tracking row that says
-            # "complete" but points at unusable bytes.
-            logging.info(f"Saving document to {psx_path} after processing {transect_id}")
-            _set_stage(transect_id, "saving")
-            Metashape.app.update()
-            doc.save(psx_path)
-
-            logging.info(f"Verifying saved chunk {transect_id} in {os.path.basename(psx_path)}")
-            _set_stage(transect_id, "verifying")
-            if verify_psx_chunk(psx_path, transect_id):
-                update_tracking(transect_id, {
-                    "Status": "Step 1 complete",
-                    "Step 1 complete": "True",
-                })
-                results[transect_id] = facts
-                logging.info(f"Step 1 verified for {transect_id} in {psx_path}")
-                _record_proven_build(transect_id, psx_path)
-                beat = _heartbeat_for(transect_id)
-                if beat is not None:
-                    beat.checkpoint()
-                manifest.append_event(PROJECT_NAME, transect_id, "psx", "updated", psx_path,
-                                      details="step1 complete, verified")
-            else:
-                error_time = now_stamp()
-                note = (
-                    f"doc.save returned but reopen could not find chunk "
-                    f"{transect_id} with model+texture in {psx_path}. "
-                    f"Treat as needs-rerun."
-                )
-                update_tracking(transect_id, {
-                    "Status": "Step 1 save verification failed",
-                    "Step 1 complete": "False",
-                    "Step 1 error time": error_time,
-                    "Notes": status_note(transect_id, note),
-                })
-                registry_failure(transect_id, note)
-                logging.error(
-                    f"Step 1 save verification FAILED for {transect_id} - "
-                    f"row left as Step 1 complete=False"
-                )
+            _save_built_chunk(doc, chunk, transect_id, facts, psx_path, results)
         else:
             # process_transect already marked the row (and the registry) as
             # failed; just save the doc so any partial chunk artifacts are
@@ -2299,10 +2336,89 @@ def process_model(transect_ids, psx_path):
     return final_psx_path, results
 
 
-def _build(transect_ids, psx_path):
+def _open_continued(psx_path, cont):
+    """The continued project opened writable, never past another program's lock, with exactly its expected chunks.
+
+    Raises:
+        continuation.ContinuationRefused: when Metashape cannot open it (it
+            is never quarantined) or reads its chunks otherwise; nothing is
+            saved either way.
+    """
+    doc = Metashape.Document()
+    try:
+        doc.open(psx_path, read_only=False, ignore_lock=False)
+    except (RuntimeError, OSError) as exc:
+        raise continuation.ContinuationRefused(
+            f"The project {psx_path} could not be opened ({type(exc).__name__}: {exc}), so it is left exactly as it "
+            "is and nothing was built.") from exc
+    labels = [chunk.label for chunk in doc.chunks]
+    if labels != list(cont.expect):
+        raise continuation.ContinuationRefused(
+            f"Metashape reads the chunks of {psx_path} as {', '.join(labels) or 'none'}, not as "
+            f"{', '.join(cont.expect)}, so nothing was built or saved.")
+    return doc
+
+
+def continue_model(transect_ids, psx_path, cont):
+    """Add the one missing time point of a continuation to its project as a new chunk.
+
+    The project is opened writable and never past another program's lock;
+    a project Metashape cannot open is refused, never quarantined. Its
+    chunks must read exactly as cont.expect. The new chunk is saved only
+    once it is built, and the project is then proven by reopening it; a
+    failed build is never saved, so the project keeps its last save. No
+    chunk is removed or replaced, the project is never renamed, and the
+    last save is the one after the proven build.
+
+    Returns:
+        (psx_path, {transect_id: facts}) for a proven build, (psx_path, {})
+        for a failed one.
+
+    Raises:
+        continuation.ContinuationRefused: one sentence, before anything is
+            saved.
+    """
+    if list(transect_ids) != list(cont.new_ids) or os.path.normpath(psx_path) != os.path.normpath(cont.psx):
+        raise continuation.ContinuationRefused(
+            f"Step 1 was asked to build {', '.join(transect_ids)} into {psx_path}, but the continuation names "
+            f"{', '.join(cont.new_ids)} in {cont.psx}, so nothing was built.")
+    transect_id = transect_ids[0]
+    checkpoint_pause(f"before model {transect_id} in {os.path.basename(psx_path)}")
+    if get_transect_status(transect_id).get("Step 1 complete", "False") == "True":
+        raise continuation.ContinuationRefused(f"status.csv already reads {transect_id} as built, so nothing was "
+                                               "built.")
+    doc = _open_continued(psx_path, cont)
+    logging.info(f"Opened {psx_path} to add {transect_id} after its {len(cont.expect)} built chunk(s)")
+    results = {}
+    chunk = doc.addChunk()
+    facts = process_transect(transect_id, chunk, doc, psx_path)
+    if facts is CHUNK_LEFT_WORSE:
+        _drop_chunk_left_worse(doc, chunk, transect_id)
+    elif facts is None:
+        logging.error(f"{transect_id} was not built, and the project {psx_path} is not saved, so its built chunks "
+                      "stay exactly as its last save had them")
+    else:
+        _save_built_chunk(doc, chunk, transect_id, facts, psx_path, results)
+    chunk = None
+    doc = None
+    gc.collect()
+    if results:
+        try:
+            _finish_registry(results, psx_path)
+        except Exception as exc:  # silent-ok: recorded against the time point; the build is already proven on disk
+            logging.error(f"Step 1 finalization failed for {os.path.basename(psx_path)}: {exc}")
+            traceback.print_exc()
+            _fail_registry(results, exc)
+    return psx_path, results
+
+
+def _build(transect_ids, psx_path, continuation=None):
     """process_model, then the heartbeats' final writes and the timer's stop, whether it returned or raised."""
     try:
-        return process_model(transect_ids, psx_path)
+        if continuation is None:
+            # An ordinary build calls process_model exactly as before the continuation existed.
+            return process_model(transect_ids, psx_path)
+        return process_model(transect_ids, psx_path, continuation=continuation)
     finally:
         _close_heartbeats()
 
@@ -2408,6 +2524,42 @@ def print_manual_gate(processed):
     print()
 
 
+def _refuse_continuation(sentence):
+    """Say why the continuation is refused, in the log and on the console, and exit; nothing was saved."""
+    logging.error(f"Step 1 refused the continuation: {sentence}")
+    print(f"ERROR: step 1 refused the continuation: {sentence}")
+    sys.exit(CONTINUATION_REFUSED_EXIT)
+
+
+def _saved_chunk_count(psx_path):
+    """How many chunks the saved project holds, read from its files without Metashape."""
+    return len(time_point_result.psx_chunk_labels(psx_path))
+
+
+def _continuation_or_exit():
+    """The continuation the launcher handed over (continuation.ENV_NAME), None without one; a value that cannot
+    be read refuses."""
+    try:
+        return continuation.from_env()
+    except ValueError as exc:
+        _refuse_continuation(f"the continuation could not be read ({exc}).")
+
+
+def _check_continuation_or_exit(cont, tcrmp, unprocessed):
+    """Refuse the continuation unless step 1 would build exactly its one time point into a project that still
+    reads as the launcher checked it (continuation.check_project, this process holding the folder's lock)."""
+    if not tcrmp:
+        _refuse_continuation("a continuation runs only in registry mode (processing.tcrmp), so nothing was built.")
+    if list(unprocessed) != list(cont.new_ids):
+        _refuse_continuation(f"status.csv reads {', '.join(unprocessed) or 'nothing'} as not built, but the "
+                             f"continuation adds only {', '.join(cont.new_ids)}, so nothing was built.")
+    try:
+        continuation.check_project(cont, cap=MAX_CHUNKS_PER_PSX, frames_dir=DIRECTORIES["frames"],
+                                   processing_lock=False)
+    except continuation.ContinuationRefused as exc:
+        _refuse_continuation(str(exc))
+
+
 def main():
     """Reconstruct every pending timepoint in this processing folder."""
     # Preflight: confirm temp volume has room for Metashape intermediates,
@@ -2428,6 +2580,7 @@ def main():
 
     tcrmp = bool(PARAMS.get("processing", {}).get("tcrmp", False))
     registry_client.configure(PARAMS)
+    cont = _continuation_or_exit()
 
     transect_dirs = frame_model_dirs()
     if not transect_dirs:
@@ -2442,6 +2595,8 @@ def main():
         if status.get("Step 1 complete", "False") != "True":
             unprocessed_transects.append(transect_id)
 
+    if cont is not None:
+        _check_continuation_or_exit(cont, tcrmp, unprocessed_transects)
     if not unprocessed_transects:
         logging.info("All models have already been processed")
         return
@@ -2465,17 +2620,25 @@ def main():
             except ValueError as e:
                 logging.error(f"Skipping {transect_id}: {e}")
                 continue
-            psx_path, is_new = current_psx(
-                project_dir, parts["site"], parts["transect"], parts["year"],
-                MAX_CHUNKS_PER_PSX, count_chunks_in_psx,
-                preferred=preferred_psx(parts["site"], parts["transect"], transect_id),
-                label=transect_id,
-            )
-            logging.info(
-                f"{transect_id}: {'starting' if is_new else 'appending to'} "
-                f"{os.path.basename(psx_path)}"
-            )
-            final_psx_path, results = _build([transect_id], psx_path)
+            try:
+                if cont is not None:
+                    psx_path, is_new = current_psx(project_dir, parts["site"], parts["transect"], parts["year"],
+                                                   MAX_CHUNKS_PER_PSX, _saved_chunk_count,
+                                                   continuation_psx=cont.psx)
+                else:
+                    psx_path, is_new = current_psx(
+                        project_dir, parts["site"], parts["transect"], parts["year"],
+                        MAX_CHUNKS_PER_PSX, count_chunks_in_psx,
+                        preferred=preferred_psx(parts["site"], parts["transect"], transect_id),
+                        label=transect_id,
+                    )
+                logging.info(
+                    f"{transect_id}: {'starting' if is_new else 'appending to'} "
+                    f"{os.path.basename(psx_path)}"
+                )
+                final_psx_path, results = _build([transect_id], psx_path, continuation=cont)
+            except continuation.ContinuationRefused as exc:
+                _refuse_continuation(str(exc))
             for done_id, facts in results.items():
                 processed.append((done_id, final_psx_path, facts))
     else:
@@ -2492,7 +2655,8 @@ def main():
     # the CSV and the PSX files on disk (the 2026-05 FLC T6 mode).
     logging.info("Running Step 1 completeness sweep against tracking CSV...")
     sweep_failures = []
-    for transect_id in transect_dirs:
+    # A continuation proves only the time point it added: the built ones were proven against their before record.
+    for transect_id in (list(cont.new_ids) if cont is not None else transect_dirs):
         status = get_transect_status(transect_id)
         if status.get("Step 1 complete", "False") != "True":
             continue
