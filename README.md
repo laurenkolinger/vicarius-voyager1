@@ -117,7 +117,7 @@ The fields (schema `voyager1_time_point_result`, version 2):
 | `outcome` | `built`, `refused` or `failed` |
 | `stage` | where it was decided: `preparation`, `extraction` or `build` |
 | `reason` | empty for built (unless the end of the step 1 call failed), otherwise one sentence |
-| `reason_code` | a stable code beside the sentence, such as `recording_in_parts`, or empty |
+| `reason_code` | a stable code beside the sentence, such as `recording_in_parts`, `recording_missing` or `recording_folder_unreachable`, or empty |
 | `written_at` | ISO 8601 with the -04:00 offset |
 | `run` | `id`: `VOYAGER1_RUN_ID` when the caller set it, otherwise the run folder's own id (the `id` in its `project.json`, else the folder's name); `started_at`: when the run started, ISO 8601 with its offset |
 | `setup_run_id`, `run_folder` | the `--run-id` of the Voyager 1 setup page, and the run record folder under `inprocess/` |
@@ -137,12 +137,12 @@ While step 1 builds a time point it keeps `console/<readable id>.heartbeat.json`
 `heartbeat.assess` is the reader. It judges by progress only, against a stall limit of 60 minutes unless the reader names another:
 
 - `running`: a stage, Metashape call, gap fill round, whole percent or camera count moved within the stall limit.
-- `slow`: none of those moved within the limit, but Metashape's own progress value still moved by at least a hundredth of a percent.
+- `slow`: none of those moved within the limit, but Metashape's own progress value still rose by at least a hundredth of a percent.
 - `stalled`: no progress of any kind within the limit while the process lives, whether or not a processor core is busy.
 - `ended`: the process is gone and the time point was never saved and verified.
 - `finished`: the time point was saved with its chunk and read back.
 
-Processor time never makes a build running or slow, because a core can spin with no work done: a stalled sentence says it beside the word, as busy without progress, or as not moved for so many minutes, or as unreadable. Each verdict carries the minutes since the last change, since the last progress and since processor time last moved, the elapsed time, the time since the checkpoint, and whether a time limit the reader names is passed. The limits are the reader's; the heartbeat only measures and never stops, pauses or ends a build. A heartbeat file that does not read is set aside as `<name>.unreadable-<YYYYMMDD-HHMMSS>` and a fresh one starts. The gap fill also says its going-in count (aligned, unaligned, rounds allowed) before its first round.
+The progress value is counted in whole hundredths of a percent against the last value that counted: a repeat is not progress, and a lower value is the call beginning again, not progress, with the next rise counted from it. Processor time never makes a build running or slow, because a core can spin with no work done: a stalled sentence says it beside the word, as busy without progress, or as not moved for so many minutes, or as unreadable. Each verdict carries the minutes since the last change, since the last progress and since processor time last moved, the elapsed time, the time since the checkpoint, and whether a time limit the reader names is passed. The limits are the reader's; the heartbeat only measures and never stops, pauses or ends a build. A heartbeat file that does not read is set aside as `<name>.unreadable-<YYYYMMDD-HHMMSS>` and a fresh one starts. The gap fill also says its going-in count (aligned, unaligned, rounds allowed) before its first round.
 
 ### psx range naming and rename on append
 

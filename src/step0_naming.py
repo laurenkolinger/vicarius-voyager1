@@ -121,6 +121,10 @@ def lone_part_note(original_videos, readable_id):
 # The stable code beside the refusal sentence, for a reader that matches on a word rather than a sentence.
 RECORDING_IN_PARTS = "recording_in_parts"
 RECORDING_MISSING = "recording_missing"
+RECORDING_FOLDER_UNREACHABLE = "recording_folder_unreachable"
+# The run id the driver hands Voyager 1 in VOYAGER1_RUN_ID: "<batch id>-turn<NNN>".
+RUN_ID_ENV = "VOYAGER1_RUN_ID"
+DRIVER_RUN_ID = re.compile(r"-turn\d{3,}$")
 
 
 class RecordingInParts(ValueError):
@@ -135,33 +139,53 @@ class RecordingMissing(ValueError):
     code = RECORDING_MISSING
 
 
-def multi_part_refusal(readable_id, original_videos):
+class RecordingFolderUnreachable(RecordingMissing):
+    """Step 0 refuses a time point whose recording's folder cannot be reached; `code` is RECORDING_FOLDER_UNREACHABLE."""
+
+    code = RECORDING_FOLDER_UNREACHABLE
+
+
+def started_by_driver(environ=None):
+    """True when the run id the caller passed (VOYAGER1_RUN_ID) is one the driver gives, "<batch id>-turn<NNN>".
+
+    Parameters:
+        environ: where the run id is read; os.environ when None.
+    """
+    given = (os.environ if environ is None else environ).get(RUN_ID_ENV) or ""
+    return bool(DRIVER_RUN_ID.search(str(given).strip()))
+
+
+def multi_part_refusal(readable_id, original_videos, environ=None):
     """The one sentence step 0 gives for a time point whose recording is still in parts.
 
-    It says what Voyager 1 knows (the recording is in several parts that have
-    not been joined into one file, and Voyager 1 does not build from parts)
-    and what to do: join them into one recording, then run again.
+    It says what is wrong (the recording is in several parts that have not
+    been joined into one file, and Voyager 1 does not build from parts) and
+    who joins them: the driver's merge step when the driver started the run
+    (started_by_driver), otherwise the person, by hand.
 
     Parameters:
         readable_id: the time point, such as BTY_T2_2024_pbl.
         original_videos: its registry cell, the part names joined by ";".
+        environ: where the run id is read; os.environ when None.
 
     Returns:
         A sentence naming the time point, how many parts its recording is in
-        (first to last), that Voyager 1 does not build from parts, and what to do.
+        (first to last), that Voyager 1 does not build from parts, and who
+        joins them.
 
     Example:
-        multi_part_refusal("BTY_T2_2024_pbl", "A_1.MP4;A_2.MP4") gives
-        "BTY_T2_2024_pbl was not extracted because its recording is in 2 parts
-        (A_1.MP4 to A_2.MP4) that have not been joined into one file, and
-        Voyager 1 does not build from parts, so join them into one recording
-        and run this time point again."
+        multi_part_refusal("BTY_T2_2024_pbl", "A_1.MP4;A_2.MP4", environ={})
+        gives "BTY_T2_2024_pbl was not extracted because its recording is in
+        2 parts (A_1.MP4 to A_2.MP4) that have not been joined into one file,
+        and Voyager 1 does not build from parts, so join them by hand into
+        one recording and run this time point again."
     """
     parts = [name.strip() for name in str(original_videos).split(";") if name.strip()]
     span = f" ({parts[0]} to {parts[-1]})" if parts else ""
+    joins = ("the driver's merge step joins them into one recording before this time point is built"
+             if started_by_driver(environ) else "join them by hand into one recording and run this time point again")
     return (f"{readable_id} was not extracted because its recording is in {len(parts)} parts{span} "
-            "that have not been joined into one file, and Voyager 1 does not build from parts, so join them "
-            "into one recording and run this time point again.")
+            f"that have not been joined into one file, and Voyager 1 does not build from parts, so {joins}.")
 
 
 def missing_recording_refusal(readable_id, path):
@@ -186,6 +210,20 @@ def missing_recording_refusal(readable_id, path):
             "so copy that recording into the folder and run this time point again.")
 
 
+def unreachable_folder_refusal(readable_id, path):
+    """The one sentence step 0 gives when the folder that should hold a time point's recording cannot be reached.
+
+    Example:
+        unreachable_folder_refusal("MRS_T1_2023ann", "/a/b/X.MOV") gives
+        "MRS_T1_2023ann was not extracted because the folder /a/b, which
+        should hold its recording X.MOV, cannot be reached, so reconnect the
+        storage that holds it and run this time point again."
+    """
+    folder, name = os.path.split(str(path))
+    return (f"{readable_id} was not extracted because the folder {folder or '.'}, which should hold its recording "
+            f"{name}, cannot be reached, so reconnect the storage that holds it and run this time point again.")
+
+
 def refusal_reason(exc):
     """The reason step 0 writes after "step 0 could not start:": "[<code>] <sentence>", or the sentence alone.
 
@@ -197,7 +235,7 @@ def refusal_reason(exc):
     return f"[{code}] {exc}" if isinstance(code, str) and code else str(exc)
 
 
-def identity_for(row=None, video_path=None, tcrmp=True):
+def identity_for(row=None, video_path=None, tcrmp=True, environ=None):
     """Return (original_videos, readable_id) for one timepoint.
 
     TCRMP mode (tcrmp=True): identity comes straight from the registry row
@@ -221,6 +259,9 @@ def identity_for(row=None, video_path=None, tcrmp=True):
     `original_videos` is its base name (with extension), `readable_id` is
     that name without the extension. No merging, no naming-pattern
     requirement (see videos.group_parts(tcrmp=False)).
+
+    environ is where the run id is read for the parts sentence
+    (multi_part_refusal); os.environ when None.
     """
     if tcrmp:
         if row is None:
@@ -228,7 +269,7 @@ def identity_for(row=None, video_path=None, tcrmp=True):
         original_videos = row["original_videos"]
         readable_id = row["readable_id"]
         if ";" in original_videos:
-            raise RecordingInParts(multi_part_refusal(readable_id, original_videos))
+            raise RecordingInParts(multi_part_refusal(readable_id, original_videos, environ))
         return original_videos, readable_id
 
     if video_path is None:

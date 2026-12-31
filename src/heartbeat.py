@@ -43,8 +43,10 @@ The file (schema voyager1_heartbeat, version 2):
     last_change_at    when phase, sub-step, round, whole percent or camera
                       count last moved
     last_progress_at  when any of those moved, or Metashape's progress value
-                      moved by at least MIN_PROGRESS_STEP (the last real
-                      progress event)
+                      rose by at least MIN_PROGRESS_HUNDREDTHS hundredths of
+                      a percent above the last value that counted (the last
+                      real progress event); a lower value is the call
+                      beginning again and is not progress
     last_checkpoint_at when this time point was saved and read back, or null;
                       for a time point that is its finished build
     cpu_s             processor seconds the build process and its children
@@ -88,9 +90,10 @@ DEFAULT_STALLED_AFTER_S = 60 * 60
 MIN_CPU_ADVANCE_S = 1.0
 # Processor time that moved within this long reads as still advancing.
 CPU_FRESH_S = 2 * MIN_WRITE_INTERVAL_S
-# Metashape's progress value moved when it changed by at least this many percentage points.
-MIN_PROGRESS_STEP = 0.01
-PROGRESS_DECIMALS = 2
+# Metashape's progress is counted in whole hundredths of a percent, as integers, never as rounded floats.
+HUNDREDTHS_PER_PERCENT = 100
+# The progress value moved when it rose by at least this many hundredths above the last value that counted.
+MIN_PROGRESS_HUNDREDTHS = 1
 # How often the timer offers a write; the write itself still waits for its minute.
 TICK_PERIOD_S = 15.0
 TICKER_JOIN_S = 2.0
@@ -126,21 +129,19 @@ def _aware(stamp) -> Optional[datetime.datetime]:
     return when if when.utcoffset() is not None else None
 
 
-def _percent_value(pct) -> Optional[float]:
-    """pct as a percent from 0 to 100 to two decimals, or None for a value that is not a finite number."""
+def _hundredths(pct) -> Optional[int]:
+    """pct as whole hundredths of a percent from 0 to 10000, or None for a value that is not a finite number.
+
+    Example:
+        _hundredths(8.21) gives 821, and so do 821 / 100 and 821 * 0.01.
+    """
     try:
         value = float(pct)
     except (TypeError, ValueError, OverflowError):
         return None
     if value != value or value in (float("inf"), float("-inf")):
         return None
-    return round(max(0.0, min(100.0, value)), PROGRESS_DECIMALS)
-
-
-def _whole_percent(pct) -> Optional[int]:
-    """pct as a whole percent from 0 to 100, or None for a value that is not a finite number."""
-    value = _percent_value(pct)
-    return None if value is None else int(value)
+    return int(round(max(0.0, min(100.0, value)) * HUNDREDTHS_PER_PERCENT))
 
 
 # --- processor time, from /proc ------------------------------------------------
@@ -296,6 +297,7 @@ class Heartbeat:
         self._lock = threading.RLock()
         self._starts = {}
         self._resumable = set()
+        self._counted = None
         pid = os.getpid()
         caller = _caller_attempt(os.environ if environ is None else environ)
         attempt, source = (caller, "caller") if caller is not None else (_earlier_attempt(path, pid), "folder")
@@ -311,10 +313,12 @@ class Heartbeat:
         """Record that the sub-step labelled label began, counting a label begun before as a repeat."""
         self._starts[label] = self._starts.get(label, 0) + 1
         self._resumable.add(label)
+        self._counted = None
         self.state.update(sub_step=str(label), percent=None, progress_value=None, repeats=self._starts[label] - 1)
 
     def _resume(self, label: str) -> None:
         """Return to a sub-step begun since the last round or phase (a call inside it reported in between)."""
+        self._counted = None
         self.state.update(sub_step=str(label), percent=None, progress_value=None,
                           repeats=self._starts.get(label, 1) - 1)
 
@@ -343,6 +347,7 @@ class Heartbeat:
             if name != self.state["phase"]:
                 self.state.update(phase=str(name), phase_started_at=self._now().isoformat(), sub_step="",
                                   round=None, percent=None, progress_value=None)
+                self._counted = None
                 self._resumable = set()
                 self._changed()
         self._guarded(change)
@@ -361,9 +366,12 @@ class Heartbeat:
     def progress(self, label: str, pct) -> None:
         """Metashape reported pct for the call labelled label.
 
-        A new label or a whole-percent move is a change; a move of the
-        progress value by at least MIN_PROGRESS_STEP below a whole percent is
-        progress; the same value again is neither.
+        A new label or a rise into a new whole percent is a change; a rise
+        of at least MIN_PROGRESS_HUNDREDTHS hundredths above the last value
+        that counted, inside one whole percent, is progress. The same value
+        again is neither. A value below the last one that counted is the
+        call beginning again: neither, and it becomes the value the next
+        rise is counted from.
         """
         def change():
             """Record the label, the whole percent and the progress value."""
@@ -373,17 +381,28 @@ class Heartbeat:
                 else:
                     self._begin(label)
                 self._changed()
-            value = _percent_value(pct)
-            if value is None:
-                return
-            whole, before = int(value), self.state["progress_value"]
-            self.state["progress_value"] = value
-            if whole != self.state["percent"]:
-                self.state["percent"] = whole
-                self._changed()
-            elif before is None or abs(value - before) >= MIN_PROGRESS_STEP:
-                self._progressed()
+            hundredths = _hundredths(pct)
+            if hundredths is not None:
+                self._count(hundredths)
         self._guarded(change)
+
+    def _count(self, hundredths: int) -> None:
+        """Record a progress value in hundredths and judge it against the last value that counted."""
+        counted = self._counted
+        self.state.update(progress_value=hundredths / HUNDREDTHS_PER_PERCENT,
+                          percent=hundredths // HUNDREDTHS_PER_PERCENT)
+        if counted is None or hundredths < counted:
+            self._counted = hundredths
+            if counted is None:
+                self._changed()
+            return
+        if hundredths - counted < MIN_PROGRESS_HUNDREDTHS:
+            return
+        self._counted = hundredths
+        if hundredths // HUNDREDTHS_PER_PERCENT > counted // HUNDREDTHS_PER_PERCENT:
+            self._changed()
+        else:
+            self._progressed()
 
     def cameras(self, aligned: int, total: int) -> None:
         """The count of aligned cameras out of the chunk's total; a new count is a change."""

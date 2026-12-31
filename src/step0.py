@@ -68,8 +68,9 @@ import frame_record
 import manifest
 import registry_client
 import videos
-from step0_naming import (RecordingMissing, effective_frame_count, frame_output_pattern, identity_for,
-                         lone_part_note, missing_recording_refusal, names_a_single_part, refusal_reason)
+from step0_naming import (RecordingFolderUnreachable, RecordingMissing, effective_frame_count,
+                         frame_output_pattern, identity_for, lone_part_note, missing_recording_refusal,
+                         names_a_single_part, refusal_reason, unreachable_folder_refusal)
 
 # Configure logging
 logging.basicConfig(
@@ -128,19 +129,23 @@ def registry_note(readable_id, text):
 
 
 def _probe_recording(readable_id, path):
-    """videos.probe(path); when the probe fails because the recording is not there, RecordingMissing instead.
+    """videos.probe(path); when the probe fails because the recording is not there, a refusal that says so.
 
     ffprobe always fails on a file that does not exist; its own message
-    names the path but not what to do, so that case gets the refusal
-    sentence (step0_naming.missing_recording_refusal). A probe that fails
-    on a file that is there raises its own error unchanged.
+    names the path but not what to do. A folder that cannot be reached (its
+    storage gone) gets RecordingFolderUnreachable, and a reachable folder
+    without the file gets RecordingMissing, each with its sentence from
+    step0_naming. A probe that fails on a file that is there raises its own
+    error unchanged.
     """
     try:
         return videos.probe(path)
     except Exception as exc:
-        if not os.path.isfile(path):
-            raise RecordingMissing(missing_recording_refusal(readable_id, path)) from exc
-        raise
+        if os.path.isfile(path):
+            raise
+        if not os.path.isdir(os.path.dirname(path) or "."):
+            raise RecordingFolderUnreachable(unreachable_folder_refusal(readable_id, path)) from exc
+        raise RecordingMissing(missing_recording_refusal(readable_id, path)) from exc
 
 
 def registry_failure(readable_id, message):
