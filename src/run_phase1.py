@@ -51,6 +51,7 @@ import gpu_claim
 import reference_seasons
 import registry_client
 import status_rows
+import time_point_result
 import videos as videos_mod
 
 # ---------------------------------------------------------------------------
@@ -151,7 +152,18 @@ class PipelinePaused(Exception):
     """Raised when a step exits because a pause was requested."""
 
 
+class StepFailed(RuntimeError):
+    """A step ended with a non-zero exit code other than the pause code; returncode carries it."""
+
+    def __init__(self, message: str, returncode: int):
+        super().__init__(message)
+        self.returncode = returncode
+
+
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".tiff", ".tif", ".png"}
+
+# The selection's reason for a row step 1 already finished; its result is judged on the evidence.
+ALREADY_BUILT = "Step 1 already finished it in an earlier run"
 
 # ---------------------------------------------------------------------------
 # Small helpers
@@ -843,6 +855,61 @@ def _reconcile_stage_after_step1(readable_id: str) -> None:
         registry_client.stage(readable_id, 1, "done")
 
 
+def _run_code_block(vicarius_run_dir) -> dict:
+    """The code block (commit, dirty) of this run's record, or {} when the run has no record."""
+    if not vicarius_run_dir:
+        return {}
+    params_file = Path(vicarius_run_dir) / "analysis_params.yaml"
+    try:
+        params = yaml.safe_load(params_file.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        print(f"  Warning: the code block in {params_file} could not be read ({exc}); "
+              "the results of this run carry no commit.")
+        return {}
+    code = params.get("code") if isinstance(params, dict) else None
+    return code if isinstance(code, dict) else {}
+
+
+def _result_context(args, vicarius_run_dir) -> dict:
+    """The run facts every result of this run carries: the driver's run id, the run folder, the code block."""
+    return {
+        "run_id": getattr(args, "run_id", None) or "",
+        "run_folder": vicarius_run_dir.name if vicarius_run_dir else "",
+        "code": _run_code_block(vicarius_run_dir),
+    }
+
+
+def _record_result(project_dir, readable_id: str, context: dict, step1_exit=None,
+                   refusal: str = "", refusal_stage: str = "preparation", failure: str = ""):
+    """Write results/<short id>.json for a time point whose outcome is now final, and say it.
+
+    The outcome is decided from the registry row and the files on disk by
+    time_point_result.decide(). A result that cannot be written is said on
+    the console and the run goes on: the driver reads a missing result as a
+    gap, never as built.
+
+    Returns:
+        the result mapping, or None when it could not be written.
+    """
+    try:
+        row = registry_client.row(readable_id) or {}
+        extraction = time_point_result.extraction_facts(project_dir, readable_id)
+        result = time_point_result.decide(
+            readable_id, row, project_dir, extraction, step1_exit, refusal=refusal,
+            refusal_stage=refusal_stage, failure=failure, code=context.get("code"),
+            run_id=context.get("run_id") or "", run_folder=context.get("run_folder") or "")
+        path = time_point_result.write_result(project_dir, result)
+    except Exception as exc:
+        # Broad on purpose: a record of the outcome must never become the
+        # reason a build stops. Said, so the gap is visible.
+        print(f"  Warning: the result of {readable_id} could not be written "
+              f"({type(exc).__name__}: {exc}); the driver will read it as a gap.")
+        return None
+    said = f"  RESULT {readable_id}: {result['outcome']} at {result['stage']}"
+    print(said + (f": {result['reason']}" if result["reason"] else "") + f" ({path})")
+    return result
+
+
 def _skip_for_low_disk(readable_id: str, message: str) -> None:
     """Console + registry record for a TCRMP timepoint the disk failsafe
     skipped: the row is marked failed with the reason in its notes, and the
@@ -997,7 +1064,7 @@ def run_step0(project_dir: Path) -> None:
     if process.returncode == PAUSE_EXIT_CODE:
         raise PipelinePaused("Step 0 paused at a transect boundary")
     if process.returncode != 0:
-        raise RuntimeError(f"Step 0 failed with return code {process.returncode}")
+        raise StepFailed(f"Step 0 failed with return code {process.returncode}", process.returncode)
 
     print("\n  Step 0 complete.")
 
@@ -1022,7 +1089,7 @@ def run_step1(project_dir: Path, metashape_path: str) -> None:
     if process.returncode == PAUSE_EXIT_CODE:
         raise PipelinePaused("Step 1 paused at a model boundary")
     if process.returncode != 0:
-        raise RuntimeError(f"Step 1 failed with return code {process.returncode}")
+        raise StepFailed(f"Step 1 failed with return code {process.returncode}", process.returncode)
 
     print("\n  Step 1 complete.")
 
@@ -1302,7 +1369,7 @@ def prepare_tcrmp_folder(row: dict, run_id=None, params_version=None, params_fil
     return project_dir
 
 
-def select_rows(args) -> list:
+def select_rows(args, skipped=None) -> list:
     """Select the TCRMP registry rows this run should process, in
     chronological order grouped by site/transect (the order the shared psx
     needs, per naming3d.sort_key).
@@ -1319,6 +1386,8 @@ def select_rows(args) -> list:
     (_sibling_hold), because a new timepoint is appended into a sibling's
     processing folder; or when its step1_status is already "complete" and
     --force was not passed. Every skip happens before any folder is prepared.
+    When `skipped` is a list, each skipped row is appended to it as
+    (row, reason sentence), so the caller can write that time point's result.
     """
     registry_client.configure({"processing": {"tcrmp": True}})
     if not registry_client.enabled():
@@ -1347,23 +1416,48 @@ def select_rows(args) -> list:
         video_location = r.get("video_location") or ""
         if not os.path.isdir(video_location):
             print(f"    Skipping {r['readable_id']}: video_location is not a local directory ({video_location!r})")
+            _note_skip(skipped, r, f"Its video folder {video_location!r} is not a folder on this machine")
             continue
         refusal = registry_client.manual_edit_rebuild_refusal(r.get("manual_edit_status"), force)
         if refusal:
             print(f"    Skipping {r['readable_id']}: {refusal}.")
+            _note_skip(skipped, r, refusal)
             continue
         hold = _sibling_hold(r, siblings.get((r.get("site"), r.get("transect")), []), facts_by_id, bench_check)
         if hold:
             print(f"    Skipping {r['readable_id']}: {hold}.")
+            _note_skip(skipped, r, hold)
             continue
         if (r.get("manual_edit_status") or "").strip() == "done":
             print(f"    {r['readable_id']}: rebuilding a finished manual edit because --force was passed; "
                   f"the hand edits in its chunk will be lost.")
         if r.get("step1_status") == "complete" and not force:
             print(f"    Skipping {r['readable_id']}: step1_status already complete (pass --force to reprocess)")
+            _note_skip(skipped, r, ALREADY_BUILT)
             continue
         selected.append(r)
     return selected
+
+
+def _note_skip(skipped, row: dict, reason: str) -> None:
+    """Append (row, reason) to `skipped` when the caller passed a list."""
+    if skipped is not None:
+        skipped.append((row, reason))
+
+
+def _record_skipped_results(skipped: list, context: dict) -> None:
+    """Write the result of every time point the selection skipped.
+
+    A row skipped because step 1 already finished it is judged on the
+    evidence (built when its chunk is in the saved project); every other
+    skip is a refusal at preparation with the selection's reason.
+    """
+    for row, reason in skipped:
+        folder = row.get("processing_location") or ""
+        if reason == ALREADY_BUILT:
+            _record_result(folder, row["readable_id"], context, step1_exit=0)
+        else:
+            _record_result(folder, row["readable_id"], context, refusal=reason)
 
 
 def edit_bench_root() -> str:
@@ -1743,11 +1837,13 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
     start_time = time.time()
 
     print("\nSelecting TCRMP timepoints from the registry...")
-    rows = select_rows(args)
+    skipped = []
+    rows = select_rows(args, skipped=skipped)
     own_project = bool(getattr(args, "own_project_per_job", False))
     references = getattr(args, "reference_list", None) or []
     if not rows:
         print("  No TCRMP timepoints selected (nothing pending, or the filters matched nothing).")
+        _record_skipped_results(skipped, _result_context(args, None))
         if own_project and references:
             _reference_step_alone(args, references, metashape_path)
         return
@@ -1791,6 +1887,8 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
     opened_params_for = set()
     processed_dirs = []
     disk_failed = []
+    result_context = _result_context(args, vicarius_run_dir)
+    _record_skipped_results(skipped, result_context)
     job_ids = _job_ids(args, rows) if own_project else None
     try:
         for row in rows:
@@ -1811,6 +1909,9 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
                         "lock is held). This run will not wait for it; run "
                         "again later if the timepoint still needs processing."
                     )
+                    _record_result(row.get("processing_location") or "", readable_id, result_context,
+                                   refusal=f"Another process was working on {readable_id} "
+                                           "(its processing folder's lock was held)")
                     continue
                 stage = row.get("stage") or "unknown stage"
                 stage_started = row.get("stage_started") or "unknown time"
@@ -1846,6 +1947,9 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
                     "on this timepoint right now (its processing folder's "
                     "lock is held)."
                 )
+                _record_result(project_dir, readable_id, result_context,
+                               refusal=f"Another process was working on {readable_id} "
+                                       "(its processing folder's lock was held)")
                 continue
             try:
                 apply_param_overrides(project_dir, getattr(args, "param_pairs", None))
@@ -1867,12 +1971,17 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
                 if free_message:
                     _skip_for_low_disk(readable_id, free_message)
                     disk_failed.append(readable_id)
+                    _record_result(project_dir, readable_id, result_context, refusal=free_message)
                     continue
 
                 if pending_resume_note:
                     registry_note(readable_id, pending_resume_note)
 
-                run_step0(project_dir)
+                try:
+                    run_step0(project_dir)
+                except StepFailed as exc:
+                    _record_result(project_dir, readable_id, result_context, failure=str(exc))
+                    raise
                 if getattr(args, "force", False):
                     # select_rows let this row through on step1_status alone;
                     # step1.py skips on its own status.csv cell, so clear that
@@ -1884,6 +1993,8 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
                 if free_message:
                     _skip_for_low_disk(readable_id, free_message)
                     disk_failed.append(readable_id)
+                    _record_result(project_dir, readable_id, result_context, refusal=free_message,
+                                   refusal_stage="build")
                     continue
 
                 _set_force_rerun(project_dir, bool(getattr(args, "force", False)))
@@ -1892,9 +2003,14 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
 
             try:
                 run_step1(project_dir, metashape_path)
+            except StepFailed as exc:
+                _record_result(project_dir, readable_id, result_context, step1_exit=exc.returncode,
+                               failure=str(exc))
+                raise
             finally:
                 _set_force_rerun(project_dir, False)
             _reconcile_stage_after_step1(readable_id)
+            _record_result(project_dir, readable_id, result_context, step1_exit=0)
             print_manual_instructions(project_dir)
             processed_dirs.append(project_dir)
 

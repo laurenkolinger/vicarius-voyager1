@@ -76,7 +76,7 @@ Everything else depends on these rules. They live in one place, `vicarius/_METAD
 
 One processing folder per site and transect, created as a sibling of the folder holding the first-processed timepoint's video (never inside the video folder itself) and reused by every later timepoint of that site and transect. When a transect's season folders share one parent directory, every timepoint resolves to the same processing folder location beside them. `prepare_tcrmp_folder` looks up any sibling row's `processing_location` before creating anything, so the folder is created once even when the four timepoints of a transect sit in four different season folders. The name itself, `{SITE}_{T#}_3D` from `naming3d.processing_folder_name`, carries no year and no season token, so it does not depend on which timepoint is processed first. Until 2026-09-08 the folder was named for the transect's earliest readable id (`MRS_T1_2023ann_3dprocessing`). That name put one timepoint's season on a folder that holds every timepoint, and the right name changed whenever an earlier timepoint was ingested later.
 
-The folder holds six things and nothing else:
+The folder holds seven things and nothing else:
 
 | Item | What it is |
 |---|---|
@@ -85,6 +85,7 @@ The folder holds six things and nothing else:
 | `console/` | One log file per step run, `step0_{YYYYMMDD_HHMMSS}.log` and `step1_{YYYYMMDD_HHMMSS}.log`. The atlas tails the newest of these. |
 | `frames/` | One subfolder per timepoint, named by readable id, holding frames named after the source video, and beside each subfolder its frame record, `<readable id>.frame_record.json` (see The frame record, below). |
 | `reports/` | One `{readable_id}_step1.pdf` per timepoint, written by `chunk.exportReport`. |
+| `results/` | One `{readable_id}.json` per timepoint, its result: built, refused or failed, at which stage and why (see The result of each time point, below). |
 | the psx bundle | `{SITE}_{T#}_{first}_{last}.psx` plus its `{SITE}_{T#}_{first}_{last}.files` directory, at the top level of the folder. |
 
 Three hidden runtime files also appear; none of them is a product: `.venv/` (the Python 3.9 environment step 0 runs under, built once per folder), `.processing.lock` (the exclusive flock that stops two steps running against one folder), and `.pause_requested` while a pause is pending.
@@ -96,6 +97,28 @@ Step 1 writes no `_3doutput` folder, no DEM raster on disk, and no orthomosaic; 
 When frame extraction finishes a time point, after its last video part and before the time point is marked extracted, Voyager 1 writes `frames/<readable id>.frame_record.json` beside the time point's frame folder: every frame's name, size and SHA-256, and for each video part whether the graphics card or the processor decoded it. The record sits beside the frame folder, never inside it, and no frame is ever opened for writing. The shared frame codec can prove a compressed season against this record, frame by frame, so a finished season can be checked against the frames exactly as they were drawn, and the 3D move tool carries the record beside the frames. The closing of a Voyager 2 build checks every pixel of each compressed frame against the frame it was made from; it does not hand this record to the codec yet.
 
 When the frames of a time point are drawn again (after a rewind, or a run with force), the old record is set aside beside the new one as `<readable id>.frame_record.superseded-<YYYYMMDD-HHMMSS>.json` and is never read again; the step 0 log names it. A record that cannot be written never fails the extraction: the step 0 log carries a warning that names the tool that writes the record later, and the frames are kept as they are. A time point extracted before records existed is given one by the same tool, which changes no frame.
+
+### The result of each time point
+
+When the outcome of a time point is final, the launcher (`src/run_phase1.py`) writes `results/<readable id>.json` in its processing folder, in one rename, so the driver can tell three built from four asked without reading a console. `src/time_point_result.py` holds the contract, the decision and the reader. The fields:
+
+| Field | What it holds |
+|---|---|
+| `schema`, `schema_version` | `voyager1_time_point_result`, `1` |
+| `short_id` | the time point, the same as the file name |
+| `outcome` | `built`, `refused` or `failed` |
+| `stage` | where it was decided: `preparation`, `extraction` or `build` |
+| `reason` | empty for built, otherwise one sentence |
+| `written_at` | ISO 8601 with the -04:00 offset |
+| `run_id`, `run_folder` | the driver's run id, and the run record folder under `inprocess/` |
+| `code_commit`, `code_dirty` | the commit the run used, and whether the module folder had unsaved changes (null when unknown) |
+| `processing_folder` | the absolute path of the folder |
+| `extraction` | `status` (`ok`, `refused`, `failed`, `not_run`), `frames` (count in `frames/<readable id>/`), `frame_record` (its path or null) |
+| `build` | `status` (`ok`, `failed`, `not_run`), `exit_code`, `psx`, `chunk_in_project` (true, false or null), `step1_status` (the registry's word) |
+
+The evidence decides, never an exit code alone. A time point is built only when its registry row reads step 1 complete and a chunk with its label is in the saved project, read from the project's own zip files without Metashape. A row step 0 refused or failed carries step 0's own sentence as its reason. A time point the launcher declined (low disk, a lock held by another process, a selection skip) is refused at preparation, or at build when the disk ran low after extraction. A time point the selection skipped because step 1 finished it earlier is judged on the same evidence, so a rerun reports it built without rebuilding it.
+
+A reader counts only a readable `built` result written no earlier than the run it started (`time_point_result.summarize`). A missing file is a gap: Voyager 1 stopped before the outcome was final (the ten-hour limit, a pause, a crash on an earlier time point). A result that cannot be written is said on the console and the run goes on.
 
 ### psx range naming and rename on append
 
