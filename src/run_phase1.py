@@ -880,7 +880,8 @@ def _result_context(args, vicarius_run_dir) -> dict:
 
 
 def _record_result(project_dir, readable_id: str, context: dict, step1_exit=None,
-                   refusal: str = "", refusal_stage: str = "preparation", failure: str = ""):
+                   refusal: str = "", refusal_stage: str = "preparation", failure: str = "",
+                   not_reached: str = ""):
     """Write results/<short id>.json for a time point whose outcome is now final, and say it.
 
     The outcome is decided from the registry row and the files on disk by
@@ -896,9 +897,10 @@ def _record_result(project_dir, readable_id: str, context: dict, step1_exit=None
         extraction = time_point_result.extraction_facts(project_dir, readable_id)
         result = time_point_result.decide(
             readable_id, row, project_dir, extraction, step1_exit, refusal=refusal,
-            refusal_stage=refusal_stage, failure=failure, code=context.get("code"),
+            refusal_stage=refusal_stage, failure=failure, not_reached=not_reached, code=context.get("code"),
             run_id=context.get("run_id") or "", run_folder=context.get("run_folder") or "")
         path = time_point_result.write_result(project_dir, result)
+        context.setdefault("recorded", set()).add(readable_id)
     except Exception as exc:
         # Broad on purpose: a record of the outcome must never become the
         # reason a build stops. Said, so the gap is visible.
@@ -908,6 +910,29 @@ def _record_result(project_dir, readable_id: str, context: dict, step1_exit=None
     said = f"  RESULT {readable_id}: {result['outcome']} at {result['stage']}"
     print(said + (f": {result['reason']}" if result["reason"] else "") + f" ({path})")
     return result
+
+
+def _record_not_reached(rows: list, context: dict, folders: dict, stopped_on: str, error) -> None:
+    """Give every selected time point the run never reached its own result before the run exits.
+
+    Parameters:
+        rows: the selected registry rows.
+        context: the run's result context; its "recorded" set names the time
+            points that already have a result from this run.
+        folders: {(site, transect): processing folder} of the folders this run
+            prepared, used for a row whose own processing_location is blank.
+        stopped_on: the time point the run stopped on.
+        error: what stopped it.
+    """
+    recorded = context.setdefault("recorded", set())
+    for row in rows:
+        readable_id = row["readable_id"]
+        if readable_id in recorded:
+            continue
+        folder = row.get("processing_location") or folders.get((row.get("site"), row.get("transect"))) or ""
+        why = (f"The run stopped on {readable_id} with an error ({error})" if readable_id == stopped_on
+               else f"The run stopped on {stopped_on} ({error}) before {readable_id} began")
+        _record_result(folder, readable_id, context, not_reached=why)
 
 
 def _skip_for_low_disk(readable_id: str, message: str) -> None:
@@ -1889,6 +1914,8 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
     disk_failed = []
     result_context = _result_context(args, vicarius_run_dir)
     _record_skipped_results(skipped, result_context)
+    prepared_folders = {}
+    readable_id = ""
     job_ids = _job_ids(args, rows) if own_project else None
     try:
         for row in rows:
@@ -1935,6 +1962,7 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
                 params_file=getattr(args, "params_file", None),
                 job_ids=job_ids,
             )
+            prepared_folders[(row.get("site"), row.get("transect"))] = project_dir
 
             # Hold the processing lock from here until step 1 launches, so
             # the whole prepare-and-extract window reads as RUNNING to the
@@ -2044,6 +2072,7 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
     except RuntimeError as e:
         elapsed = time.time() - start_time
         print(f"\nERROR: {e}")
+        _record_not_reached(rows, result_context, prepared_folders, readable_id or "the first time point", e)
 
         if VICARIUS_LOGGING and start_event:
             try:

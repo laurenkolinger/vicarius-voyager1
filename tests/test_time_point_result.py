@@ -333,6 +333,27 @@ class ContractTests(_Folder):
 
 
 class SummarizeTests(_Folder):
+    def _built(self, short_id):
+        result = tpr.decide(short_id, {}, self.folder, {"frames": 0, "frame_record": None}, None, refusal="x")
+        result.update(outcome="built", reason="", stage="build",
+                      extraction={"status": "ok", "frames": 1, "frame_record": None},
+                      build={"status": "ok", "exit_code": 0, "psx": "p", "chunk_in_project": True,
+                             "step1_status": "complete"})
+        tpr.write_result(self.folder, result)
+
+    def test_three_successful_chunks_and_one_refusal_produce_a_partial_outcome(self):
+        ids = ["MRS_T1_2023ann", "MRS_T1_2024ann", "MRS_T1_2025_pbl"]
+        for short_id in ids:
+            self._built(short_id)
+        refused = tpr.decide("MRS_T1_2024_pbl", {"notes": "step 0 could not start: in parts", "step1_status": ""},
+                             self.folder, {"frames": 0, "frame_record": None}, 0)
+        tpr.write_result(self.folder, refused)
+        asked = ["MRS_T1_2023ann", "MRS_T1_2024ann", "MRS_T1_2024_pbl", "MRS_T1_2025_pbl"]
+        summary = tpr.summarize(asked, {i: self.folder for i in asked})
+        self.assertEqual((summary["outcome"], summary["built"]), ("partial", ids))
+        self.assertEqual(summary["gaps"], {"MRS_T1_2024_pbl": "MRS_T1_2024_pbl refused at extraction: in parts."})
+        self.assertEqual(tpr.summarize([], {})["outcome"], "nothing_built")
+
     def test_missing_folder_missing_file_and_stale_results_are_gaps(self):
         old = tpr.decide(ID, {}, self.folder, {"frames": 0, "frame_record": None}, None, refusal="x")
         old.update(outcome="built", reason="", written_at="2026-12-01T00:00:00-04:00",
@@ -425,6 +446,7 @@ class LauncherWritesOneResultPerTimePoint(_TcrmpLoopHarness):
                 started = datetime.datetime.now(AST).replace(microsecond=0).isoformat()
                 out = self._run(_args(run_id="RUN_F02"))
                 summary = self._summary(started)
+                self.assertEqual(summary["outcome"], "partial")
                 self.assertEqual(summary["built"], [i for i in FOUR if i != gap], out)
                 self.assertEqual(list(summary["gaps"]), [gap])
                 self.assertIn(words, summary["gaps"][gap])
@@ -440,10 +462,21 @@ class LauncherWritesOneResultPerTimePoint(_TcrmpLoopHarness):
         with self.assertRaises(SystemExit):
             self._run(_args())
         summary = self._summary(started)
-        self.assertEqual(summary["built"], [])
+        self.assertEqual((summary["outcome"], summary["built"]), ("nothing_built", []))
         self.assertIn("failed at build: Step 1 failed with return code 1", summary["gaps"]["MRS_T1_2023ann"])
         for short_id in FOUR[1:]:
-            self.assertIn("wrote no readable result", summary["gaps"][short_id])
+            self.assertIn(f"failed at preparation: The run stopped on MRS_T1_2023ann (Step 1 failed with return "
+                          f"code 1) before {short_id} began", summary["gaps"][short_id])
+
+    def test_an_error_outside_a_step_still_gives_every_selected_time_point_an_outcome(self):
+        self._stand_in_steps()
+        started = datetime.datetime.now(AST).replace(microsecond=0).isoformat()
+        with mock.patch.object(run_phase1, "apply_param_overrides", side_effect=RuntimeError("bad override")):
+            with self.assertRaises(SystemExit):
+                self._run(_args())
+        gaps = self._summary(started)["gaps"]
+        self.assertEqual(list(gaps), FOUR)
+        self.assertIn("The run stopped on MRS_T1_2023ann with an error (bad override)", gaps["MRS_T1_2023ann"])
 
     def test_a_rerun_records_finished_time_points_as_built_without_rebuilding_them(self):
         self._stand_in_steps()
@@ -452,7 +485,8 @@ class LauncherWritesOneResultPerTimePoint(_TcrmpLoopHarness):
         started = datetime.datetime.now(AST).replace(microsecond=0).isoformat()
         out = self._run(_args())
         self.assertEqual(self.mock_run_step1.call_count, 0, out)
-        self.assertEqual(self._summary(started)["built"], FOUR)
+        summary = self._summary(started)
+        self.assertEqual((summary["outcome"], summary["built"]), ("complete", FOUR))
 
     def test_a_result_that_cannot_be_written_is_said_and_the_run_goes_on(self):
         self._stand_in_steps()

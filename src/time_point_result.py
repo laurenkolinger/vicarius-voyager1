@@ -226,7 +226,7 @@ def chunk_in_project(psx, short_id: str) -> tuple:
 
 def decide(short_id: str, row: Mapping, processing_folder, extraction: Mapping, step1_exit: Optional[int],
            refusal: str = "", refusal_stage: str = "preparation", failure: str = "",
-           code: Optional[Mapping] = None, run_id: str = "", run_folder: str = "",
+           not_reached: str = "", code: Optional[Mapping] = None, run_id: str = "", run_folder: str = "",
            chunk_check=chunk_in_project) -> dict:
     """The result of one time point from the evidence, as the contract above.
 
@@ -242,6 +242,8 @@ def decide(short_id: str, row: Mapping, processing_folder, extraction: Mapping, 
         refusal_stage: "preparation" (the default) or "build" (declined
             after step 0, for low disk before step 1).
         failure: a sentence when a step stopped with an error for it.
+        not_reached: a sentence when the run stopped on an earlier time
+            point before this one began; the outcome is failed at preparation.
         code: the run record's code block ({commit, dirty}), when known.
         run_id: the run id the driver passed, when known.
         run_folder: the run record folder's name, when known.
@@ -270,9 +272,10 @@ def decide(short_id: str, row: Mapping, processing_folder, extraction: Mapping, 
     }
     note_kind, note_reason = step0_note(row.get("notes"))
     extracted = frames > 0 and (bool(frame_record) or not note_kind)
-    if refusal:
+    if refusal or not_reached:
         result["extraction"]["status"] = "ok" if extracted else "not_run"
-        result.update(outcome="refused", stage=refusal_stage, reason=_sentence(refusal))
+        outcome, stage = ("refused", refusal_stage) if refusal else ("failed", "preparation")
+        result.update(outcome=outcome, stage=stage, reason=_sentence(refusal or not_reached))
         return validate(result)
     if step1_exit is not None and step1_status == STEP1_COMPLETE:
         found, why = chunk_check(psx, short_id)
@@ -412,9 +415,11 @@ def summarize(asked: Iterable[str], folders: Mapping, not_before: Optional[str] 
             written earlier is from an older run and counts as a gap.
 
     Returns:
-        {"built": [short ids], "gaps": {short id: reason}}, both in the
-        order asked. Nothing that is not a readable built result of this run
-        counts as built.
+        {"outcome", "built": [short ids], "gaps": {short id: reason}}, the
+        lists in the order asked. outcome is "complete" when every time
+        point asked is built, "partial" when some are, "nothing_built" when
+        none is (or none was asked). Nothing that is not a readable built
+        result of this run counts as built.
     """
     if not_before is not None:
         try:
@@ -441,4 +446,8 @@ def summarize(asked: Iterable[str], folders: Mapping, not_before: Optional[str] 
             built.append(short_id)
         else:
             gaps[short_id] = _sentence(f"{short_id} {result['outcome']} at {result['stage']}: {result['reason']}")
-    return {"built": built, "gaps": gaps}
+    if built and not gaps:
+        outcome = "complete"
+    else:
+        outcome = "partial" if built else "nothing_built"
+    return {"outcome": outcome, "built": built, "gaps": gaps}
