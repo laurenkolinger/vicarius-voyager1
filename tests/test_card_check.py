@@ -1,8 +1,9 @@
 """Tests for src/card_check.py and its use in step1.setup_gpu (package V09, narrowed).
 
 Before step 1 builds, the cards Metashape is set to use must be the cards the
-run was granted: CUDA_VISIBLE_DEVICES and the GPU claim of the run, both read
-with the platform's confinement tool. No test calls nvidia-smi, reads the live
+run was granted: CUDA_VISIBLE_DEVICES and the cards_assigned of the run's GPU
+claim, both read with the platform's confinement tool. A claim's own "cards"
+field is what the GPU watcher saw it hold, never its grant. No test calls nvidia-smi, reads the live
 claim file or loads a card: every card list, claim file and /proc read is a
 stand-in.
 """
@@ -50,11 +51,13 @@ class _Claims(unittest.TestCase):
         self.claims_path = os.path.join(self.folder, "gpu_claims.json")
         self.tool = card_check.load_tool()
 
-    def claim(self, cards, pid=PARENT, ticks=None, run_id="batch_x-turn004"):
+    def claim(self, cards, pid=PARENT, ticks=None, run_id="batch_x-turn004", observed=(), raw=False):
+        """Write one claim granted `cards` (indexes, or raw cards_assigned values); `observed` is what the watcher saw."""
         ticks = START_TICKS[pid] if ticks is None else ticks
+        assigned = list(cards) if raw else [LINES[index][1] for index in cards]
         with open(self.claims_path, "w", encoding="utf-8") as handle:
-            json.dump({"claims": {"c1": {"pid": pid, "tier": "voyager", "run_id": run_id, "cards": cards,
-                                         "start_ticks": ticks}}}, handle)
+            json.dump({"claims": {"c1": {"pid": pid, "tier": "voyager", "run_id": run_id, "cards": list(observed),
+                                         "cards_assigned": assigned, "start_ticks": ticks}}}, handle)
 
     def check(self, mask, pin=None, devices=DEVICES, lines=LINES):
         environ = {} if pin is None else {"CUDA_VISIBLE_DEVICES": pin}
@@ -83,7 +86,7 @@ class BeforeBuildTests(_Claims):
         self.assertEqual((verdict["verdict"], verdict["granted"], verdict["selected"]), ("disagree", [0], [0, 1]))
         self.assertEqual(verdict["sentence"],
                          "Step 1 did not start the build because Metashape is set to use cards 0 and 1, but this run "
-                         "was granted card 0 (the claim of run batch_x-turn004 names card 0).")
+                         "was granted card 0 (the claim of run batch_x-turn004 was granted card 0).")
 
     def test_two_granted_cards_agree(self):
         self.claim([0, 1])
@@ -103,7 +106,7 @@ class BeforeBuildTests(_Claims):
         verdict = self.check(0b10, pin="GPU-bbbbbbbb-1111")
         self.assertEqual((verdict["verdict"], verdict["granted"]), ("disagree", []))
         self.assertIn("CUDA_VISIBLE_DEVICES names card 1", verdict["sentence"])
-        self.assertIn("the claim of run batch_x-turn004 names card 0", verdict["sentence"])
+        self.assertIn("the claim of run batch_x-turn004 was granted card 0", verdict["sentence"])
 
     def test_no_card_granted_and_no_claim_cannot_tell_and_asks_nvidia_smi_nothing(self):
         for pin in (None, "", "  "):
@@ -150,8 +153,21 @@ class BeforeBuildTests(_Claims):
         self.assertEqual(verdict["verdict"], "cannot_tell")
         self.assertIn("nvidia-smi exited 9", verdict["sentence"])
 
+    def test_the_cards_a_claim_was_seen_holding_are_never_read_as_its_grant(self):
+        self.claim([0], observed=[0, 1])
+        self.assertEqual(self.check(0b11)["verdict"], "disagree")
+        self.claim([1], observed=[])
+        self.assertEqual(self.check(0b10)["verdict"], "agree")
+
+    def test_a_claim_with_no_card_of_its_own_covers_every_card(self):
+        """The shape of the live Voyager 1 claim: cards_assigned empty, the watcher saw both cards."""
+        self.claim([], observed=[0, 1])
+        verdict = self.check(0b11)
+        self.assertEqual((verdict["verdict"], verdict["granted"]), ("agree", [0, 1]))
+        self.assertIn("names no card of its own, so it covers every card", verdict["sentence"])
+
     def test_hostile_claim_cards_are_not_cards(self):
-        self.claim(["0", None, -1, 7, 2.5, {"card": 0}])
+        self.claim(["GPU-ffffffff-9999", None, 7, {"card": 0}], raw=True)
         verdict = self.check(0b01)
         self.assertEqual((verdict["verdict"], verdict["granted"]), ("disagree", []))
 
@@ -197,8 +213,8 @@ class Step1SetupGpuTests(unittest.TestCase):
 
     def test_a_disagreement_refuses_before_the_build_and_leaves_the_mask(self):
         with open(self.claims_path, "w", encoding="utf-8") as handle:
-            json.dump({"claims": {"c1": {"pid": PARENT, "tier": "voyager", "run_id": "batch_x-turn004", "cards": [0],
-                                         "start_ticks": START_TICKS[PARENT]}}}, handle)
+            json.dump({"claims": {"c1": {"pid": PARENT, "tier": "voyager", "run_id": "batch_x-turn004", "cards": [],
+                                         "cards_assigned": [LINES[0][1]], "start_ticks": START_TICKS[PARENT]}}}, handle)
         with self.assertRaises(self.step1.GpuAssignmentError) as caught:
             self.step1.setup_gpu(DEVICES, run=self.run_stub)
         self.assertIn("Metashape is set to use cards 0 and 1, but this run was granted card 0", str(caught.exception))
