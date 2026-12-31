@@ -9,10 +9,13 @@ Purpose: The checks that let Voyager 1 add one missing time point to a
          goes on only when the saved project's chunk list equals
          --expect-chunks key by key, every built chunk holds photos and a
          model, no other program has the project open, the turn holds the
-         transect, and every file of the project equals the before record
-         the driver wrote (format 1), apart from the files a build may
-         change or add. Each refusal is one sentence that names the exact
-         difference.
+         transect, every file of the project equals the before record the
+         driver wrote (format 1), apart from the three a run changes before
+         the build (the processing lock, status.csv, analysis_params.yaml)
+         and the files a build adds, and the driver's saved copies of the
+         four files a build rewrites, the way back after a cut save, are
+         there and equal the record. Each refusal is one sentence that names
+         the exact difference.
 Inputs:  the flags --continue-project, --expect-chunks, --before-manifest
          and --ids (through run_phase1), the project's files, the before
          record, the process table under /proc, and the registry's hold
@@ -72,6 +75,13 @@ HELD_BY_KEY = "held_by"
 COPY_KEY = "copy"
 # The files a build rewrites in place (the driver's ALLOWED_CHANGED); <stem> is the project's name.
 ALLOWED_CHANGED = (PROCESSING_LOCK, "{stem}.psx", "{stem}.files/" + PROJECT_ZIP, "status.csv", "analysis_params.yaml")
+# The files that may differ from the before record before the build: the launcher's preparation rewrites them.
+# The project file and its index are Metashape's alone and change only in step 1's one save.
+CHANGED_BEFORE_BUILD = (PROCESSING_LOCK, "status.csv", "analysis_params.yaml")
+# The driver keeps a copy of each file a build rewrites beside its before record, in <record folder>/saved/
+# under the file's path in the project: the way back after a cut save (design A3).
+SAVED_FOLDER = "saved"
+SAVED_FILES = ("{stem}.psx", "{stem}.files/" + PROJECT_ZIP, "status.csv", "analysis_params.yaml")
 # The folders a build adds files under, and the files it adds (the driver's ALLOWED_NEW).
 ALLOWED_NEW_FOLDERS = ("{stem}.files/{key}/", "frames/{gap}/", "console/")
 ALLOWED_NEW_FILES = ("frames/{gap}.frame_record.json", "reports/{gap}_step1.pdf", "results/{gap}.json",
@@ -91,12 +101,15 @@ class Continuation:
         expect: the labels the project's chunks must carry, key by key.
         new_ids: the time points to add; exactly one is accepted.
         manifest: the absolute path of the before record the driver wrote.
+        hold_id: the hold this turn wrote on every row of the transect
+            (--hold-id); step 1 refuses a continuation without one.
     """
 
     psx: str
     expect: tuple
     new_ids: tuple
     manifest: str = ""
+    hold_id: str = ""
 
 
 def _sentence(text: str) -> str:
@@ -146,13 +159,14 @@ def require_absolute(path, what: str) -> str:
     return text
 
 
-def from_flags(psx, expect_text, manifest, ids_text) -> Continuation:
+def from_flags(psx, expect_text, manifest, ids_text, hold_id: str = "") -> Continuation:
     """The continuation the flags ask for; ValueError (one sentence) when they cannot be read."""
     ids = tuple(_short_id(part.strip(), "--ids") for part in str(ids_text or "").split(",") if part.strip())
     if not ids:
         raise ValueError("--continue-project needs --ids naming the time point to add")
     return Continuation(psx=require_absolute(psx, "--continue-project"), expect=parse_expect(expect_text),
-                        new_ids=ids, manifest=require_absolute(manifest, "--before-manifest"))
+                        new_ids=ids, manifest=require_absolute(manifest, "--before-manifest"),
+                        hold_id=check_hold_id(hold_id) if hold_id else "")
 
 
 def check_hold_id(text) -> str:
@@ -165,7 +179,8 @@ def check_hold_id(text) -> str:
 
 def to_env(c: Continuation) -> str:
     """The continuation as the text step 1 reads from ENV_NAME."""
-    return json.dumps({"psx": c.psx, "expect": list(c.expect), "new_ids": list(c.new_ids), "manifest": c.manifest})
+    return json.dumps({"psx": c.psx, "expect": list(c.expect), "new_ids": list(c.new_ids), "manifest": c.manifest,
+                       "hold_id": c.hold_id})
 
 
 def from_env(environ: Optional[Mapping] = None) -> Optional[Continuation]:
@@ -187,10 +202,14 @@ def from_env(environ: Optional[Mapping] = None) -> Optional[Continuation]:
     if not isinstance(doc, dict) or not all(isinstance(doc.get(k), str) for k in ("psx", "manifest")) \
             or not all(isinstance(doc.get(k), list) for k in ("expect", "new_ids")):
         raise ValueError(f"{ENV_NAME} does not hold psx, expect, new_ids and manifest")
+    hold_id = doc.get("hold_id", "")
+    if not isinstance(hold_id, str):
+        raise ValueError(f"{ENV_NAME} holds a hold_id that is not text")
     return Continuation(psx=require_absolute(doc["psx"], "The project"),
                         expect=parse_expect(",".join(str(x) for x in doc["expect"])),
                         new_ids=tuple(_short_id(x, "new_ids") for x in doc["new_ids"]),
-                        manifest=require_absolute(doc["manifest"], "The before record"))
+                        manifest=require_absolute(doc["manifest"], "The before record"),
+                        hold_id=check_hold_id(hold_id) if hold_id else "")
 
 
 # --- names (the 3D library's naming3d rules, kept here for Metashape's Python) ---
@@ -562,6 +581,28 @@ def hold_refusal(label: str, rows: Sequence[Mapping], facts_by_id: Mapping, hold
     return ""
 
 
+def transect_hold_refusal(c: Continuation, rows, facts_by_id) -> str:
+    """hold_refusal over the registry rows of the continued transect, "" when every row carries c.hold_id.
+
+    Parameters:
+        rows: every registry row (registry_client.all_rows()), None when the registry could not be read.
+        facts_by_id: every row's facts (registry_client.all_fact_sections_by_id()), or None.
+    """
+    gap = c.new_ids[0] if c.new_ids else ""
+    if not c.hold_id:
+        return _sentence(f"The continuation of {gap} was handed no hold id, so the transect's hold cannot be "
+                         "proven and nothing was built")
+    parts = ID_PARTS.match(gap)
+    if rows is None or facts_by_id is None or parts is None:
+        return _sentence(f"The registry could not be read, so the hold {c.hold_id} on the rows of {gap}'s "
+                         "transect cannot be proven and nothing was built")
+    site, transect = parts.group("site"), parts.group("transect")
+    mine = [row for row in rows if row.get("site") == site and row.get("transect") == transect]
+    if not any(row.get("readable_id") == gap for row in mine):
+        return _sentence(f"The registry holds no row {gap}, so nothing was built")
+    return hold_refusal(f"{site}_{transect}", mine, facts_by_id, c.hold_id)
+
+
 # --- the before record ---------------------------------------------------------------
 
 
@@ -660,6 +701,77 @@ def allowed_changed(stem: str) -> frozenset:
     return frozenset(name.format(stem=stem) for name in ALLOWED_CHANGED)
 
 
+def way_back_refusal(c: Continuation, outcome: str) -> str:
+    """"" when the driver's saved copies are there and equal the before record, else one sentence ending in
+    `outcome`; step 1 asks right before its save, since Metashape's save is in place and not atomic."""
+    try:
+        manifest = checked_path(c.manifest, "The before record")
+        check_way_back(c, read_manifest(manifest, os.path.dirname(c.psx)), outcome)
+    except ContinuationRefused as exc:
+        return str(exc)
+    except (OSError, ValueError) as exc:
+        return _sentence(f"The saved copies of {c.psx} could not be checked ({type(exc).__name__}: {exc}), so "
+                         f"{outcome}")
+    return ""
+
+
+def changed_before_build() -> frozenset:
+    """The files that may differ from the before record at the check before the build."""
+    return frozenset(CHANGED_BEFORE_BUILD)
+
+
+def _stem(psx: str) -> str:
+    """The project's name without its folder and .psx."""
+    name = os.path.basename(psx)
+    return name[:-len(PSX_SUFFIX)] if name.endswith(PSX_SUFFIX) else name
+
+
+def saved_copies(c: Continuation) -> dict:
+    """{path in the project: the driver's saved copy of it}, for the four files a build rewrites.
+
+    The copies sit beside the before record, in <record folder>/saved/ under
+    the file's own path in the project (design A3, the driver's protect stage).
+    """
+    record = os.path.dirname(c.manifest)
+    stem = _stem(c.psx)
+    return {rel: os.path.join(record, SAVED_FOLDER, rel) for rel in (name.format(stem=stem) for name in SAVED_FILES)}
+
+
+def check_way_back(c: Continuation, doc: Mapping, outcome: str = "nothing was built") -> None:
+    """Refuse unless each saved copy is a plain file, reached without a link, equal to its before record line.
+
+    Metashape's save rewrites the project file and its index in place and
+    is not atomic: after a cut save these copies are the way back. Each is
+    compared by size and SHA-256 with the record's line for the file it
+    copies. `outcome` ends each refusal: what was left undone.
+
+    Raises:
+        ContinuationRefused: one sentence naming the copy.
+    """
+    for rel, path in saved_copies(c).items():
+        entry = doc["files"].get(rel)
+        if not isinstance(entry, Mapping) or entry.get("kind") != "file":
+            raise _refused(f"The before record {c.manifest} lists no file {rel}, so its saved copy {path} cannot be "
+                           f"proven as the way back and {outcome}")
+        try:
+            checked_path(path, f"The saved copy of {rel}")
+            info = os.lstat(path)
+        except FileNotFoundError:
+            raise _refused(f"The saved copy of {rel} at {path}, the way back if Metashape's save is cut, is missing, "
+                           f"so {outcome}") from None
+        except OSError as exc:
+            raise _refused(f"The saved copy of {rel} at {path} could not be read ({exc}), so {outcome}") from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise _refused(f"The saved copy of {rel} at {path} is not a plain file, so {outcome}")
+        if info.st_size != entry["size"]:
+            words = f"its size: {entry['size']} bytes in the record, {info.st_size} in the copy"
+        else:
+            words = _hash_one(os.path.join(os.path.dirname(c.manifest), SAVED_FOLDER), rel, entry)
+        if words:
+            raise _refused(f"The saved copy of {rel} at {path} does not match the before record ({words}), so it "
+                           f"is no way back and {outcome}")
+
+
 def allowed_new(rel: str, stem: str, new_key: int, gap_id: str) -> bool:
     """True when `rel` is a file a build of `gap_id` into chunk key `new_key` may add."""
     folders = tuple(f.format(stem=stem, key=new_key, gap=gap_id) for f in ALLOWED_NEW_FOLDERS)
@@ -743,19 +855,23 @@ def _hash_differences(folder: str, entries: Sequence[tuple], workers: int, say: 
 
 
 def compare_with_manifest(doc: Mapping, folder: str, *, stem: str, new_key: int, gap_id: str,
-                          workers: int = HASH_WORKERS, say: Optional[Callable] = None) -> list:
-    """Every way the project folder differs from its before record, beyond what a build may change or add.
+                          workers: int = HASH_WORKERS, say: Optional[Callable] = None,
+                          after_build: bool = False) -> list:
+    """Every way the project folder differs from its before record, beyond what a run may change or add.
 
-    A file of the record, apart from the ones a build rewrites, must be
-    there with the same kind, link target, size, time and SHA-256; a file
-    the record does not list must be one a build of `gap_id` adds. The
-    fingerprints are read only when nothing cheaper differs.
+    A file of the record must be there with the same kind, link target,
+    size, time and SHA-256, apart from the ones that may change: before the
+    build only the processing lock, status.csv and analysis_params.yaml
+    (changed_before_build), after it also the project file and its index
+    (allowed_changed). A file the record does not list must be one a build
+    of `gap_id` adds. The fingerprints are read only when nothing cheaper
+    differs.
 
     Returns:
         The differences as phrases, [] when there is none.
     """
     found, differences = _walk(folder)
-    changing = allowed_changed(stem)
+    changing = allowed_changed(stem) if after_build else changed_before_build()
     to_hash = []
     for rel in sorted(doc["files"]):
         entry = doc["files"][rel]
@@ -836,6 +952,7 @@ def check_continuation(c: Continuation, *, cap: int, frames_dir: str, proc_root:
     _check_record_place(manifest, facts["folder"], facts["label"])
     doc = read_manifest(manifest, facts["folder"])
     _check_manifest_chunks(doc, facts["chunks"])
+    check_way_back(c, doc)
     differences = compare_with_manifest(doc, facts["folder"], stem=facts["stem"], new_key=facts["next_key"],
                                         gap_id=c.new_ids[0], workers=workers, say=say)
     if differences:

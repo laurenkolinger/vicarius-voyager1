@@ -53,6 +53,12 @@ The contract (also in README.md, section "The result of each time point"):
                        gap_fill: what step 1's gap fill of this run did, or
                        null when it did not run in this run (see
                        gap_fill_record); optional, so version 2 holds}
+    continuation      only in a result of a continuation (--continue-project):
+                      {project: the .psx the time point was added to,
+                       before_record: the driver's before_manifest.json,
+                       saved_copies: {path in the project: the driver's saved
+                       copy of it, the way back after a cut save}}; optional,
+                      so version 2 holds
 
 The order step 1 keeps: the proof writes built with step1_status "running"
 and registry_pending true; at the end of the call each time point's registry
@@ -87,6 +93,10 @@ import damaged_files
 
 SCHEMA = "voyager1_time_point_result"
 SCHEMA_VERSION = 2
+CONTINUATION_KEY = "continuation"
+CONTINUATION_FIELDS = ("project", "before_record", "saved_copies")
+MAX_SAVED_COPIES = 8                      # a continuation saves four; more is not one
+MAX_PATH_CHARS = 4096
 RESULTS_FOLDER = "results"
 RESULT_SUFFIX = ".json"
 # Step 1's record of a time point's gap fill, beside its result: <short id>.gap_fill.json.
@@ -270,12 +280,50 @@ def run_identity(run_folder, started_at: str, environ: Optional[Mapping] = None,
     return {"id": f"voyager1_{started.strftime('%Y%m%d-%H%M%S')}_{os.getpid()}", "started_at": started_at}
 
 
+def _path_text(value, what: str) -> str:
+    """`value` when it is an absolute path of at most MAX_PATH_CHARS on one line; ResultError otherwise."""
+    if not isinstance(value, str) or not os.path.isabs(value) or len(value) > MAX_PATH_CHARS \
+            or any(ch in value for ch in "\n\r\x00"):
+        raise ResultError(_sentence(f"The result's {what} {str(value)[:60]!r} is not an absolute path"))
+    return value
+
+
+def continuation_block(project, before_record, saved_copies) -> dict:
+    """The continuation part of a result: the project, the before record and the way back, checked.
+
+    Raises:
+        ResultError: when a path is not absolute or the saved copies are not
+            a small mapping of relative paths to absolute ones.
+    """
+    if not isinstance(saved_copies, Mapping) or not 0 < len(saved_copies) <= MAX_SAVED_COPIES:
+        raise ResultError("The result's continuation.saved_copies is not a mapping of the saved copies.")
+    copies = {}
+    for rel, path in saved_copies.items():
+        if not isinstance(rel, str) or not rel or os.path.isabs(rel) or ".." in rel.split("/"):
+            raise ResultError(_sentence(f"The result's continuation.saved_copies names {str(rel)[:60]!r}, "
+                                        "which is not a path inside the project"))
+        copies[rel] = _path_text(path, f"saved copy of {rel}")
+    return {"project": _path_text(project, "continuation.project"),
+            "before_record": _path_text(before_record, "continuation.before_record"), "saved_copies": copies}
+
+
+def _checked_continuation(block) -> dict:
+    """continuation_block() of a block read back from a file or the environment."""
+    if not isinstance(block, Mapping) or sorted(block) != sorted(CONTINUATION_FIELDS):
+        raise ResultError("The result's continuation part does not hold project, before_record and saved_copies.")
+    return continuation_block(block["project"], block["before_record"], block["saved_copies"])
+
+
 def context_to_env(context: Mapping) -> str:
-    """The run's facts (run, run_folder, setup_run_id, code) as the one text step 1 receives in CONTEXT_ENV."""
+    """The run's facts (run, run_folder, setup_run_id, code, and a continuation's block when there is one) as the
+    one text step 1 receives in CONTEXT_ENV."""
     code = context.get("code") if isinstance(context.get("code"), Mapping) else {}
-    return json.dumps({"run": run_block(context.get("run")), "run_folder": str(context.get("run_folder") or ""),
-                       "setup_run_id": str(context.get("setup_run_id") or ""),
-                       "code": {"commit": code.get("commit"), "dirty": code.get("dirty")}})
+    doc = {"run": run_block(context.get("run")), "run_folder": str(context.get("run_folder") or ""),
+           "setup_run_id": str(context.get("setup_run_id") or ""),
+           "code": {"commit": code.get("commit"), "dirty": code.get("dirty")}}
+    if context.get(CONTINUATION_KEY) is not None:
+        doc[CONTINUATION_KEY] = _checked_continuation(context[CONTINUATION_KEY])
+    return json.dumps(doc)
 
 
 def context_from_env(environ: Optional[Mapping] = None) -> Optional[dict]:
@@ -287,6 +335,8 @@ def context_from_env(environ: Optional[Mapping] = None) -> Optional[dict]:
     try:
         context = json.loads(text)
         context["run"] = run_block(context.get("run"))
+        if context.get(CONTINUATION_KEY) is not None:
+            context[CONTINUATION_KEY] = _checked_continuation(context[CONTINUATION_KEY])
     except Exception:  # silent-ok: a context that does not read means step 1 writes no result; the launcher does
         return None
     return context if isinstance(context.get("code"), Mapping) else None
@@ -554,11 +604,13 @@ def _write_json(path: Path, doc: Mapping) -> None:
 
 
 def _skeleton(short_id: str, processing_folder, run, setup_run_id: str, run_folder: str,
-              code: Optional[Mapping], extraction: Mapping, step1_exit, psx, step1_status: str) -> dict:
-    """A result with every field filled from the run's facts, outcome failed at build until decided."""
+              code: Optional[Mapping], extraction: Mapping, step1_exit, psx, step1_status: str,
+              continuation: Optional[Mapping] = None) -> dict:
+    """A result with every field filled from the run's facts, outcome failed at build until decided; a result of
+    a continuation also names its project, before record and saved copies."""
     code = code if isinstance(code, Mapping) else {}
     run = run_block(run)
-    return {
+    result = {
         "schema": SCHEMA, "schema_version": SCHEMA_VERSION, "short_id": check_short_id(short_id),
         "outcome": "failed", "stage": "build", "reason": "", "reason_code": "", "written_at": now_ast(),
         "run": run_block(run), "setup_run_id": str(setup_run_id or ""), "run_folder": str(run_folder or ""),
@@ -571,10 +623,13 @@ def _skeleton(short_id: str, processing_folder, run, setup_run_id: str, run_fold
                   "step1_status": step1_status, "registry_pending": False, "proven_by": None,
                   "gap_fill": _gap_fill_of_run(processing_folder, short_id, run["id"])},
     }
+    if continuation is not None:
+        result[CONTINUATION_KEY] = _checked_continuation(continuation)
+    return result
 
 
 def proven_build(short_id: str, processing_folder, psx: str, run, setup_run_id: str = "", run_folder: str = "",
-                 code: Optional[Mapping] = None) -> dict:
+                 code: Optional[Mapping] = None, continuation: Optional[Mapping] = None) -> dict:
     """The built result step 1 writes the moment its own check finds the time point's saved chunk.
 
     Step 1's check reopens the saved project and finds the chunk with its
@@ -584,7 +639,7 @@ def proven_build(short_id: str, processing_folder, psx: str, run, setup_run_id: 
     """
     extraction = extraction_facts(processing_folder, short_id)
     result = _skeleton(short_id, processing_folder, run, setup_run_id, run_folder, code, extraction, None,
-                       str(psx), STEP1_RUNNING)
+                       str(psx), STEP1_RUNNING, continuation=continuation)
     result["extraction"]["status"] = "ok"
     result["build"].update(status="ok", chunk_in_project=True, proven_by="step1", registry_pending=True)
     result.update(outcome="built", reason="")
@@ -594,7 +649,8 @@ def proven_build(short_id: str, processing_folder, psx: str, run, setup_run_id: 
 def decide(short_id: str, row: Mapping, processing_folder, extraction: Mapping, step1_exit: Optional[int],
            refusal: str = "", refusal_stage: str = "preparation", failure: str = "",
            not_reached: str = "", run=None, setup_run_id: str = "", run_folder: str = "",
-           code: Optional[Mapping] = None, chunk_check=chunk_in_project) -> dict:
+           code: Optional[Mapping] = None, chunk_check=chunk_in_project,
+           continuation: Optional[Mapping] = None) -> dict:
     """The result of one time point from the evidence, as the contract above.
 
     Parameters:
@@ -616,6 +672,7 @@ def decide(short_id: str, row: Mapping, processing_folder, extraction: Mapping, 
         run: the run block, {id, started_at}; required.
         setup_run_id, run_folder, code: the run's other facts.
         chunk_check: chunk_in_project, replaceable in tests.
+        continuation: continuation_block() of a continuation, or None.
 
     Returns:
         the result mapping, already checked by validate().
@@ -624,7 +681,7 @@ def decide(short_id: str, row: Mapping, processing_folder, extraction: Mapping, 
     step1_status = str(row.get("step1_status") or "")
     psx = str(row.get("psx_file") or "") or None
     result = _skeleton(short_id, processing_folder, run, setup_run_id, run_folder, code, extraction, step1_exit,
-                       psx, step1_status)
+                       psx, step1_status, continuation=continuation)
     note_kind, note_reason, note_code = step0_note(row.get("notes"))
     extracted = result["extraction"]["frames"] > 0 and (bool(result["extraction"]["frame_record"]) or not note_kind)
     if refusal or (not_reached and step1_exit is None):
@@ -692,6 +749,8 @@ def validate(result) -> dict:
         raise ResultError("The result's build.registry_pending is not true or false.")
     if result["build"].get("gap_fill") is not None and not isinstance(result["build"]["gap_fill"], Mapping):
         raise ResultError("The result's build.gap_fill is not a mapping or null.")
+    if CONTINUATION_KEY in result:
+        _checked_continuation(result[CONTINUATION_KEY])
     if not isinstance(result.get("reason"), str) or not isinstance(result.get("reason_code", ""), str):
         raise ResultError("The result's reason or reason_code is not text.")
     if aware_time(result.get("written_at")) is None:
@@ -798,7 +857,8 @@ def record_proven_build(processing_folder, short_id: str, psx: str, environ: Opt
     try:
         result = proven_build(short_id, processing_folder, psx, run=context["run"],
                               setup_run_id=context.get("setup_run_id") or "",
-                              run_folder=context.get("run_folder") or "", code=context.get("code"))
+                              run_folder=context.get("run_folder") or "", code=context.get("code"),
+                              continuation=context.get(CONTINUATION_KEY))
         return write_result(processing_folder, result)
     except Exception as exc:  # silent-ok: say() gives the one line; a record never stops a build
         say(f"The built result of {short_id} could not be written ({type(exc).__name__}: {exc}); "

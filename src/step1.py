@@ -2359,16 +2359,46 @@ def _open_continued(psx_path, cont):
     return doc
 
 
+# What a way-back refusal right before the save leaves undone: the chunk was built in memory only.
+NOT_SAVED = "the built chunk was not saved and the project is left as its last save had it"
+
+
+def _check_hold(cont, transect_id):
+    """Refuse unless every registry row of the transect still carries this turn's hold, read right now.
+
+    Step 1 holds the folder's project lock here, and this runs right before
+    the project is opened, so a hold taken away since the launcher checked
+    it stops the build before Metashape touches the project.
+
+    Raises:
+        continuation.ContinuationRefused: one sentence; nothing is opened.
+    """
+    try:
+        rows, facts = registry_client.all_rows(), registry_client.all_fact_sections_by_id()
+    except Exception as exc:  # silent-ok: the refusal names the error; a hold that cannot be read is not proven
+        raise continuation.ContinuationRefused(
+            f"The registry could not be read ({type(exc).__name__}: {exc}), so the hold {cont.hold_id or 'of this '
+            f'turn'} on the rows of {transect_id}'s transect cannot be proven and nothing was built.") from exc
+    sentence = continuation.transect_hold_refusal(cont, rows, facts)
+    if sentence:
+        raise continuation.ContinuationRefused(sentence)
+    logging.info(f"Every row of {transect_id}'s transect still carries the hold {cont.hold_id}")
+
+
 def continue_model(transect_ids, psx_path, cont):
     """Add the one missing time point of a continuation to its project as a new chunk.
 
-    The project is opened writable and never past another program's lock;
-    a project Metashape cannot open is refused, never quarantined. Its
-    chunks must read exactly as cont.expect. The new chunk is saved only
-    once it is built, and the project is then proven by reopening it; a
-    failed build is never saved, so the project keeps its last save. No
-    chunk is removed or replaced, the project is never renamed, and the
-    last save is the one after the proven build.
+    Right before the project is opened, every row of the transect must
+    still carry cont.hold_id (_check_hold). The project is opened writable
+    and never past another program's lock; a project Metashape cannot open
+    is refused, never quarantined. Its chunks must read exactly as
+    cont.expect. The new chunk is saved only once it is built and only when
+    the driver's saved copies of the files a save rewrites are there and
+    equal the before record (continuation.way_back_refusal), since
+    Metashape's save is in place and not atomic; the project is then proven
+    by reopening it. A failed build is never saved, so the project keeps
+    its last save. No chunk is removed or replaced, the project is never
+    renamed, and the last save is the one after the proven build.
 
     Returns:
         (psx_path, {transect_id: facts}) for a proven build, (psx_path, {})
@@ -2387,9 +2417,10 @@ def continue_model(transect_ids, psx_path, cont):
     if get_transect_status(transect_id).get("Step 1 complete", "False") == "True":
         raise continuation.ContinuationRefused(f"status.csv already reads {transect_id} as built, so nothing was "
                                                "built.")
+    _check_hold(cont, transect_id)
     doc = _open_continued(psx_path, cont)
     logging.info(f"Opened {psx_path} to add {transect_id} after its {len(cont.expect)} built chunk(s)")
-    results = {}
+    results, refusal = {}, ""
     chunk = doc.addChunk()
     facts = process_transect(transect_id, chunk, doc, psx_path)
     if facts is CHUNK_LEFT_WORSE:
@@ -2398,10 +2429,19 @@ def continue_model(transect_ids, psx_path, cont):
         logging.error(f"{transect_id} was not built, and the project {psx_path} is not saved, so its built chunks "
                       "stay exactly as its last save had them")
     else:
-        _save_built_chunk(doc, chunk, transect_id, facts, psx_path, results)
+        refusal = continuation.way_back_refusal(cont, NOT_SAVED)
+        if refusal:
+            logging.error(refusal)
+        else:
+            logging.info(f"The way back is there: the saved copies of {psx_path} in "
+                         f"{os.path.dirname(cont.manifest)}/{continuation.SAVED_FOLDER} equal the before record")
+            _save_built_chunk(doc, chunk, transect_id, facts, psx_path, results)
     chunk = None
     doc = None
     gc.collect()
+    if refusal:
+        registry_failure(transect_id, refusal)
+        raise continuation.ContinuationRefused(refusal)
     if results:
         try:
             _finish_registry(results, psx_path)

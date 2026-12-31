@@ -526,7 +526,13 @@ class BeforeRecordRefusalTests(_Project):
                 if line["path"] in (f"{STEM}.psx", f"{STEM}.files/project.zip"):
                     line["sha256"], line["size"] = "0" * 64, line["size"] + 1
         manifest = write_manifest(self.psx, edit=lie)
-        self.refused("differs from the before record", manifest=manifest)
+        # The way back is checked first: the saved copies no longer equal such a record.
+        self.refused("does not match the before record", manifest=manifest)
+        doc = continuation.read_manifest(str(manifest), str(self.folder))
+        found = continuation.compare_with_manifest(doc, str(self.folder), stem=STEM, new_key=3, gap_id=GAP)
+        self.assertEqual([phrase.split(" (")[0] for phrase in found],
+                         [f"{STEM}.files/project.zip differs from the before record",
+                          f"{STEM}.psx differs from the before record"])
 
     def test_only_the_lock_status_and_parameters_may_differ_before_the_build(self):
         self.assertEqual(sorted(continuation.changed_before_build()),

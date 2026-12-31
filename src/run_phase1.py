@@ -48,6 +48,7 @@ from pathlib import Path
 import yaml
 
 import continuation
+import step0_naming
 import damaged_files
 import gap_fill
 import gpu_claim
@@ -175,6 +176,9 @@ _RESULT_ENV = {}
 # the registry facts section CONTINUATION_SECTION; step 1 gets the continuation through _CONTINUATION_ENV.
 CONTINUATION_SECTION = continuation.HOLD_SECTION
 CONTINUATION_REFUSED_EXIT = 2
+# The parser's group of the flags a continuation takes; module.yaml declares each of them for the runner as a
+# hidden parameter (tests/test_cli_contract.py), and only a run the driver started may use them.
+CONTINUATION_GROUP = "continuation (sent only by the driver)"
 DEFAULT_MAX_CHUNKS_PER_PSX = 4
 _CONTINUATION_ENV = {}
 RUN_RECORD = "analysis_params.yaml"
@@ -945,6 +949,10 @@ def _result_context(args, vicarius_run_dir, started_at: str) -> dict:
                "setup_run_id": getattr(args, "run_id", None) or "", "code": code,
                "home": Path(vicarius_run_dir) if vicarius_run_dir else None,
                "owned": set(), "recorded": set(), "step1_exit": {}}
+    continuing = getattr(args, "continuation", None)
+    if continuing is not None:
+        context["continuation"] = time_point_result.continuation_block(
+            continuing.psx, continuing.manifest, continuation.saved_copies(continuing))
     _RESULT_ENV.clear()
     _RESULT_ENV[time_point_result.CONTEXT_ENV] = time_point_result.context_to_env(context)
     home = f"{context['home']}/results/" if context["home"] else "nowhere (this run has no run folder)"
@@ -975,7 +983,7 @@ def _record_result(readable_id: str, context: dict, folder=None, step1_exit=None
         result = time_point_result.decide(
             readable_id, row, evidence, extraction, step1_exit, refusal=refusal, refusal_stage=refusal_stage,
             failure=failure, not_reached=not_reached, run=context["run"], setup_run_id=context["setup_run_id"],
-            run_folder=context["run_folder"], code=context.get("code"))
+            run_folder=context["run_folder"], code=context.get("code"), continuation=context.get("continuation"))
         target = folder if folder and str(folder) in context["owned"] else context.get("home")
         if target is None:
             print(f"  RESULT {readable_id}: {result['outcome']} at {result['stage']}"
@@ -2824,25 +2832,26 @@ def build_parser() -> argparse.ArgumentParser:
         "timepoints in a processing folder and psx of their own, never in another season set's, and count "
         "only their own chunks against processing.max_chunks_per_psx. Off by default.",
     )
-    parser.add_argument(
+    continuing = parser.add_argument_group(CONTINUATION_GROUP)
+    continuing.add_argument(
         "--continue-project", dest="continue_project", type=str, default=None, metavar="PSX",
         help="TCRMP mode, sent only by the driver: add the one time point named by --ids to this built "
         "project (an absolute .psx path) as a new chunk, never rebuilding, renaming or removing a chunk "
         "already in it. Needs --expect-chunks, --before-manifest and --hold-id; refused (exit 2) before "
         "Metashape starts when the project is not exactly as recorded.",
     )
-    parser.add_argument(
+    continuing.add_argument(
         "--expect-chunks", dest="expect_chunks", type=str, default=None, metavar="IDS",
         help="With --continue-project: the comma-separated labels the project's chunks must carry, in key "
         "order, e.g. BTY_T2_2023ann,BTY_T2_2024ann,BTY_T2_2025_pbl.",
     )
-    parser.add_argument(
+    continuing.add_argument(
         "--before-manifest", dest="before_manifest", type=str, default=None, metavar="PATH",
         help="With --continue-project: the driver's before record of the project folder, an absolute path "
         "<transect folder>/record/continuation_<YYYYMMDD-HHMMSS>/before_manifest.json; every file must "
         "still match it apart from what a build may change or add.",
     )
-    parser.add_argument(
+    continuing.add_argument(
         "--hold-id", dest="hold_id", type=str, default=None, metavar="ID",
         help="The hold this turn wrote on the transect's registry rows (<batch id>/turn<NNN>): a hold "
         "carrying it lets this run through, any other hold refuses. Required with --continue-project, "
@@ -2882,24 +2891,30 @@ def validate_continuation(args):
 
     Raises:
         ValueError: one sentence, for a companion flag without
-            --continue-project, a missing companion, a flag a continuation
-            never runs with, or a path that is not absolute.
+            --continue-project, a continuation in a run the driver did not
+            start (step0_naming.started_by_driver), a missing companion, a
+            flag a continuation never runs with, or a path that is not
+            absolute.
     """
     psx = getattr(args, "continue_project", None)
     companions = (("--expect-chunks", getattr(args, "expect_chunks", None)),
                   ("--before-manifest", getattr(args, "before_manifest", None)))
     if psx is None:
-        for flag, value in companions:
+        for flag, value in companions + (("--hold-id", getattr(args, "hold_id", None)),):
             if value is not None:
                 raise ValueError(f"{flag} is used only with --continue-project")
         return None
+    if not step0_naming.started_by_driver():
+        raise ValueError(f"--continue-project is sent only by the driver's recovery of a missing time point, and "
+                         f"this run was not started by the driver ({step0_naming.STARTED_BY_ENV} does not say "
+                         f"{step0_naming.DRIVER}), so nothing was touched")
     for flag, value in companions + (("--hold-id", args.hold_id), ("--ids", getattr(args, "ids", None))):
         if not value:
             raise ValueError(f"--continue-project needs {flag}")
     if getattr(args, "force", False) or getattr(args, "own_project_per_job", False) or not args.tcrmp:
         raise ValueError("A continuation adds one missing time point to a built project in registry mode, so "
                          "it never runs with --force, --own-project-per-job or --no-tcrmp")
-    return continuation.from_flags(psx, args.expect_chunks, args.before_manifest, args.ids)
+    return continuation.from_flags(psx, args.expect_chunks, args.before_manifest, args.ids, hold_id=args.hold_id)
 
 
 def validate_reference_projects(text, own_project_per_job: bool) -> list:
