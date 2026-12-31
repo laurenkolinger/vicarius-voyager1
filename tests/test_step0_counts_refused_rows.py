@@ -263,6 +263,22 @@ class AMissingRecordingIsRefusedWithWhatToDo(RefusedRowTestCase):
         self.assertTrue(notes[0].endswith("so copy that recording into the folder and run this time point again."))
         self.assertIn((("MRS_T1_2023ann", {"stage": "failed"})), self.updates)
 
+    def test_a_folder_that_cannot_be_reached_is_said_as_such(self):
+        row = self._row("MRS_T1_2023ann", MERGED)
+        self._stub_registry([row])
+        notes = []
+        gone = os.path.join(self.project_dir, "unmounted_share", "MRS_T1_2023ann")
+        with mock.patch.object(self.step0, "registry_note", side_effect=lambda rid, text: notes.append(text)), \
+                mock.patch.object(self.step0.registry_client, "stage", return_value=None), \
+                mock.patch.object(self.step0.videos, "probe", side_effect=RuntimeError("ffprobe exited 1")):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                _, success = self.step0.process_timepoint("MRS_T1_2023ann", [os.path.join(gone, MERGED)], row=row)
+        self.assertFalse(success)
+        self.assertEqual(notes, [f"step 0 could not start: [recording_folder_unreachable] MRS_T1_2023ann was not "
+                                 f"extracted because the folder {gone}, which should hold its recording {MERGED}, "
+                                 "cannot be reached, so reconnect the storage that holds it and run this time point "
+                                 "again."])
+
     def test_a_probe_that_fails_on_a_recording_that_is_there_keeps_its_own_error(self):
         row = self._row("MRS_T1_2023ann", MERGED)
         self._stub_registry([row])

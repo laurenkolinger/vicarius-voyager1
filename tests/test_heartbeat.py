@@ -492,6 +492,61 @@ class TimerAndProgressTests(_Beat):
             self.beat.progress("Gap fill round 1 for X", 4.0)
         self.assertEqual(self.assess()["verdict"], "stalled")
 
+    def test_a_crawl_of_one_hundredth_every_ten_minutes_never_reads_stalled(self):
+        """F1: 8.20 to 8.30 a hundredth at a time, every ten minutes, a core busy all along: slow, never stalled."""
+        label = "Gap fill round 1 for BTY_T1_2023ann"
+        self.beat.phase("aligning")
+        self.beat.progress(label, 8.20)
+        words = set()
+        for minute in range(1, 100 + 60):
+            self.clock.advance(60)
+            self.cpu.seconds += 900
+            if minute % 10 == 0 and minute <= 100:
+                self.beat.progress(label, (820 + minute // 10) / 100)
+            self.beat.tick()
+            verdict = self.assess()
+            self.assertIn(verdict["verdict"], ("running", "slow"), (minute, verdict["sentence"]))
+            words.add(verdict["verdict"])
+        self.assertEqual(words, {"running", "slow"})
+        self.assertEqual((self.beat.state["progress_value"], self.beat.state["percent"]), (8.3, 8))
+
+    def test_every_hundredth_from_0_to_100_counts_as_progress(self):
+        """F1: each of the 10,000 steps of one hundredth is progress, whichever way the float was made."""
+        for name, value_of in (("k / 100", lambda k: k / 100), ("k * 0.01", lambda k: k * 0.01),
+                               ("0.01 added up", None)):
+            with self.subTest(name):
+                beat = heartbeat.Heartbeat(os.path.join(self.folder, f"sweep{len(name)}.json"), ID,
+                                           clock=self.clock.tick, now=self.clock.now, cpu=self.cpu.read,
+                                           environ={})
+                beat.progress("Building mesh for X", 0.0)
+                running, missed = 0.0, []
+                for k in range(1, 10001):
+                    self.clock.advance(1)
+                    running += 0.01
+                    beat.progress("Building mesh for X", running if value_of is None else value_of(k))
+                    if beat.state["last_progress_at"] != self.clock.now().isoformat():
+                        missed.append(k)
+                self.assertEqual(missed, [], f"{len(missed)} steps of one hundredth not counted")
+                self.assertEqual((beat.state["percent"], beat.state["progress_value"]), (100, 100.0))
+
+    def test_a_value_that_repeats_or_goes_down_is_not_progress(self):
+        """F1: a repeat and a drop are not progress; a drop is the call beginning again, so its next rise is."""
+        label = "Building depth maps for X"
+        self.beat.progress(label, 50.0)
+        start = self.clock.now().isoformat()
+        self.clock.advance(60)
+        self.beat.progress(label, 50.0)
+        self.clock.advance(60)
+        self.beat.progress(label, 49.99)
+        self.clock.advance(60)
+        self.beat.progress(label, 12.5)
+        self.assertEqual((self.beat.state["last_progress_at"], self.beat.state["last_change_at"]), (start, start))
+        self.assertEqual((self.beat.state["progress_value"], self.beat.state["percent"]), (12.5, 12))
+        self.clock.advance(60)
+        self.beat.progress(label, 12.51)
+        self.assertEqual(self.beat.state["last_progress_at"], self.clock.now().isoformat())
+        self.assertEqual(self.beat.state["last_change_at"], start)
+
     def test_the_ticker_thread_writes_on_its_own_and_stops(self):
         beat = heartbeat.Heartbeat(os.path.join(self.folder, "t.heartbeat.json"), ID, min_interval_s=0,
                                    cpu=self.cpu.read, environ={})

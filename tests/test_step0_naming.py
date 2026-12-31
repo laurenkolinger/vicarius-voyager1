@@ -3,6 +3,7 @@ frame-count helpers used by step0.py before any ffmpeg call. No config import
 (config.py has import-time argv/filesystem side effects), no Metashape.
 """
 import os, sys, unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(os.path.dirname(HERE), "src")
@@ -135,19 +136,39 @@ class IdentityForTests(unittest.TestCase):
             "readable_id": "BTY_T2_2024_pbl",
         }
         with self.assertRaises(ValueError) as caught:
-            step0_naming.identity_for(row=row, tcrmp=True)
+            step0_naming.identity_for(row=row, tcrmp=True, environ={})
         text = str(caught.exception)
         self.assertEqual(
             text,
             "BTY_T2_2024_pbl was not extracted because its recording is in 4 parts "
             "(TCRMP20240417_demo_BTY_T2_1.MP4 to TCRMP20240417_demo_BTY_T2_4.MP4) that have not been "
-            "joined into one file, and Voyager 1 does not build from parts, so join them into one recording "
-            "and run this time point again.")
+            "joined into one file, and Voyager 1 does not build from parts, so join them by hand into one "
+            "recording and run this time point again.")
         self.assertEqual(text.count(". "), 0)
-        # Only what Voyager 1 knows: nothing about what another part of VICARIUS does or will do.
         for jargon in ("original_videos", "step0", "multi-part", "atlasprep", ";", "driver", "intake", "will"):
             self.assertNotIn(jargon, text)
         self.assertEqual(caught.exception.code, "recording_in_parts")
+
+    def test_a_run_the_driver_started_is_told_the_driver_s_merge_step_joins_the_parts(self):
+        row = {"original_videos": "A_1.MP4;A_2.MP4", "readable_id": "MRS_T1_2023ann"}
+        from_driver = {"VOYAGER1_RUN_ID": "batch_20261228-172213-turn006"}
+        with self.assertRaises(ValueError) as caught:
+            step0_naming.identity_for(row=row, tcrmp=True, environ=from_driver)
+        self.assertEqual(str(caught.exception),
+                         "MRS_T1_2023ann was not extracted because its recording is in 2 parts (A_1.MP4 to "
+                         "A_2.MP4) that have not been joined into one file, and Voyager 1 does not build from "
+                         "parts, so the driver's merge step joins them into one recording before this time "
+                         "point is built.")
+        self.assertNotIn("by hand", str(caught.exception))
+        for caller in ({"VOYAGER1_RUN_ID": "run_20261231_055000"}, {"VOYAGER1_RUN_ID": ""}, {}):
+            with self.subTest(caller=caller):
+                with self.assertRaises(ValueError) as other:
+                    step0_naming.identity_for(row=row, tcrmp=True, environ=caller)
+                self.assertIn("so join them by hand into one recording", str(other.exception))
+        with mock.patch.dict(os.environ, from_driver):
+            with self.assertRaises(ValueError) as read_from_process:
+                step0_naming.identity_for(row=row, tcrmp=True)
+        self.assertIn("the driver's merge step joins them", str(read_from_process.exception))
 
     def test_the_refusal_note_carries_a_stable_reason_code_beside_the_sentence(self):
         row = {"original_videos": "A_1.MP4;A_2.MP4", "readable_id": "MRS_T1_2023ann"}
@@ -225,6 +246,13 @@ class MissingRecordingTests(unittest.TestCase):
         for word in ("driver", "intake", ";", ". "):
             self.assertNotIn(word, sentence[:-1])
         exc = step0_naming.RecordingMissing(sentence)
+        gone = step0_naming.unreachable_folder_refusal("MRS_T1_2023ann", "/mnt/tear/gone/MRS_T1_2023ann/X.MOV")
+        self.assertEqual(gone, "MRS_T1_2023ann was not extracted because the folder /mnt/tear/gone/MRS_T1_2023ann, "
+                               "which should hold its recording X.MOV, cannot be reached, so reconnect the storage "
+                               "that holds it and run this time point again.")
+        self.assertNotIn("copy", gone)
+        self.assertEqual(step0_naming.refusal_reason(step0_naming.RecordingFolderUnreachable(gone)),
+                         "[recording_folder_unreachable] " + gone)
         self.assertEqual(step0_naming.refusal_reason(exc), "[recording_missing] " + sentence)
         self.assertEqual(step0_naming.RECORDING_MISSING, "recording_missing")
 
