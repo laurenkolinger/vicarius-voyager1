@@ -45,6 +45,7 @@ with stage="failed" and a note, so the atlas stops counting it as live.
 """
 
 import os
+import pwd
 import sys
 import math
 import logging
@@ -68,10 +69,11 @@ import frame_record
 import manifest
 import registry_client
 import videos
-from step0_naming import (RecordingFolderMissing, RecordingFolderUnreachable, RecordingMissing,
-                         effective_frame_count, frame_output_pattern, identity_for, lone_part_note,
-                         missing_folder_refusal, missing_recording_refusal, names_a_single_part, refusal_reason,
-                         unreachable_folder_refusal)
+from step0_naming import (RecordingFolderMissing, RecordingFolderNotReadable, RecordingFolderUnreachable,
+                         RecordingMissing, RecordingNotReadable, effective_frame_count, folder_not_readable_refusal,
+                         frame_output_pattern, identity_for, lone_part_note, missing_folder_refusal,
+                         missing_recording_refusal, names_a_single_part, recording_not_readable_refusal,
+                         refusal_reason, unreachable_folder_refusal)
 
 # Configure logging
 logging.basicConfig(
@@ -133,19 +135,28 @@ def _probe_recording(readable_id, path):
     """videos.probe(path); when the probe fails because the recording is not there, a refusal that says so.
 
     ffprobe always fails on a file that does not exist; its own message
-    names the path but not what to do. A folder that cannot be reached (its
-    storage gone, see _folder_unreachable) gets RecordingFolderUnreachable,
-    a folder that does not exist gets RecordingFolderMissing, and a folder
-    that is there without the file gets RecordingMissing, each with its
-    sentence from step0_naming. A probe that fails on a file that is there
-    raises its own error unchanged.
+    names the path but not what to do. Checked in this order, each with
+    its sentence from step0_naming: a folder on the way that the account
+    Voyager 1 runs as may not read (RecordingFolderNotReadable, naming that
+    folder and the account), a recording that is there but may not be read
+    (RecordingNotReadable), a folder that is there without the file
+    (RecordingMissing), a folder whose storage is gone
+    (RecordingFolderUnreachable, see _folder_unreachable), and a folder
+    that does not exist (RecordingFolderMissing). A probe that fails on a
+    file that is there and may be read raises its own error unchanged.
     """
     try:
         return videos.probe(path)
     except Exception as exc:
-        if os.path.isfile(path):
-            raise
         folder = os.path.dirname(path) or "."
+        blocked = _first_unreadable_folder(folder)
+        if blocked is not None:
+            raise RecordingFolderNotReadable(
+                folder_not_readable_refusal(readable_id, path, blocked, _account())) from exc
+        if os.path.isfile(path):
+            if not os.access(path, os.R_OK):
+                raise RecordingNotReadable(recording_not_readable_refusal(readable_id, path, _account())) from exc
+            raise
         if os.path.isdir(folder):
             raise RecordingMissing(missing_recording_refusal(readable_id, path)) from exc
         if _folder_unreachable(folder):
@@ -153,13 +164,46 @@ def _probe_recording(readable_id, path):
         raise RecordingFolderMissing(missing_folder_refusal(readable_id, path)) from exc
 
 
+def _account():
+    """The name of the account this process runs as, or its number when the name cannot be read."""
+    try:
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except (KeyError, OSError):
+        return str(os.geteuid())
+
+
+def _first_unreadable_folder(folder):
+    """The first folder, from the top down, on the way into folder that this account may not enter, or None.
+
+    The walk stops with None at the first part that is not a folder (it is
+    missing or its storage is gone; the other refusals say which), so only
+    a folder that is there and refuses this account is ever named.
+    """
+    current = os.path.abspath(folder)
+    parts = []
+    while True:
+        parts.append(current)
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    for candidate in reversed(parts):
+        if not os.path.isdir(candidate):
+            return None
+        if not os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
 def _folder_unreachable(folder):
     """True when folder is not there because its storage is gone, False when it simply does not exist.
 
     Walking up from folder: a folder that errors other than "no such file"
-    (a dropped network share, an I/O error) or a link that points nowhere
-    is storage gone; reaching a folder that is there, through ordinary
-    "no such file" answers, means the folder was never made.
+    or "permission denied" (a dropped network share, an I/O error) or a
+    link that points nowhere is storage gone; reaching a folder that is
+    there, through ordinary "no such file" answers, means the folder was
+    never made. A permission error is never storage gone: the caller names
+    it first (_first_unreadable_folder).
     """
     current = os.path.abspath(folder)
     while True:
@@ -168,7 +212,7 @@ def _folder_unreachable(folder):
         try:
             os.stat(current)
             return False
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError):
             parent = os.path.dirname(current)
             if parent == current:
                 return False

@@ -123,6 +123,8 @@ RECORDING_IN_PARTS = "recording_in_parts"
 RECORDING_MISSING = "recording_missing"
 RECORDING_FOLDER_UNREACHABLE = "recording_folder_unreachable"
 RECORDING_FOLDER_MISSING = "recording_folder_missing"
+RECORDING_FOLDER_NOT_READABLE = "recording_folder_not_readable"
+RECORDING_NOT_READABLE = "recording_not_readable"
 # Who started the run: VOYAGER1_STARTED_BY=driver is the driver's own word for it.
 STARTED_BY_ENV = "VOYAGER1_STARTED_BY"
 DRIVER = "driver"
@@ -154,6 +156,18 @@ class RecordingFolderMissing(RecordingMissing):
     """Step 0 refuses a time point whose recording's folder does not exist; `code` is RECORDING_FOLDER_MISSING."""
 
     code = RECORDING_FOLDER_MISSING
+
+
+class RecordingFolderNotReadable(RecordingMissing):
+    """Step 0 refuses a time point when a folder on the way to its recording may not be read; `code` names that."""
+
+    code = RECORDING_FOLDER_NOT_READABLE
+
+
+class RecordingNotReadable(RecordingMissing):
+    """Step 0 refuses a time point whose recording is there but may not be read; `code` is RECORDING_NOT_READABLE."""
+
+    code = RECORDING_NOT_READABLE
 
 
 def started_by_driver(environ=None):
@@ -261,6 +275,44 @@ def missing_folder_refusal(readable_id, path):
     return (f"{readable_id} was not extracted because the folder {folder or '.'}, which should hold its recording "
             f"{name}, does not exist, so put the recording in that folder or correct the time point's video folder, "
             "and run this time point again.")
+
+
+def folder_not_readable_refusal(readable_id, path, blocked, account):
+    """The one sentence step 0 gives when the account it runs as may not read a folder on the way to the recording.
+
+    Parameters:
+        readable_id: the time point.
+        path: the recording step 0 was given.
+        blocked: the first folder on the way to it that the account may not read.
+        account: the name of the account Voyager 1 runs as.
+
+    Example:
+        folder_not_readable_refusal("MRS_T1_2023ann", "/a/b/X.MOV", "/a", "bizon")
+        gives "MRS_T1_2023ann was not extracted because the account bizon
+        that Voyager 1 runs as may not read the folder /a, on the way to its
+        recording X.MOV in /a/b, so give bizon read access to that folder
+        and run this time point again."
+    """
+    folder, name = os.path.split(str(path))
+    where = (f"which holds its recording {name}" if os.path.normpath(str(blocked)) == os.path.normpath(folder)
+             else f"on the way to its recording {name} in {folder}")
+    return (f"{readable_id} was not extracted because the account {account} that Voyager 1 runs as may not read the "
+            f"folder {blocked}, {where}, so give {account} read access to that folder and run this time point again.")
+
+
+def recording_not_readable_refusal(readable_id, path, account):
+    """The one sentence step 0 gives when the recording is there but the account it runs as may not read it.
+
+    Example:
+        recording_not_readable_refusal("MRS_T1_2023ann", "/a/b/X.MOV", "bizon")
+        gives "MRS_T1_2023ann was not extracted because the account bizon
+        that Voyager 1 runs as may not read its recording X.MOV in /a/b, so
+        give bizon read access to that file and run this time point again."
+    """
+    folder, name = os.path.split(str(path))
+    return (f"{readable_id} was not extracted because the account {account} that Voyager 1 runs as may not read its "
+            f"recording {name} in {folder or '.'}, so give {account} read access to that file and run this time "
+            "point again.")
 
 
 def refusal_reason(exc):

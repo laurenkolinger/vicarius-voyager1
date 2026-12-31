@@ -278,9 +278,9 @@ class MissingRecordingTests(unittest.TestCase):
         self.assertEqual(file_held, "MRS_T1_2023ann was not extracted because the account bizon that Voyager 1 runs as "
                                     "may not read its recording X.MOV in /mnt/tear/3d/v, so give bizon read access to "
                                     "that file and run this time point again.")
-        for sentence in (held, here, file_held):
+        for permission_sentence in (held, here, file_held):
             for wrong in ("copy", "reconnect", ";"):
-                self.assertNotIn(wrong, sentence)
+                self.assertNotIn(wrong, permission_sentence)
         self.assertEqual(step0_naming.refusal_reason(step0_naming.RecordingFolderNotReadable(held)),
                          "[recording_folder_not_readable] " + held)
         self.assertEqual(step0_naming.refusal_reason(step0_naming.RecordingNotReadable(file_held)),

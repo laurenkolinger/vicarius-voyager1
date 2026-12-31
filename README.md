@@ -117,7 +117,7 @@ The fields (schema `voyager1_time_point_result`, version 2):
 | `outcome` | `built`, `refused` or `failed` |
 | `stage` | where it was decided: `preparation`, `extraction` or `build` |
 | `reason` | empty for built (unless the end of the step 1 call failed), otherwise one sentence |
-| `reason_code` | a stable code beside the sentence, such as `recording_in_parts`, `recording_missing`, `recording_folder_missing` or `recording_folder_unreachable`, or empty |
+| `reason_code` | a stable code beside the sentence, such as `recording_in_parts`, `recording_missing`, `recording_not_readable`, `recording_folder_missing`, `recording_folder_not_readable` or `recording_folder_unreachable`, or empty |
 | `written_at` | ISO 8601 with the -04:00 offset |
 | `run` | `id`: `VOYAGER1_RUN_ID` when the caller set it, otherwise the run folder's own id (the `id` in its `project.json`, else the folder's name); `started_at`: when the run started, ISO 8601 with its offset |
 | `setup_run_id`, `run_folder` | the `--run-id` of the Voyager 1 setup page, and the run record folder under `inprocess/` |
