@@ -1084,11 +1084,11 @@ def check_temp_free_space(min_gb=None):
     except OSError as e:
         raise RuntimeError(f"Cannot stat TMPDIR={tmpdir}: {e}")
     free_gb = free_bytes / (1024 ** 3)
-    logging.info(f"Temp volume free space: {free_gb:.1f} GB at {tmpdir}")
+    logging.info(f"Temp volume free space: {free_gb:.1f} GiB at {tmpdir}")
     if free_gb < min_gb:
         raise RuntimeError(
-            f"Refusing to start: only {free_gb:.1f} GB free at {tmpdir}, "
-            f"need at least {min_gb} GB for Metashape intermediates. "
+            f"Refusing to start: only {free_gb:.1f} GiB free at {tmpdir}, "
+            f"need at least {min_gb} GiB for Metashape intermediates. "
             f"Free space or point TMPDIR at a larger volume "
             f"(export TMPDIR=/path/with/space before launching)."
         )

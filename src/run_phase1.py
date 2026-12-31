@@ -813,11 +813,11 @@ def read_min_free_disk_gb(project_dir: Path) -> float:
     except Exception as exc:
         # Say which floor is actually in force. A params file that cannot be
         # read silently reverted to the default before, so a run configured to
-        # stop at 500 GB would happily fill the disk to the built-in figure
+        # stop at 500 GiB would happily fill the disk to the built-in figure
         # instead. Same shape as the 2026-09-06 registry failure: a caught
         # error became a wrong answer with nobody told.
         logging.warning("The disk floor could not be read from %s (%s: %s), so this run uses the "
-                        "built-in default of %s GB.", params_path, type(exc).__name__, exc,
+                        "built-in default of %s GiB.", params_path, type(exc).__name__, exc,
                         DEFAULT_MIN_FREE_DISK_GB)
         return float(DEFAULT_MIN_FREE_DISK_GB)
 
@@ -844,8 +844,8 @@ def check_free_disk(project_dir: Path):
     if free_gb >= min_gb:
         return None
     return (
-        f"not enough free disk space for {project_dir}: {free_gb:.1f} GB "
-        f"free, at least {min_gb:g} GB required (processing.min_free_disk_gb)"
+        f"not enough free disk space for {project_dir}: {free_gb:.1f} GiB "
+        f"free, at least {min_gb:g} GiB required (processing.min_free_disk_gb)"
     )
 
 

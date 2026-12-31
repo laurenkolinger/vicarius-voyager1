@@ -147,7 +147,7 @@ parameters:
     analysis_path: "processing.min_free_disk_gb"
     description: >-
       Last-line disk guard. Before a timepoint's frame extraction and again
-      before its Metashape build, the run checks how many GB are free on the
+      before its Metashape build, the run checks how many GiB are free on the
       drive that holds the processing folder; below this number the timepoint
       is skipped (marked failed with the reason) and the run continues with
       the rest. The sync driver is expected to manage space; this failsafe

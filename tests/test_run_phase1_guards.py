@@ -127,7 +127,7 @@ class DiskCheckUnitTests(unittest.TestCase):
             message = run_phase1.check_free_disk(self.project_dir)
         self.assertEqual(
             message,
-            f"not enough free disk space for {self.project_dir}: 50.0 GB "
+            f"not enough free disk space for {self.project_dir}: 50.0 GiB "
             "free, at least 200 GiB required (processing.min_free_disk_gb)",
         )
 
