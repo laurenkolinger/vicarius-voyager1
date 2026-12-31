@@ -224,23 +224,36 @@ class TimeLimitTests(unittest.TestCase):
                           result["unaligned_listed_all"]), ([], "done", 0, [], True))
 
     def test_the_real_rounds_of_the_job_logs(self):
-        """The 13 finished rounds: 12 end well under the limit, BTY_T1's 494-minute round stops at its first call past 90."""
+        """Every round the job logs hold, 38 in 18 logs: the 37 that ended never trip, and BTY_T1_2023ann's
+        494-minute round of 2026-12-28, which never ended, stops at its first call past 90 minutes."""
         with open(REAL_ROUNDS, encoding="utf-8") as handle:
-            rounds = json.load(handle)["rounds"]
-        self.assertEqual(len(rounds), 13)
+            fixture = json.load(handle)
+        rounds = fixture["rounds"]
+        self.assertEqual(len(rounds), 38)
+        self.assertEqual(len({real["job_log"] for real in rounds}), 18)
+        self.assertEqual(fixture["job_logs_read"], 36)
+        open_rounds = [real for real in rounds if real["ended_s"] is None]
+        self.assertEqual([(r["job_log"][:8], r["time_point"], r["round"]) for r in open_rounds],
+                         [("20261228", "BTY_T1_2023ann", 1)])
         stopped = []
         for real in rounds:
-            with self.subTest(time_point=real["time_point"], round=real["round"]):
+            with self.subTest(job_log=real["job_log"], time_point=real["time_point"], round=real["round"]):
+                self.assertTrue(real["calls"], "a round with no progress call")
                 clock = Clock()
                 chunk = RoundChunk(aligned=500, total=1000, traces=[real["calls"]], clock=clock, per_call=0)
                 result = run(chunk, cfg=params(max_rounds=1), clock=clock)
                 if result["ended_by"] == "time_limit":
                     stopped.append((real["time_point"], result["rounds"][0]["seconds"]))
                 else:
-                    self.assertLess(real["calls"][-1][0], 90 * MINUTE)
-        first_past = min(offset for offset, _ in rounds[7]["calls"] if offset >= 90 * MINUTE)
+                    self.assertIsNotNone(real["ended_s"])
+                    self.assertLess(real["ended_s"], 90 * MINUTE)
+        first_past = min(offset for offset, _ in open_rounds[0]["calls"] if offset >= 90 * MINUTE)
         self.assertEqual(stopped, [("BTY_T1_2023ann", float(first_past))])
         self.assertLess(first_past, 111 * MINUTE)
+        longest = max(real["ended_s"] for real in rounds if real["ended_s"] is not None)
+        self.assertLess(longest, 45 * MINUTE)
+        widest = max(b[0] - a[0] for real in rounds for a, b in zip(real["calls"], real["calls"][1:]))
+        self.assertLess(widest, 21 * MINUTE)
 
 
 class SettingTests(unittest.TestCase):
@@ -515,6 +528,280 @@ class TurnTests(unittest.TestCase):
         for name in ("chunk.buildModel", "chunk.buildTexture", "chunk.buildDem", "chunk.exportReport"):
             self.assertEqual(names.count(name), 3, name)
         self.assertNotIn(["exit", [1], {}], log)
+
+
+class Fragile(Camera):
+    """A photo whose transform can no longer be set once armed, as when Metashape refuses a write; `ignores`
+    makes it accept the write and keep nothing."""
+
+    def __init__(self, index, aligned, ignores=False):
+        object.__setattr__(self, "armed", False)
+        object.__setattr__(self, "ignores", ignores)
+        super().__init__(index, aligned)
+
+    def __setattr__(self, name, value):
+        if name == "transform" and self.armed:
+            if self.ignores:
+                return
+            raise RuntimeError(f"cannot set the transform of camera {self.index}")
+        object.__setattr__(self, name, value)
+
+
+class FragileChunk(RoundChunk):
+    """A chunk whose stopped round drops photos aligned before it (on_stop "worse"), replaces its region the way
+    alignCameras does, and then refuses to put back the photos named in `fragile` (and the region, when asked)."""
+
+    def __init__(self, aligned, total, traces, clock, fragile=(250,), ignores=False, region_fails=False):
+        super().__init__(aligned, total, traces, clock, on_stop="worse")
+        for index in fragile:
+            self.cameras[index] = Fragile(index, index < aligned, ignores=ignores)
+        self.region_fails = region_fails
+        self.original_region = (self.region.center, self.region.size, self.region.rot)
+
+    def alignCameras(self, cameras, reset_alignment, **kw):
+        replaced = Region()
+        replaced.size = (9, 9, 9)
+        object.__setattr__(self, "_region", replaced)
+        try:
+            super().alignCameras(cameras, reset_alignment, **kw)
+        finally:
+            for camera in self.cameras:
+                if isinstance(camera, Fragile):
+                    object.__setattr__(camera, "armed", True)
+
+    @property
+    def region(self):
+        return self._region
+
+    @region.setter
+    def region(self, value):
+        if getattr(self, "region_fails", False) and getattr(self, "armed_region", False):
+            raise RuntimeError("cannot set the region")
+        object.__setattr__(self, "_region", value)
+
+
+class RestoreAllOrNothingTests(unittest.TestCase):
+    """G1: a put-back of the alignment of before a stopped round is all or nothing, and nothing is built on less."""
+
+    def stopped(self, **kw):
+        clock = Clock()
+        chunk = FragileChunk(aligned=500, total=1000, traces=[SEVEN_HOURS], clock=clock, **kw)
+        chunk.armed_region = True
+        lines = []
+        with self.assertRaises(gap_fill.AlignmentRestoreError) as caught:
+            run(chunk, clock=clock, lines=lines)
+        return chunk, caught.exception, lines
+
+    def test_a_put_back_that_fails_part_way_puts_back_the_rest_and_the_region_then_stops_the_time_point(self):
+        chunk, error, lines = self.stopped()
+        self.assertEqual([c.transform for c in chunk.cameras[:3]], [("T", 0), ("T", 1), ("T", 2)])
+        self.assertTrue(all(c.transform is None for c in chunk.cameras[500:]))
+        self.assertEqual((chunk.region.center, chunk.region.size, chunk.region.rot), chunk.original_region)
+        text = str(error)
+        self.assertIn(f"{ID}_frame_000250", text)
+        self.assertIn("1 photo", text)
+        self.assertIn("nothing is built", text)
+        self.assertNotIn("; ", text)
+        self.assertEqual(error.result["ended_by"], "time_limit")
+        self.assertTrue(any(f"{ID}_frame_000250" in line for line in lines))
+
+    def test_a_region_that_cannot_be_put_back_either_is_named_too(self):
+        chunk, error, _lines = self.stopped(region_fails=True)
+        self.assertIn(f"{ID}_frame_000250", str(error))
+        self.assertIn("region", str(error))
+        self.assertEqual([c.transform for c in chunk.cameras[:3]], [("T", 0), ("T", 1), ("T", 2)])
+
+    def test_a_put_back_is_read_back_after_it_is_made(self):
+        """A write Metashape accepts and does not keep is caught by reading the transforms again."""
+        chunk, error, _lines = self.stopped(ignores=True, fragile=(1,))
+        self.assertIn(f"{ID}_frame_000001", str(error))
+        self.assertIsNone(chunk.cameras[1].transform)
+
+    def test_a_put_back_that_works_raises_nothing(self):
+        clock = Clock()
+        chunk = FragileChunk(aligned=500, total=1000, traces=[SEVEN_HOURS], clock=clock, fragile=())
+        result = run(chunk, clock=clock)
+        self.assertTrue(result["rounds"][0]["restored"])
+        self.assertEqual((chunk.region.center, chunk.region.size, chunk.region.rot), chunk.original_region)
+
+    def test_step1_fails_the_time_point_and_records_the_gap_fill(self):
+        from test_progress_logging import MINIMAL_PARAMS, load_module
+        project = tempfile.mkdtemp(prefix="gap_fill_restore_")
+        self.addCleanup(shutil.rmtree, project, True)
+        with open(os.path.join(project, "analysis_params.yaml"), "w", encoding="utf-8") as handle:
+            handle.write(MINIMAL_PARAMS)
+        with contextlib.redirect_stdout(io.StringIO()):
+            step1 = load_module("step1", project)
+        failure = gap_fill.AlignmentRestoreError("could not put back 1 photo", {"ended_by": "time_limit",
+                                                                                "rounds": []})
+        with mock.patch.object(step1.gap_fill, "gap_fill_alignment", side_effect=failure), \
+                mock.patch.object(step1.time_point_result, "record_gap_fill") as record:
+            with self.assertRaises(gap_fill.AlignmentRestoreError), self.assertLogs(level="ERROR"):
+                step1.fill_alignment_gaps(ID, RoundChunk(aligned=5, total=10, traces=[[(1, 1)]], clock=Clock()))
+        record.assert_called_once()
+
+    def test_a_turn_never_saves_a_chunk_left_worse_and_builds_the_others(self):
+        import test_step1_characterization as characterization
+        import metashape_standin as standin
+        log = []
+        parent = tempfile.mkdtemp(prefix="gap_fill_restore_turn_")
+        self.addCleanup(shutil.rmtree, parent, True)
+        saved = {k: os.environ.get(k) for k in ("CUDA_VISIBLE_DEVICES", "STEP1_MIN_TEMP_FREE_GB")}
+        self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+                                 for k, v in saved.items()])
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        os.environ["STEP1_MIN_TEMP_FREE_GB"] = "0"
+        ids = characterization.IDS_THREE
+        project = characterization.make_project(parent, characterization.template_params(), ids)
+        meta = standin.install(log)
+        with contextlib.redirect_stdout(io.StringIO()):
+            step1 = characterization.load_step1(project)
+        real_gap_fill = gap_fill.gap_fill_alignment
+
+        def second_left_worse(chunk, cfg, **kw):
+            if getattr(chunk, "label", "") == ids[1]:
+                raise gap_fill.AlignmentRestoreError(
+                    f"Gap fill for {ids[1]}: 1 photo could not be put back ({ids[1]}_frame_000250), so nothing is "
+                    "built on this chunk", {"ended_by": "time_limit", "rounds": []})
+            return real_gap_fill(chunk, cfg, **kw)
+
+        failures = []
+        with standin.record_side_effects(step1, log, project, meta):
+            with mock.patch.object(step1.gap_fill, "gap_fill_alignment", second_left_worse), \
+                    mock.patch.object(step1, "registry_failure", side_effect=lambda rid, text: failures.append(
+                        (rid, text))), \
+                    mock.patch.object(step1.time_point_result, "record_gap_fill"), \
+                    contextlib.redirect_stdout(io.StringIO()), warnings.catch_warnings():
+                warnings.simplefilter("ignore", ResourceWarning)
+                try:
+                    step1.main()
+                except SystemExit as stop:
+                    meta.rec.add("exit", [stop.code])
+        names = [entry[0] for entry in log]
+        self.assertEqual(names.count("chunk.buildModel"), 2)
+        self.assertTrue(meta.disk, "nothing was saved at all")
+        for copy_of_disk in meta.disk.values():
+            self.assertNotIn(ids[1], [c.label for c in copy_of_disk])
+        last = meta.disk[max(meta.disk)]
+        self.assertEqual([c.label for c in last], [ids[0], ids[2]])
+        self.assertTrue(any(rid == ids[1] and "could not be put back" in text for rid, text in failures), failures)
+
+
+class SettingsFallBackAloneTests(unittest.TestCase):
+    """G2: a gap fill setting that does not read falls back alone; the others keep their values."""
+
+    def setUp(self):
+        from test_progress_logging import MINIMAL_PARAMS, load_module
+        project = tempfile.mkdtemp(prefix="gap_fill_alone_")
+        self.addCleanup(shutil.rmtree, project, True)
+        with open(os.path.join(project, "analysis_params.yaml"), "w", encoding="utf-8") as handle:
+            handle.write(MINIMAL_PARAMS)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.step1 = load_module("step1", project)
+
+    def settings(self, block):
+        with self.assertLogs(level="WARNING") as logs:
+            fallback = self.step1.gap_fill_params({"processing": {"gap_fill": block, "other": 1}})
+        self.assertEqual(fallback["processing"]["other"], 1)
+        return gap_fill.gap_fill_settings(fallback), logs.output
+
+    def test_a_valid_limit_is_kept_when_another_setting_does_not_read(self):
+        for block, kept in (({"max_rounds": "x", "round_time_limit_minutes": 0, "rematch": False},
+                             {"max_rounds": 3, "rematch": False, "round_time_limit_minutes": 0}),
+                            ({"max_rounds": 2, "rematch": "maybe", "round_time_limit_minutes": 30},
+                             {"max_rounds": 2, "rematch": True, "round_time_limit_minutes": 30}),
+                            ({"max_rounds": 99, "rematch": False, "round_time_limit_minutes": 45},
+                             {"max_rounds": 3, "rematch": False, "round_time_limit_minutes": 45}),
+                            ({"max_rounds": 5, "rematch": True, "round_time_limit_minutes": -4},
+                             {"max_rounds": 5, "rematch": True, "round_time_limit_minutes": 90})):
+            with self.subTest(block=block):
+                settings, output = self.settings(block)
+                self.assertEqual(settings, kept)
+                bad = [key for key in block if block[key] != kept[key]]
+                for key in bad:
+                    self.assertTrue(any(key in line for line in output), (key, output))
+                for key in set(block) - set(bad):
+                    self.assertFalse(any(f"processing.gap_fill.{key}" in line for line in output), (key, output))
+
+    def test_a_block_that_is_not_a_mapping_takes_every_default(self):
+        settings, _output = self.settings("none")
+        self.assertEqual(settings, {"max_rounds": 3, "rematch": True, "round_time_limit_minutes": 90})
+
+
+class StopErrorKeptTests(unittest.TestCase):
+    """G3: what Metashape raised after the stop is kept and logged, never read only as the stop."""
+
+    def test_metashape_s_own_error_after_the_stop_is_named_in_the_stop_line(self):
+        class Memory(RoundChunk):
+            def alignCameras(self, cameras, reset_alignment, **kw):
+                try:
+                    super().alignCameras(cameras, reset_alignment, **kw)
+                except gap_fill.RoundTimeLimit:
+                    raise RuntimeError("Not enough memory")
+
+        clock = Clock()
+        lines = []
+        result = run(Memory(aligned=500, total=1000, traces=[SEVEN_HOURS], clock=clock), clock=clock, lines=lines)
+        self.assertEqual(result["ended_by"], "time_limit")
+        self.assertEqual(result["stop_error"], "RuntimeError: Not enough memory")
+        stop = [line for line in lines if "stopped at its time limit" in line]
+        self.assertEqual(len(stop), 1)
+        self.assertIn("RuntimeError: Not enough memory", stop[0])
+
+    def test_each_ending_of_a_stopped_call_is_said(self):
+        for mode, words in (("raise", "Metashape handed back the stop itself"),
+                            ("wrap", "RuntimeError: Operation cancelled"),
+                            ("swallow", "alignCameras returned normally after the stop")):
+            with self.subTest(mode=mode):
+                clock = Clock()
+                lines = []
+                result = run(RoundChunk(aligned=500, total=1000, traces=[SEVEN_HOURS], clock=clock, on_stop=mode),
+                             clock=clock, lines=lines)
+                stop = [line for line in lines if "stopped at its time limit" in line]
+                self.assertIn(words, stop[0])
+                self.assertEqual(result["stop_error"], "RuntimeError: Operation cancelled" if mode == "wrap" else "")
+
+    def test_a_round_that_was_not_stopped_has_no_stop_error(self):
+        clock = Clock()
+        result = run(RoundChunk(aligned=500, total=1000, traces=[[(MINUTE, 50)]], clock=clock), clock=clock)
+        self.assertEqual(result["stop_error"], "")
+
+
+class GapFillRecordVersionTests(unittest.TestCase):
+    """G4: the record file carries schema_version like the result file and the heartbeat beside it."""
+
+    RUN = ResultFileTests.RUN
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp(prefix="gap_fill_version_")
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        clock = Clock()
+        self.summary = run(RoundChunk(aligned=500, total=1000, traces=[SEVEN_HOURS], clock=clock), clock=clock)
+        context = {"run": self.RUN, "setup_run_id": "", "run_folder": "", "code": {}}
+        self.environ = {time_point_result.CONTEXT_ENV: time_point_result.context_to_env(context)}
+
+    def test_the_record_carries_version_1(self):
+        path = time_point_result.record_gap_fill(self.folder, ID, self.summary, environ=self.environ, say=print)
+        with open(path, encoding="utf-8") as handle:
+            doc = json.load(handle)
+        self.assertEqual((doc["schema"], doc["schema_version"]), ("voyager1_gap_fill", 1))
+        self.assertEqual(time_point_result.GAP_FILL_SCHEMA_VERSION, 1)
+
+    def test_a_record_of_another_version_or_none_is_never_carried(self):
+        path = time_point_result.record_gap_fill(self.folder, ID, self.summary, environ=self.environ, say=print)
+        with open(path, encoding="utf-8") as handle:
+            doc = json.load(handle)
+        for version in (None, 2, "1", True, 0):
+            with self.subTest(version=version):
+                changed = dict(doc)
+                if version is None:
+                    changed.pop("schema_version")
+                else:
+                    changed["schema_version"] = version
+                with open(path, "w", encoding="utf-8") as handle:
+                    json.dump(changed, handle)
+                built = time_point_result.proven_build(ID, self.folder, "/p/x.psx", run=self.RUN)
+                self.assertIsNone(built["build"]["gap_fill"])
 
 
 class PythonVersionTests(unittest.TestCase):
