@@ -297,6 +297,60 @@ class AMissingRecordingIsRefusedWithWhatToDo(RefusedRowTestCase):
             success, notes = self._refuse(os.path.join(self.project_dir, "nfs", "MRS_T1_2023ann", MERGED))
         self.assertIn("[recording_folder_unreachable]", notes[0])
 
+    def _locked(self, folder, mode=0o000):
+        """chmod folder (or file) to mode for this test, put back to 0o755 before the folder is removed."""
+        os.chmod(folder, mode)
+        self.addCleanup(os.chmod, folder, 0o755)
+
+    def _account(self):
+        import pwd
+        return pwd.getpwuid(os.geteuid()).pw_name
+
+    def test_a_folder_voyager_1_may_not_read_is_named_with_the_account(self):
+        """J1: the folder is there, its permissions are 000, and the recording is inside it."""
+        folder = os.path.join(self.project_dir, "videos", "MRS_T1_2023ann")
+        os.makedirs(folder)
+        open(os.path.join(folder, MERGED), "wb").close()
+        self._locked(folder)
+        success, notes = self._refuse(os.path.join(folder, MERGED))
+        self.assertFalse(success)
+        account = self._account()
+        self.assertEqual(notes, [f"step 0 could not start: [recording_folder_not_readable] MRS_T1_2023ann was not "
+                                 f"extracted because the account {account} that Voyager 1 runs as may not read the "
+                                 f"folder {folder}, which holds its recording {MERGED}, so give {account} read access "
+                                 "to that folder and run this time point again."])
+        for wrong in ("copy", "reconnect", "does not exist"):
+            self.assertNotIn(wrong, notes[0])
+
+    def test_a_folder_above_the_recording_that_may_not_be_read_is_the_one_named(self):
+        """J2: a folder above the recording lets nobody in; nothing is disconnected."""
+        above = os.path.join(self.project_dir, "share")
+        folder = os.path.join(above, "MRS_T1_2023ann")
+        os.makedirs(folder)
+        open(os.path.join(folder, MERGED), "wb").close()
+        self._locked(above)
+        success, notes = self._refuse(os.path.join(folder, MERGED))
+        self.assertFalse(success)
+        account = self._account()
+        self.assertEqual(notes, [f"step 0 could not start: [recording_folder_not_readable] MRS_T1_2023ann was not "
+                                 f"extracted because the account {account} that Voyager 1 runs as may not read the "
+                                 f"folder {above}, on the way to its recording {MERGED} in {folder}, so give "
+                                 f"{account} read access to that folder and run this time point again."])
+
+    def test_a_recording_that_is_there_but_may_not_be_read_is_its_own_case(self):
+        folder = os.path.join(self.project_dir, "videos", "MRS_T1_2023ann")
+        os.makedirs(folder)
+        recording = os.path.join(folder, MERGED)
+        open(recording, "wb").close()
+        self._locked(recording)
+        success, notes = self._refuse(recording)
+        self.assertFalse(success)
+        account = self._account()
+        self.assertEqual(notes, [f"step 0 could not start: [recording_not_readable] MRS_T1_2023ann was not extracted "
+                                 f"because the account {account} that Voyager 1 runs as may not read its recording "
+                                 f"{MERGED} in {folder}, so give {account} read access to that file and run this "
+                                 "time point again."])
+
     def test_a_folder_that_was_never_made_is_said_as_such(self):
         never = os.path.join(self.project_dir, "no_such_folder", "MRS_T1_2023ann")
         success, notes = self._refuse(os.path.join(never, MERGED))

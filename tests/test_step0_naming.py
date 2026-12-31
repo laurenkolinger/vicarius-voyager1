@@ -265,6 +265,26 @@ class MissingRecordingTests(unittest.TestCase):
         self.assertNotIn("reconnect", never)
         self.assertEqual(step0_naming.refusal_reason(step0_naming.RecordingFolderMissing(never)),
                          "[recording_folder_missing] " + never)
+        held = step0_naming.folder_not_readable_refusal("MRS_T1_2023ann", "/mnt/tear/3d/v/MRS_T1_2023ann/X.MOV",
+                                                        "/mnt/tear/3d", "driver_svc")
+        self.assertEqual(held, "MRS_T1_2023ann was not extracted because the account driver_svc that Voyager 1 runs "
+                               "as may not read the folder /mnt/tear/3d, on the way to its recording X.MOV in "
+                               "/mnt/tear/3d/v/MRS_T1_2023ann, so give driver_svc read access to that folder and run "
+                               "this time point again.")
+        here = step0_naming.folder_not_readable_refusal("MRS_T1_2023ann", "/mnt/tear/3d/v/X.MOV", "/mnt/tear/3d/v",
+                                                        "bizon")
+        self.assertIn("may not read the folder /mnt/tear/3d/v, which holds its recording X.MOV, so give bizon", here)
+        file_held = step0_naming.recording_not_readable_refusal("MRS_T1_2023ann", "/mnt/tear/3d/v/X.MOV", "bizon")
+        self.assertEqual(file_held, "MRS_T1_2023ann was not extracted because the account bizon that Voyager 1 runs as "
+                                    "may not read its recording X.MOV in /mnt/tear/3d/v, so give bizon read access to "
+                                    "that file and run this time point again.")
+        for sentence in (held, here, file_held):
+            for wrong in ("copy", "reconnect", ";"):
+                self.assertNotIn(wrong, sentence)
+        self.assertEqual(step0_naming.refusal_reason(step0_naming.RecordingFolderNotReadable(held)),
+                         "[recording_folder_not_readable] " + held)
+        self.assertEqual(step0_naming.refusal_reason(step0_naming.RecordingNotReadable(file_held)),
+                         "[recording_not_readable] " + file_held)
         self.assertEqual(step0_naming.refusal_reason(step0_naming.RecordingFolderUnreachable(gone)),
                          "[recording_folder_unreachable] " + gone)
         self.assertEqual(step0_naming.refusal_reason(exc), "[recording_missing] " + sentence)
