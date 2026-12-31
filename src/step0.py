@@ -148,11 +148,15 @@ def _probe_recording(readable_id, path):
     (RecordingMissing), a folder whose storage is gone
     (RecordingFolderUnreachable, see _folder_unreachable), and a folder
     that does not exist (RecordingFolderMissing). A probe that fails on a
-    file that is there and may be read raises its own error unchanged.
+    file that is there and may be read raises its own error unchanged, or,
+    when ffprobe wrote why, RecordingProbeFailed carrying ffprobe's words.
+    Whatever follows, ffprobe's own error is one warning line first.
     """
     try:
         return videos.probe(path)
     except Exception as exc:
+        said = _probe_error_text(exc)
+        logging.warning(f"ffprobe could not read {path} for {readable_id}: {said}")
         folder = os.path.dirname(path) or "."
         mount = _unmounted_mount(folder)
         if mount is not None:
@@ -167,12 +171,37 @@ def _probe_recording(readable_id, path):
         if os.path.isfile(path):
             if not os.access(path, os.R_OK):
                 raise RecordingNotReadable(recording_not_readable_refusal(readable_id, path, _account())) from exc
+            if _ffprobe_stderr(exc):
+                raise RecordingProbeFailed(f"ffprobe could not read {path}: {_ffprobe_stderr(exc)}") from exc
             raise
         if os.path.isdir(folder):
             raise RecordingMissing(missing_recording_refusal(readable_id, path)) from exc
         if _folder_unreachable(folder):
             raise RecordingFolderUnreachable(unreachable_folder_refusal(readable_id, path)) from exc
         raise RecordingFolderMissing(missing_folder_refusal(readable_id, path)) from exc
+
+
+FFPROBE_TEXT_MAX_CHARS = 400
+
+
+class RecordingProbeFailed(RuntimeError):
+    """ffprobe could not read a recording that is there and may be read; the text carries ffprobe's own words."""
+
+
+def _ffprobe_stderr(exc):
+    """What ffprobe wrote to its error stream, on one line and capped, or "" when the error carries none."""
+    raw = getattr(exc, "stderr", None)
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    text = " ".join(str(raw or "").split())
+    return text[-FFPROBE_TEXT_MAX_CHARS:]
+
+
+def _probe_error_text(exc):
+    """ffprobe's own error as one line: the exception's class and text, then ffprobe's error stream when it wrote one."""
+    words = _ffprobe_stderr(exc)
+    text = f"{type(exc).__name__}: {exc}"
+    return f"{text} ffprobe said: {words}" if words else text
 
 
 FSTAB_PATH = "/etc/fstab"
@@ -215,13 +244,26 @@ def _mount_points(text, field):
     return points
 
 
+def _resolved(path):
+    """The path with every link along it followed (os.path.realpath), or the path as written when that fails."""
+    try:
+        return os.path.realpath(path)
+    except (OSError, ValueError):  # silent-ok: a path that cannot be followed is compared as written
+        return os.path.normpath(path)
+
+
 def _unmounted_mount(folder):
     """The mount point /etc/fstab names for folder that is not mounted now, or None.
 
-    The deepest mount point at or above folder that /etc/fstab names is
-    looked up in /proc/self/mountinfo; when it is not there, its disk is not
-    connected. Tables that cannot be read give None, and the other checks
-    decide as before.
+    Links are followed first, on the folder and on each mount folder
+    /etc/fstab names, because the kernel lists a mount at the folder a link
+    points to: a mount folder that is a link (L1) and a recording path that
+    reaches another disk through a link (L2) are then both read where they
+    really are. The deepest named mount point at or above the folder is
+    looked up in /proc/self/mountinfo, at its followed place or as written;
+    when it is in neither, its disk is not connected, and it is named as
+    /etc/fstab writes it. Tables that cannot be read give None, and the
+    other checks decide as before.
     """
     try:
         named, mounted = _mount_points(_read_fstab(), FSTAB_MOUNT_FIELD), _mount_points(
@@ -230,13 +272,16 @@ def _unmounted_mount(folder):
         logging.info(f"Step 0 could not read the mount tables ({type(exc).__name__}: {exc}); "
                      "an unmounted disk is not looked for.")
         return None
-    current = os.path.normpath(os.path.abspath(folder))
-    under = [point for point in named
-             if point != os.sep and (current == point or current.startswith(point.rstrip(os.sep) + os.sep))]
+    current = _resolved(os.path.abspath(folder))
+    under = []
+    for written in named:
+        point = _resolved(written)
+        if point != os.sep and (current == point or current.startswith(point.rstrip(os.sep) + os.sep)):
+            under.append((point, written))
     if not under:
         return None
-    deepest = max(under, key=len)
-    return None if deepest in mounted else deepest
+    point, written = max(under, key=lambda pair: len(pair[0]))
+    return None if point in mounted or written in mounted else written
 
 
 def _looping_link(folder):
