@@ -30,6 +30,14 @@ BUS_TEXT = "0, GPU-aaaaaaaa-0000, 00000000:41:00.0\n1, GPU-bbbbbbbb-1111, 000000
 DEVICES = [{"name": "NVIDIA GeForce RTX 5090", "pci_bus_id": 65}, {"name": "NVIDIA GeForce RTX 5090", "pci_bus_id": 161}]
 TIERS = [{"name": "voyager"}, {"name": "vega"}]
 SELF, PARENT, GRANDPARENT = 4100, 4000, 1
+# The confinement tool as it is on main (bd8b269) and on its fix branch (2fe7f81, which reads
+# cards_assigned itself); card_check must give the same verdicts with either.
+TOOL_FIXTURES = os.path.join(HERE, "fixtures", "gpu_confinement")
+TOOL_MAIN = os.path.join(TOOL_FIXTURES, "bd8b269", "gpu_confinement.py")
+TOOL_GRANT_BRANCH = os.path.join(TOOL_FIXTURES, "2fe7f81", "gpu_confinement.py")
+# Malformed cards_assigned values: each is doubt, never a refusal.
+MALFORMED = ("GPU-aaaaaaaa-0000", {"card": 0}, 1, ["junk"], [True], [["GPU-aaaaaaaa-0000"]],
+             ["GPU-aaaaaaaa-0000", "junk"], ["GPU-ffffffff-9999"], [0.0], [-1], ["GPU-aaaa"], ["0"], [None])
 START_TICKS = {SELF: 900, PARENT: 800, GRANDPARENT: 1}
 PARENTS = {SELF: PARENT, PARENT: GRANDPARENT, GRANDPARENT: 0}
 
@@ -43,13 +51,15 @@ def read_proc(pid, name):
 
 
 class _Claims(unittest.TestCase):
-    """A throwaway claim file per test."""
+    """A throwaway claim file per test, judged with the tool as it is on main."""
+
+    TOOL_FILE = TOOL_MAIN
 
     def setUp(self):
         self.folder = tempfile.mkdtemp(prefix="card_check_")
         self.addCleanup(shutil.rmtree, self.folder, True)
         self.claims_path = os.path.join(self.folder, "gpu_claims.json")
-        self.tool = card_check.load_tool()
+        self.tool = card_check.load_tool(self.TOOL_FILE)
 
     def claim(self, cards, pid=PARENT, ticks=None, run_id="batch_x-turn004", observed=(), raw=False):
         """Write one claim granted `cards` (indexes, or raw cards_assigned values); `observed` is what the watcher saw."""
@@ -166,16 +176,47 @@ class BeforeBuildTests(_Claims):
         self.assertEqual((verdict["verdict"], verdict["granted"]), ("agree", [0, 1]))
         self.assertIn("names no card of its own, so it covers every card", verdict["sentence"])
 
-    def test_hostile_claim_cards_are_not_cards(self):
-        self.claim(["GPU-ffffffff-9999", None, 7, {"card": 0}], raw=True)
-        verdict = self.check(0b01)
-        self.assertEqual((verdict["verdict"], verdict["granted"]), ("disagree", []))
+    def test_a_malformed_grant_is_doubt_and_never_a_refusal(self):
+        """V1: a corrupt or hand-edited cards_assigned warns with its type and the claim file, and the build goes on."""
+        for bad in MALFORMED:
+            with self.subTest(bad=bad):
+                self.claim(bad, raw=True)
+                verdict = self.check(0b11)
+                self.assertEqual(verdict["verdict"], "cannot_tell", verdict)
+                self.assertIn(self.claims_path, verdict["sentence"])
+                self.assertIn("cards_assigned", verdict["sentence"])
+                kind = type(bad).__name__ if not isinstance(bad, list) else "list"
+                self.assertIn(kind, verdict["sentence"])
+
+    def test_a_malformed_value_is_never_quoted_past_80_characters(self):
+        self.claim(["GPU-" + "f" * 500], raw=True)
+        verdict = self.check(0b11)
+        self.assertEqual(verdict["verdict"], "cannot_tell")
+        self.assertNotIn("f" * 81, verdict["sentence"])
+
+    def test_a_valid_grant_by_index_counts_as_by_uuid(self):
+        self.claim([1], raw=True)
+        self.assertEqual(self.check(0b10)["verdict"], "agree")
+        self.assertEqual(self.check(0b11)["verdict"], "disagree")
+
+    def test_a_missing_grant_field_covers_every_card(self):
+        with open(self.claims_path, "w", encoding="utf-8") as handle:
+            json.dump({"claims": {"c1": {"pid": PARENT, "tier": "voyager", "run_id": "r", "cards": [],
+                                         "start_ticks": START_TICKS[PARENT]}}}, handle)
+        self.assertEqual(self.check(0b11)["verdict"], "agree")
 
     def test_the_tool_that_is_read_is_the_platform_confinement_tool(self):
         self.assertEqual(os.path.basename(self.tool.__file__), "gpu_confinement.py")
         self.assertTrue(hasattr(self.tool, "find_claim") and hasattr(self.tool, "parse_visible_devices"))
+        self.assertEqual(os.path.abspath(card_check.load_tool().__file__), os.path.abspath(card_check.tool_path()))
         with self.assertRaises(card_check.CardCheckUnavailable):
             card_check.load_tool(os.path.join(self.folder, "missing_tool.py"))
+
+
+class BeforeBuildWithTheToolsGrantFixTests(BeforeBuildTests):
+    """The same cases with the tool of branch work/20261231-gpu-confinement-grant (2fe7f81)."""
+
+    TOOL_FILE = TOOL_GRANT_BRANCH
 
 
 class Step1SetupGpuTests(unittest.TestCase):
@@ -226,6 +267,18 @@ class Step1SetupGpuTests(unittest.TestCase):
             self.assertTrue(self.step1.setup_gpu(DEVICES, run=self.run_stub))
         self.assertEqual(self.app.gpu_mask, 2)
         self.assertTrue(any("the cards this run was granted" in line for line in logs.output), logs.output)
+
+    def test_each_malformed_grant_warns_and_builds(self):
+        for bad in MALFORMED:
+            with self.subTest(bad=bad):
+                with open(self.claims_path, "w", encoding="utf-8") as handle:
+                    json.dump({"claims": {"c1": {"pid": PARENT, "tier": "voyager", "run_id": "r", "cards": [],
+                                                 "cards_assigned": bad, "start_ticks": START_TICKS[PARENT]}}}, handle)
+                self.app.gpu_mask = 0
+                with self.assertLogs(level="WARNING") as logs:
+                    self.assertTrue(self.step1.setup_gpu(DEVICES, run=self.run_stub))
+                self.assertEqual(self.app.gpu_mask, 3)
+                self.assertTrue(any(self.claims_path in line for line in logs.output), logs.output)
 
     def test_no_grant_warns_and_goes_on_with_every_card(self):
         with self.assertLogs(level="WARNING") as logs:
