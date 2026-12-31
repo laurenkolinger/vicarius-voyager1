@@ -49,7 +49,10 @@ The contract (also in README.md, section "The result of each time point"):
                        registry_pending: true while a proven build waits for
                        its registry write at the end of the call (the
                        registry may then read running or complete),
-                       proven_by: "step1", "launcher" or null}
+                       proven_by: "step1", "launcher" or null,
+                       gap_fill: what step 1's gap fill of this run did, or
+                       null when it did not run in this run (see
+                       gap_fill_record); optional, so version 2 holds}
 
 The order step 1 keeps: the proof writes built with step1_status "running"
 and registry_pending true; at the end of the call each time point's registry
@@ -78,12 +81,22 @@ from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional
 from xml.etree import ElementTree
 
+import gap_fill
+
 import damaged_files
 
 SCHEMA = "voyager1_time_point_result"
 SCHEMA_VERSION = 2
 RESULTS_FOLDER = "results"
 RESULT_SUFFIX = ".json"
+# Step 1's record of a time point's gap fill, beside its result: <short id>.gap_fill.json.
+GAP_FILL_SUFFIX = ".gap_fill.json"
+GAP_FILL_SCHEMA = "voyager1_gap_fill"
+GAP_FILL_ENDINGS = (gap_fill.ENDED_DONE, gap_fill.ENDED_TIME_LIMIT, gap_fill.ENDED_NO_PROGRESS)
+# Bounds a gap fill record's numbers must keep: photos in a chunk, seconds in a round.
+MAX_GAP_FILL_COUNT = 10 ** 7
+MAX_GAP_FILL_SECONDS = 10 ** 7
+MAX_PHOTO_NAME_CHARS = 200
 OUTCOMES = ("built", "refused", "failed")
 STAGES = ("preparation", "extraction", "build")
 EXTRACTION_STATUSES = ("ok", "refused", "failed", "not_run")
@@ -383,10 +396,133 @@ def chunk_in_project(psx, short_id: str) -> tuple:
 # --- the decision -----------------------------------------------------------
 
 
+def gap_fill_path(folder, short_id: str) -> Path:
+    """<folder>/results/<short id>.gap_fill.json, step 1's record of the time point's gap fill."""
+    return Path(folder) / RESULTS_FOLDER / f"{check_short_id(short_id)}{GAP_FILL_SUFFIX}"
+
+
+def _count(value, high: int) -> Optional[int]:
+    """A whole number from 0 to high, or None for anything else (a true or false is never a number)."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= high:
+        return None
+    return value
+
+
+def _seconds(value) -> Optional[float]:
+    """Seconds from 0 to MAX_GAP_FILL_SECONDS to one decimal, or None for anything else."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= MAX_GAP_FILL_SECONDS:
+        return None
+    return round(float(value), 1)
+
+
+def _round_record(entry: Mapping) -> dict:
+    """One gap fill round as the result keeps it."""
+    return {"round": _count(entry.get("round"), gap_fill.MAX_ROUNDS_LIMIT), "seconds": _seconds(entry.get("seconds")),
+            "aligned_before": _count(entry.get("aligned_before"), MAX_GAP_FILL_COUNT),
+            "aligned_after": _count(entry.get("aligned_after"), MAX_GAP_FILL_COUNT),
+            "ended_by": entry.get("ended_by") if entry.get("ended_by") in GAP_FILL_ENDINGS else "",
+            "restored": entry.get("restored") is True}
+
+
+def gap_fill_record(summary) -> Optional[dict]:
+    """The part of gap_fill.gap_fill_alignment's summary a result keeps, every value checked; None for a non-mapping.
+
+    A number that is not a whole number in range is null, a word that is not
+    one of the endings is "", and at most gap_fill.MAX_UNALIGNED_LISTED
+    photo names of at most MAX_PHOTO_NAME_CHARS characters are kept.
+
+    Returns:
+        {"total", "aligned_before", "aligned_after", "rounds_run", "rounds":
+        [{"round", "seconds", "aligned_before", "aligned_after", "ended_by",
+        "restored"}], "limit_minutes", "ended_by", "unaligned",
+        "unaligned_photos", "unaligned_listed_all"}, or None.
+    """
+    if not isinstance(summary, Mapping):
+        return None
+    rounds = summary.get("rounds") if isinstance(summary.get("rounds"), list) else []
+    rounds = [_round_record(entry) for entry in rounds[:gap_fill.MAX_ROUNDS_LIMIT] if isinstance(entry, Mapping)]
+    photos = summary.get("unaligned_photos") if isinstance(summary.get("unaligned_photos"), list) else []
+    photos = [name[:MAX_PHOTO_NAME_CHARS] for name in photos[:gap_fill.MAX_UNALIGNED_LISTED] if isinstance(name, str)]
+    ended_by = summary.get("ended_by")
+    return {"total": _count(summary.get("total"), MAX_GAP_FILL_COUNT),
+            "aligned_before": _count(summary.get("aligned_before"), MAX_GAP_FILL_COUNT),
+            "aligned_after": _count(summary.get("aligned_after"), MAX_GAP_FILL_COUNT),
+            "rounds_run": len(rounds), "rounds": rounds,
+            "limit_minutes": _count(summary.get("limit_minutes"), gap_fill.MAX_ROUND_TIME_LIMIT_MINUTES),
+            "ended_by": ended_by if ended_by in GAP_FILL_ENDINGS else "",
+            "unaligned": _count(summary.get("unaligned"), MAX_GAP_FILL_COUNT),
+            "unaligned_photos": photos, "unaligned_listed_all": summary.get("unaligned_listed_all") is True}
+
+
+def _gap_fill_of_run(processing_folder, short_id: str, run_id: str) -> Optional[dict]:
+    """Step 1's gap fill record of this time point in this run, or None (no file, another run, or a file that does not read)."""
+    if not processing_folder:
+        return None
+    try:
+        path = gap_fill_path(processing_folder, short_id)
+        if not path.is_file() or path.stat().st_size > MAX_RESULT_BYTES:
+            return None
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(doc, Mapping) or doc.get("schema") != GAP_FILL_SCHEMA or doc.get("run_id") != run_id:
+            return None
+        return gap_fill_record(doc.get("gap_fill"))
+    except Exception:  # silent-ok: a record that does not read is no record, and the result says null
+        return None
+
+
+def record_gap_fill(processing_folder, short_id: str, summary, environ: Optional[Mapping] = None,
+                    say: Callable[[str], None] = print) -> Optional[Path]:
+    """Write step 1's record of a time point's gap fill the moment it ends, for every later result of the run; never raises.
+
+    The record goes beside the result, <processing folder>/results/<short
+    id>.gap_fill.json, with the run's id, so a result written later in
+    this run (step 1's proof, or the launcher's decision, built or failed)
+    carries it as build.gap_fill. Without the run's facts (CONTEXT_ENV, a
+    step 1 started by hand) nothing is written.
+
+    Returns:
+        the path written, or None when nothing was written (said in one line).
+    """
+    context = context_from_env(environ)
+    if context is None:
+        say(f"No gap fill record for {short_id} from step 1: the run's facts ({CONTEXT_ENV}) were not passed.")
+        return None
+    try:
+        folder = Path(processing_folder)
+        if not folder.is_absolute() or not folder.is_dir():
+            raise ResultError(_sentence(f"The folder {str(folder)[:200]} is not a folder on this machine"))
+        path = gap_fill_path(folder, short_id)
+        doc = {"schema": GAP_FILL_SCHEMA, "short_id": short_id, "run_id": context["run"]["id"],
+               "written_at": now_ast(), "gap_fill": gap_fill_record(summary)}
+        _write_json(path, doc)
+        return path
+    except Exception as exc:  # silent-ok: say() gives the one line; a record never stops a build
+        say(f"The gap fill record of {short_id} could not be written ({type(exc).__name__}: {exc}); "
+            "its result will say null for the gap fill.")
+        return None
+
+
+def _write_json(path: Path, doc: Mapping) -> None:
+    """Write doc as JSON to path in one rename; OSError or ValueError when it cannot be."""
+    text = json.dumps(doc, indent=1, sort_keys=False, allow_nan=False) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
 def _skeleton(short_id: str, processing_folder, run, setup_run_id: str, run_folder: str,
               code: Optional[Mapping], extraction: Mapping, step1_exit, psx, step1_status: str) -> dict:
     """A result with every field filled from the run's facts, outcome failed at build until decided."""
     code = code if isinstance(code, Mapping) else {}
+    run = run_block(run)
     return {
         "schema": SCHEMA, "schema_version": SCHEMA_VERSION, "short_id": check_short_id(short_id),
         "outcome": "failed", "stage": "build", "reason": "", "reason_code": "", "written_at": now_ast(),
@@ -397,7 +533,8 @@ def _skeleton(short_id: str, processing_folder, run, setup_run_id: str, run_fold
         "extraction": {"status": "not_run", "frames": int(extraction.get("frames") or 0),
                        "frame_record": extraction.get("frame_record")},
         "build": {"status": "not_run", "exit_code": step1_exit, "psx": psx, "chunk_in_project": None,
-                  "step1_status": step1_status, "registry_pending": False, "proven_by": None},
+                  "step1_status": step1_status, "registry_pending": False, "proven_by": None,
+                  "gap_fill": _gap_fill_of_run(processing_folder, short_id, run["id"])},
     }
 
 
@@ -518,6 +655,8 @@ def validate(result) -> dict:
         raise ResultError("The result's build.proven_by is not step1, launcher or null.")
     if not isinstance(result["build"].get("registry_pending"), bool):
         raise ResultError("The result's build.registry_pending is not true or false.")
+    if result["build"].get("gap_fill") is not None and not isinstance(result["build"]["gap_fill"], Mapping):
+        raise ResultError("The result's build.gap_fill is not a mapping or null.")
     if not isinstance(result.get("reason"), str) or not isinstance(result.get("reason_code", ""), str):
         raise ResultError("The result's reason or reason_code is not text.")
     if aware_time(result.get("written_at")) is None:

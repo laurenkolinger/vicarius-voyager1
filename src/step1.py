@@ -640,7 +640,10 @@ def gap_fill_params(params):
         block reads as the code defaults); otherwise a copy whose block is the
         code defaults (gap_fill.DEFAULT_MAX_ROUNDS rounds, rematch
         gap_fill.DEFAULT_REMATCH), after a warning naming what did not read.
-        The rest of processing, the match defaults included, is kept.
+        The rest of processing, the match defaults included, is kept; the
+        fallback keeps the default round time limit
+        (gap_fill.DEFAULT_ROUND_TIME_LIMIT_MINUTES), and config.py has
+        already refused a limit that does not read.
     """
     try:
         gap_fill.gap_fill_settings(params)
@@ -653,7 +656,8 @@ def gap_fill_params(params):
     processing = base.get("processing")
     processing = dict(processing) if isinstance(processing, dict) else {}
     processing[gap_fill.GAP_FILL_KEY] = {gap_fill.MAX_ROUNDS_KEY: gap_fill.DEFAULT_MAX_ROUNDS,
-                                         gap_fill.REMATCH_KEY: gap_fill.DEFAULT_REMATCH}
+                                         gap_fill.REMATCH_KEY: gap_fill.DEFAULT_REMATCH,
+                                         gap_fill.ROUND_TIME_LIMIT_KEY: gap_fill.DEFAULT_ROUND_TIME_LIMIT_MINUTES}
     return {**base, "processing": processing}
 
 
@@ -676,7 +680,10 @@ def fill_alignment_gaps(transect_id, chunk):
 
     Returns:
         gap_fill.gap_fill_alignment's counts ({total, aligned_before, rounds,
-        aligned_after, gained}), the counts carried by a region that could not
+        aligned_after, gained, ended_by, unaligned, ...}; a round stopped at
+        its time limit is said once in the log and the heartbeat, and the
+        counts are recorded for the result file, see report_gap_fill), the
+        counts carried by a region that could not
         be put back, or None when the gap fill raised anything else. Every
         failure is a warning naming the transect and the error, and the
         alignment stays as the gap fill left it. A region that was not put
@@ -700,6 +707,7 @@ def fill_alignment_gaps(transect_id, chunk):
         logging.warning(f"Gap fill for model {transect_id} could not put the region back ({type(cause).__name__}: "
                         f"{cause}); the run goes on with the alignment as it stands")
         log_gap_fill_counts(transect_id, exc.result, region_kept=False)
+        report_gap_fill(transect_id, exc.result)
         return exc.result
     except Exception as exc:
         logging.warning(f"Gap fill for model {transect_id} failed ({type(exc).__name__}: {exc}); the run goes on "
@@ -708,7 +716,29 @@ def fill_alignment_gaps(transect_id, chunk):
     log_gap_fill_counts(transect_id, result, region_kept=True)
     if beat is not None:
         beat.cameras(result["aligned_after"], result["total"])
+    report_gap_fill(transect_id, result)
     return result
+
+
+def report_gap_fill(transect_id, result):
+    """Say once that a round stopped at its time limit (log and heartbeat), and record the gap fill; never raises.
+
+    The record (time_point_result.record_gap_fill) is what the time point's
+    result file carries as build.gap_fill, whatever its outcome.
+    """
+    try:
+        if result.get("ended_by") == gap_fill.ENDED_TIME_LIMIT:
+            number, left = len(result["rounds"]), result.get("unaligned")
+            logging.warning(f"Gap fill for model {transect_id}: round {number} stopped at its time limit of "
+                            f"{result.get('limit_minutes')} min, {left} photos left unaligned; the build goes on "
+                            f"with the {result.get('aligned_after')} photos aligned")
+            beat = _CURRENT_HEARTBEAT["beat"]
+            if beat is not None:
+                beat.note(f"gap fill round {number} stopped at its time limit, {left} photos left unaligned")
+        time_point_result.record_gap_fill(DIRECTORIES["base"], transect_id, result, say=logging.warning)
+    except Exception as exc:
+        logging.warning(f"Gap fill for model {transect_id}: its report could not be made ({type(exc).__name__}: "
+                        f"{exc}); the build goes on")
 
 
 # --- registry write-back ----------------------------------------------------

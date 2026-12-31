@@ -55,6 +55,9 @@ The file (schema voyager1_heartbeat, version 2):
                       since the last write, false when not, null on the first
     cpu_advanced_at   the write at which cpu_s last grew (the first reading
                       counts), so processor time has stood still since then
+    note              one sentence step 1 wants a reader to see, such as a gap
+                      fill round stopped at its time limit, or null; optional,
+                      so version 2 holds
 
 A reader judges it with assess(), by progress only:
     finished  the time point was saved and verified
@@ -81,6 +84,8 @@ import damaged_files
 
 SCHEMA = "voyager1_heartbeat"
 SCHEMA_VERSION = 2
+# A note is one sentence; no more than this is kept.
+NOTE_LIMIT = 300
 SUFFIX = ".heartbeat.json"
 # At most one write a minute, stage changes included: the rule for any folder a sync client watches.
 MIN_WRITE_INTERVAL_S = 60.0
@@ -307,7 +312,7 @@ class Heartbeat:
                       "written_at": stamp, "phase": "", "phase_started_at": stamp, "sub_step": "",
                       "round": None, "repeats": 0, "percent": None, "progress_value": None, "cameras": None,
                       "last_change_at": stamp, "last_progress_at": stamp, "last_checkpoint_at": None,
-                      "cpu_s": None, "cpu_advanced": None, "cpu_advanced_at": None}
+                      "cpu_s": None, "cpu_advanced": None, "cpu_advanced_at": None, "note": None}
 
     def _begin(self, label: str) -> None:
         """Record that the sub-step labelled label began, counting a label begun before as a repeat."""
@@ -430,6 +435,19 @@ class Heartbeat:
             with self._lock:
                 self.state["last_checkpoint_at"] = self._now().isoformat()
                 self._changed()
+                self._write()
+        except Exception as exc:  # a heartbeat must never stop the build it reports on
+            self._warn(exc)
+
+    def note(self, text: str) -> None:
+        """One sentence for a reader, such as a gap fill round stopped at its time limit; written at once.
+
+        It is no progress and no change: a stopped round is followed by the
+        build's next call, which moves the file on its own.
+        """
+        try:
+            with self._lock:
+                self.state["note"] = str(text)[:NOTE_LIMIT]
                 self._write()
         except Exception as exc:  # a heartbeat must never stop the build it reports on
             self._warn(exc)

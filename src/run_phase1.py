@@ -48,6 +48,7 @@ from pathlib import Path
 import yaml
 
 import damaged_files
+import gap_fill
 import gpu_claim
 import reference_seasons
 import registry_client
@@ -555,8 +556,9 @@ def validate_params_file(value):
 
     The file must exist, be a regular UTF-8 file under PARAMS_FILE_MAX_BYTES,
     parse as YAML, and hold a top-level mapping whose `processing` key is a
-    mapping (the block config.py reads). Raises TypeError for a value that
-    is not a path and ValueError naming --params-file for everything else.
+    mapping (the block config.py reads), with a gap fill time limit that
+    reads (gap_fill.round_time_limit_minutes). Raises TypeError for a value
+    that is not a path and ValueError naming --params-file for everything else.
     """
     if value is None:
         return None
@@ -577,6 +579,10 @@ def validate_params_file(value):
             f"--params-file {path} has no processing mapping "
             "(the block analysis_params.yaml keeps every reconstruction setting in)"
         )
+    try:
+        gap_fill.round_time_limit_minutes(data)
+    except ValueError as exc:
+        raise ValueError(f"--params-file {path}: {exc}") from exc
     return path
 
 
