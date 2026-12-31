@@ -64,7 +64,7 @@ class _Claims(unittest.TestCase):
     def claim(self, cards, pid=PARENT, ticks=None, run_id="batch_x-turn004", observed=(), raw=False):
         """Write one claim granted `cards` (indexes, or raw cards_assigned values); `observed` is what the watcher saw."""
         ticks = START_TICKS[pid] if ticks is None else ticks
-        assigned = list(cards) if raw else [LINES[index][1] for index in cards]
+        assigned = cards if raw else [LINES[index][1] for index in cards]
         with open(self.claims_path, "w", encoding="utf-8") as handle:
             json.dump({"claims": {"c1": {"pid": pid, "tier": "voyager", "run_id": run_id, "cards": list(observed),
                                          "cards_assigned": assigned, "start_ticks": ticks}}}, handle)

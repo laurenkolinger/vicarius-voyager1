@@ -9,10 +9,15 @@ process or its nearest ancestor through its find_claim(), and the verdict from
 its judge() and independent_limits(), with the cards Metashape is set to use
 standing where the tool puts the cards a process holds.
 
-One field differs from the tool. A claim's grant is its "cards_assigned" (card
-uuids, written when the claim is made, vicarius_ui_os/gpu_claims.py), read
-with the tool's own parse_visible_devices(); a claim that names none covers
-every card, as the claim code counts it. The claim's "cards" field is what
+One field differs from the tool as it is on main (bd8b269). A claim's grant is
+its "cards_assigned" (card uuids, written when the claim is made,
+vicarius_ui_os/gpu_claims.py); a claim that names none covers every card, as
+the claim code counts it. A refusal needs a known grant: a cards_assigned that
+is not a list, or holds anything but a card uuid of this machine or a real
+integer card index, is doubt, said with the claim file and the value's type,
+and the build goes on. When the tool reads cards_assigned itself (its
+claim_grant, from branch work/20261231-gpu-confinement-grant, 2fe7f81), its
+reading of a valid list must equal this one, or the check cannot tell. The claim's "cards" field is what
 the GPU watcher saw the claimed process hold (vicarius_ui_os/gpu_watcher.py)
 and is never read as its grant: before a run's first build the watcher has
 seen nothing, so that field would refuse every build.
@@ -51,6 +56,8 @@ CANNOT_TELL = "cannot_tell"
 # whose notes are separated by "; ".
 RUN_ID_UNSAFE = (";", "\n", "\r", "\t")
 ASSIGNED_FIELD = "cards_assigned"
+# No more of a malformed value than this is quoted in a warning.
+QUOTE_LIMIT = 80
 
 
 class CardCheckUnavailable(RuntimeError):
@@ -156,24 +163,59 @@ def _verdict(verdict: str, sentence: str, granted=(), selected=()) -> dict:
             "sentence": sentence}
 
 
-def claim_grant(tool, claim: dict, cards: dict) -> tuple[list[int], bool]:
-    """The cards a claim was granted, and whether it names any of its own.
+def _quote(value) -> str:
+    """A value as text, cut to QUOTE_LIMIT characters."""
+    text = repr(value)
+    return text if len(text) <= QUOTE_LIMIT else text[:QUOTE_LIMIT - 3] + "..."
+
+
+def _card_of(entry, cards: dict) -> Optional[int]:
+    """The card index one cards_assigned entry names: a card uuid of this machine or a real integer index; else None."""
+    if isinstance(entry, bool):
+        return None
+    if isinstance(entry, int):
+        return entry if entry in cards.values() else None
+    if isinstance(entry, str):
+        return cards.get(entry.strip())
+    return None
+
+
+def claim_grant(tool, claim: dict, cards: dict, claims_path) -> tuple[list[int], bool, str]:
+    """The cards a claim was granted, whether it names any of its own, and why it cannot be read.
 
     Parameters:
         tool: the loaded confinement tool.
         claim: one claim entry of the claim file.
         cards: card uuid to card index.
+        claims_path: the claim file, named in the doubt sentence.
 
     Returns:
-        (card indexes, named). A non-empty cards_assigned is read as the
-        tool reads a pin (uuids, the list ending at the first that is no card
-        here); an empty or missing one covers every card, named False.
+        (card indexes, named, doubt). An empty or missing cards_assigned
+        covers every card (named False). A value that is not a list, or a
+        list with any entry _card_of cannot read, gives doubt (a sentence)
+        and no card; so does a tool whose own claim_grant reads the list
+        otherwise. Doubt is "" when the grant is known.
     """
     assigned = claim.get(ASSIGNED_FIELD)
-    if not isinstance(assigned, list) or not assigned:
-        return sorted(set(cards.values())), False
-    uuids = [value.strip() for value in assigned if isinstance(value, str) and value.strip()]
-    return tool.parse_visible_devices(",".join(uuids), cards), True
+    if assigned is None or assigned == []:
+        return sorted(set(cards.values())), False, ""
+    where = f"the claim of run {_run_id(claim)} in {claims_path}"
+    if not isinstance(assigned, list):
+        return [], True, (f"{where} holds a {ASSIGNED_FIELD} that is a {type(assigned).__name__}, not a list of "
+                          f"card uuids or card numbers of this machine ({_quote(assigned)})")
+    granted = []
+    for entry in assigned:
+        card = _card_of(entry, cards)
+        if card is None:
+            return [], True, (f"{where} holds a {ASSIGNED_FIELD} list whose entry {_quote(entry)}, a "
+                              f"{type(entry).__name__}, is no card uuid or card number of this machine")
+        granted.append(card)
+    granted = sorted(set(granted))
+    tool_reading = getattr(tool, "claim_grant", None)
+    if tool_reading is not None and sorted(tool_reading(claim, cards)) != granted:
+        return [], True, (f"{where} holds a {ASSIGNED_FIELD} the confinement tool reads as "
+                          f"{_phrase(tool_reading(claim, cards))} and this check as {_phrase(granted)}")
+    return granted, True, ""
 
 
 def _sources(env, claim: Optional[dict], granted: list[int], named: bool) -> str:
@@ -188,7 +230,8 @@ def _sources(env, claim: Optional[dict], granted: list[int], named: bool) -> str
     return " and ".join(parts)
 
 
-def _read_grant(tool, environ: dict, pid: int, claims_path, read_proc, tiers) -> tuple[str, Optional[dict], list[str]]:
+def _read_grant(tool, environ: dict, pid: int, claims_path: Path, read_proc,
+                tiers) -> tuple[str, Optional[dict], list[str]]:
     """The pin, the usable claim, and notes on what could not be read."""
     notes: list[str] = []
     if tiers is None:
@@ -197,7 +240,7 @@ def _read_grant(tool, environ: dict, pid: int, claims_path, read_proc, tiers) ->
         except tool.CannotTell as exc:
             tiers = []
             notes.append(str(exc))
-    claims, note = tool.load_claims(Path(claims_path or CLAIMS_PATH or tool.CLAIMS_PATH))
+    claims, note = tool.load_claims(claims_path)
     if note:
         notes.append(note)
     claim, stale = tool.find_claim(read_proc or _read_proc, pid, claims, tiers)
@@ -229,6 +272,7 @@ def before_build(mask: int, devices: list, card_lines: Callable[[], list], envir
         tool = tool or load_tool()
     except CardCheckUnavailable as exc:
         return _verdict(CANNOT_TELL, f"Step 1 cannot read this run's card grant because {exc}.")
+    claims_path = Path(claims_path or CLAIMS_PATH or tool.CLAIMS_PATH)
     pin, claim, notes = _read_grant(tool, environ, pid, claims_path, read_proc, tiers)
     if not pin and claim is None:
         said = "".join(f" {note[0].upper()}{note[1:]}." for note in notes)
@@ -247,7 +291,10 @@ def before_build(mask: int, devices: list, card_lines: Callable[[], list], envir
     env = tool.environment_grant(b"\0".join(f"{k}={v}".encode() for k, v in pin_environ.items()), cards)
     claim_view, claim_cards, named = None, [], False
     if claim is not None:
-        claim_cards, named = claim_grant(tool, claim, cards)
+        claim_cards, named, doubt = claim_grant(tool, claim, cards, claims_path)
+        if doubt:
+            return _verdict(CANNOT_TELL, f"Step 1 cannot read this run's card grant: {doubt}.", selected=selected)
+        # The tool on main reads a claim's grant from "cards"; its fix branch reads cards_assigned itself.
         claim_view = dict(claim, cards=claim_cards)
     row = tool.ProcessRow(pid=pid, held=selected)
     limits = tool.independent_limits(claim_view, {}, cards, env)
