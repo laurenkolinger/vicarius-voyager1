@@ -61,13 +61,15 @@ class _Claims(unittest.TestCase):
         self.claims_path = os.path.join(self.folder, "gpu_claims.json")
         self.tool = card_check.load_tool(self.TOOL_FILE)
 
-    def claim(self, cards, pid=PARENT, ticks=None, run_id="batch_x-turn004", observed=(), raw=False):
+    def claim(self, cards, pid=PARENT, ticks=None, run_id="batch_x-turn004", observed=(), raw=False, **more):
         """Write one claim granted `cards` (indexes, or raw cards_assigned values); `observed` is what the watcher saw."""
         ticks = START_TICKS[pid] if ticks is None else ticks
         assigned = cards if raw else [LINES[index][1] for index in cards]
+        entry = {"pid": pid, "tier": "voyager", "run_id": run_id, "cards": list(observed),
+                 "cards_assigned": assigned, "start_ticks": ticks}
+        entry.update(more)
         with open(self.claims_path, "w", encoding="utf-8") as handle:
-            json.dump({"claims": {"c1": {"pid": pid, "tier": "voyager", "run_id": run_id, "cards": list(observed),
-                                         "cards_assigned": assigned, "start_ticks": ticks}}}, handle)
+            json.dump({"claims": {"c1": entry}}, handle)
 
     def check(self, mask, pin=None, devices=DEVICES, lines=LINES):
         environ = {} if pin is None else {"CUDA_VISIBLE_DEVICES": pin}
@@ -194,6 +196,42 @@ class BeforeBuildTests(_Claims):
         self.assertEqual(verdict["verdict"], "cannot_tell")
         self.assertNotIn("f" * 81, verdict["sentence"])
 
+    def test_the_sixth_check_s_unreadable_grants_warn_and_build(self):
+        """C1: true, a uuid of no card here, and an unknown uuid listed before a real one, are doubt."""
+        for bad, mask in (([True], 0b11), (["GPU-ffffffff-9999"], 0b01), (["GPU-ffffffff-9999", LINES[1][1]], 0b10),
+                          ([7], 0b01), ([0, "GPU-ffffffff-9999"], 0b01)):
+            with self.subTest(bad=bad):
+                self.claim(bad, raw=True)
+                self.assertEqual(self.check(mask)["verdict"], "cannot_tell")
+
+    def test_a_claim_whose_tier_or_row_is_a_list_is_doubt_not_a_crash(self):
+        """C2: the tool raises TypeError on these; the check says so and the build goes on."""
+        for field in ("tier", "row"):
+            with self.subTest(field=field):
+                self.claim([0], **{field: ["voyager"]})
+                verdict = self.check(0b11)
+                self.assertEqual(verdict["verdict"], "cannot_tell", verdict)
+
+    def test_a_build_inside_the_claim_s_own_card_mask_is_not_refused(self):
+        """C3: a claim carrying gpu_mask 1 (card 0) with no card of its own, or with both cards, allows card 0."""
+        for assigned in ([], [0, 1]):
+            with self.subTest(assigned=assigned):
+                self.claim(assigned, gpu_mask=1)
+                self.assertEqual(self.check(0b01)["verdict"], "agree")
+                outside = self.check(0b10)
+                self.assertEqual(outside["verdict"], "disagree")
+        self.claim([0, 1], compute={"gpu_mask": 2})
+        self.assertEqual(self.check(0b10)["verdict"], "agree")
+
+    def test_the_refusal_names_what_can_be_done_from_the_desktop(self):
+        """C4: the sentence names the GPU window, its GPU traffic matrix and the VOYAGER 1 row, and what to do."""
+        self.claim([0])
+        sentence = self.check(0b11)["sentence"]
+        self.assertTrue(sentence.endswith(card_check.DESKTOP_STEP), sentence)
+        for words in ("GPU window", "GPU traffic matrix", "VOYAGER 1", "Start the run again from the desktop"):
+            self.assertIn(words, card_check.DESKTOP_STEP)
+        self.assertNotIn("; ", sentence)
+
     def test_a_valid_grant_by_index_counts_as_by_uuid(self):
         self.claim([1], raw=True)
         self.assertEqual(self.check(0b10)["verdict"], "agree")
@@ -211,6 +249,42 @@ class BeforeBuildTests(_Claims):
         self.assertEqual(os.path.abspath(card_check.load_tool().__file__), os.path.abspath(card_check.tool_path()))
         with self.assertRaises(card_check.CardCheckUnavailable):
             card_check.load_tool(os.path.join(self.folder, "missing_tool.py"))
+
+
+def _tool_that_raises(error):
+    """A stand-in tool that reads the claim file as the real one does and raises `error` when asked to find a claim."""
+    real = card_check.load_tool(TOOL_MAIN)
+
+    def boom(*args, **kwargs):
+        raise error
+
+    stub = types.SimpleNamespace(**{name: getattr(real, name) for name in dir(real) if not name.startswith("__")})
+    stub.find_claim = boom
+    return stub
+
+
+class BrokenToolTests(_Claims):
+    """C2: any exception out of the tool is doubt, said with its class and message; the build goes on."""
+
+    def test_a_tool_that_raises_is_doubt(self):
+        self.claim([0])
+        for error in (AttributeError("module has no attribute 'find_claim'"), TypeError("unhashable type: 'list'"),
+                      KeyError("cards")):
+            with self.subTest(error=type(error).__name__):
+                verdict = card_check.before_build(0b11, DEVICES, lambda: list(LINES), {}, SELF,
+                                                  claims_path=self.claims_path, read_proc=read_proc,
+                                                  tool=_tool_that_raises(error), tiers=TIERS)
+                self.assertEqual(verdict["verdict"], "cannot_tell")
+                self.assertIn(type(error).__name__, verdict["sentence"])
+
+    def test_a_tool_missing_a_function_is_doubt(self):
+        self.claim([0])
+        stub = _tool_that_raises(KeyError("x"))
+        del stub.find_claim
+        verdict = card_check.before_build(0b11, DEVICES, lambda: list(LINES), {}, SELF, claims_path=self.claims_path,
+                                          read_proc=read_proc, tool=stub, tiers=TIERS)
+        self.assertEqual(verdict["verdict"], "cannot_tell")
+        self.assertIn("AttributeError", verdict["sentence"])
 
 
 class BeforeBuildWithTheToolsGrantFixTests(BeforeBuildTests):
@@ -279,6 +353,31 @@ class Step1SetupGpuTests(unittest.TestCase):
                     self.assertTrue(self.step1.setup_gpu(DEVICES, run=self.run_stub))
                 self.assertEqual(self.app.gpu_mask, 3)
                 self.assertTrue(any(self.claims_path in line for line in logs.output), logs.output)
+
+    def test_any_exception_out_of_the_check_warns_and_builds(self):
+        """C2 at step 1's own call: the check can never be the reason a build does not start, but for a known grant."""
+        for error in (AttributeError("gone"), TypeError("bad type"), KeyError("cards"), RuntimeError("other")):
+            with self.subTest(error=type(error).__name__):
+                self.app.gpu_mask = 0
+                with mock.patch.object(card_check, "before_build", side_effect=error):
+                    with self.assertLogs(level="WARNING") as logs:
+                        self.assertTrue(self.step1.setup_gpu(DEVICES, run=self.run_stub))
+                self.assertEqual(self.app.gpu_mask, 3)
+                self.assertTrue(any(type(error).__name__ in line and str(error) in line for line in logs.output),
+                                logs.output)
+
+    def test_main_goes_past_a_check_that_raises(self):
+        class Reached(Exception):
+            """main() asked for the time points: it went past the card setup."""
+
+        stubs = {"check_temp_free_space": None, "acquire_project_lock": None, "frame_model_dirs": Reached()}
+        with mock.patch.object(card_check, "before_build", side_effect=TypeError("bad type")), \
+                mock.patch.multiple(self.step1, **{name: mock.MagicMock(side_effect=effect)
+                                                   for name, effect in stubs.items()}), \
+                mock.patch.object(self.step1, "enumerate_gpus", return_value=list(DEVICES)), \
+                mock.patch.object(self.step1.registry_client, "configure"):
+            with self.assertRaises(Reached):
+                self.step1.main()
 
     def test_no_grant_warns_and_goes_on_with_every_card(self):
         with self.assertLogs(level="WARNING") as logs:
