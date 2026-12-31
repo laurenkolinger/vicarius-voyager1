@@ -3227,7 +3227,7 @@ def _check_gpu_right_of_way() -> None:
 
 
 def _see_every_card() -> None:
-    """Let Voyager 1 see every graphics card, whatever a launcher pinned, and make its claim name them all.
+    """Let Voyager 1 see every graphics card, whatever a launcher pinned.
 
     Lauren's rule of 29 Dec 2026: Voyager 1 always runs on both RTX 5090s.
     The GPU ladder grants only the cards that read as free when a run
