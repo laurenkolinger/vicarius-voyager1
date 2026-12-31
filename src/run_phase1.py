@@ -3225,6 +3225,21 @@ def _check_gpu_right_of_way() -> None:
     sys.exit(1)
 
 
+def _see_every_card() -> None:
+    """Let Voyager 1 see every graphics card, whatever a launcher pinned.
+
+    Lauren's rule of 29 Dec 2026: Voyager 1 always runs on both RTX 5090s.
+    The GPU ladder grants only the cards that read as free when a run
+    starts, and a launcher then pins CUDA_VISIBLE_DEVICES to those cards,
+    so one busy card at launch left a multi-day reconstruction on the other
+    card alone. Dropping the pin here, after the right-of-way check, leaves
+    Metashape's own gpu_mask (both cards) in charge for every step.
+    """
+    pinned = os.environ.pop(CUDA_VISIBLE_DEVICES_ENV, None)
+    if pinned is not None:
+        print(f"GPU: dropped the one-card pin ({pinned}); Voyager 1 sees every card.")
+
+
 def main():
     """Parse and validate the command line, find Metashape, then run the
     TCRMP (registry) mode or the plain --input/--project mode."""
@@ -3233,6 +3248,7 @@ def main():
     finalize_args(parser, args)
 
     _check_gpu_right_of_way()
+    _see_every_card()
 
     print("\nDetecting Metashape installation...")
     metashape_path = detect_metashape(args.yes)
