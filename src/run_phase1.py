@@ -2109,6 +2109,11 @@ def continuation_refusal(c, rows: list, skipped: list, hold_id: str) -> str:
                                         say=lambda line: print(f"  {line}", flush=True))
     except continuation.ContinuationRefused as exc:
         return str(exc)
+    except (OSError, ValueError) as exc:
+        # A file that vanished or could not be read while the folder was read: nothing was touched, so it is a
+        # refusal like any other difference, with its result, never a crash without one.
+        return (f"The continuation check could not finish ({type(exc).__name__}: {exc}), so nothing was "
+                "built.")
     return ""
 
 

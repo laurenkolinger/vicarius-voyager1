@@ -2558,6 +2558,9 @@ def _check_continuation_or_exit(cont, tcrmp, unprocessed):
                                    processing_lock=False)
     except continuation.ContinuationRefused as exc:
         _refuse_continuation(str(exc))
+    except (OSError, ValueError) as exc:
+        _refuse_continuation(f"the check of the project could not finish ({type(exc).__name__}: {exc}), so "
+                             "nothing was built.")
 
 
 def main():
