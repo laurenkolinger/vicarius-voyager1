@@ -21,6 +21,7 @@ Run from github_repo:  python3 tests/test_continuation_check.py
 import argparse
 import ast
 import contextlib
+import csv
 import fcntl
 import hashlib
 import io
@@ -642,7 +643,9 @@ class ParserTests(unittest.TestCase):
 
 # --- R16: a sibling's location that is not a folder on this machine ----------
 
-from test_run_phase1_guards import _TcrmpLoopHarness, _args, _statvfs_result  # noqa: E402
+from test_run_phase1_guards import TEMPLATE_PARAMS, _TcrmpLoopHarness, _args, _statvfs_result  # noqa: E402
+import status_rows  # noqa: E402
+import status_seed  # noqa: E402
 import registry_client  # noqa: E402
 import run_phase1  # noqa: E402
 
@@ -664,6 +667,15 @@ class _Transect(_TcrmpLoopHarness):
         self.root = Path(os.path.realpath(self.corpus_root))
         self.psx = build_project(self.root)
         self.folder = self.psx.parent
+        # A deposited project carries the full parameter file the steps read and a status.csv on the current
+        # header (the real BTY_T2 one has its 44 columns), not the short ones above.
+        shutil.copy(TEMPLATE_PARAMS, str(self.folder / "analysis_params.yaml"))
+        header = status_rows._config_for(self.folder).headers
+        with open(self.folder / "status.csv", "w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=header, restval="")
+            writer.writeheader()
+            for label in BUILT:
+                writer.writerow({"readable_id": label, "Model ID": label, "Step 1 complete": "True"})
         self.gap_video = self.root / "BTY_T2" / "BTY_T2_2024_pbl"
         self.gap_video.mkdir()
         years = {"BTY_T2_2023ann": ("2023", "ann"), "BTY_T2_2024ann": ("2024", "ann"),
@@ -752,7 +764,7 @@ class HoldTests(_Transect):
 
     def test_its_own_hold_never_lets_a_manual_edit_through(self):
         self.hold()
-        registry_client.update("BTY_T2_2023ann", manual_edit_status="editing")
+        status_seed.seed_status(registry_client._registry, "BTY_T2_2023ann", "editing")
         self.assertEqual(run_phase1._sibling_hold(registry_client.row(GAP), self.siblings(), self.facts(),
                                                   lambda location: None, hold_id=HOLD),
                          "BTY_T2 is held: BTY_T2_2023ann is in manual edit (editing)")
