@@ -81,6 +81,7 @@ CHANGED_BEFORE_BUILD = (PROCESSING_LOCK, "status.csv", "analysis_params.yaml")
 # The driver keeps a copy of each file a build rewrites beside its before record, in <record folder>/saved/
 # under the file's path in the project: the way back after a cut save (design A3).
 SAVED_FOLDER = "saved"
+SHA_WORDS = "its SHA-256"                    # how a fingerprint difference is named
 SAVED_FILES = ("{stem}.psx", "{stem}.files/" + PROJECT_ZIP, "status.csv", "analysis_params.yaml")
 # The folders a build adds files under, and the files it adds (the driver's ALLOWED_NEW).
 ALLOWED_NEW_FOLDERS = ("{stem}.files/{key}/", "frames/{gap}/", "console/")
@@ -767,6 +768,7 @@ def check_way_back(c: Continuation, doc: Mapping, outcome: str = "nothing was bu
             words = f"its size: {entry['size']} bytes in the record, {info.st_size} in the copy"
         else:
             words = _hash_one(os.path.join(os.path.dirname(c.manifest), SAVED_FOLDER), rel, entry)
+            words = SHA_WORDS if words.endswith(f"({SHA_WORDS})") else words
         if words:
             raise _refused(f"The saved copy of {rel} at {path} does not match the before record ({words}), so it "
                            f"is no way back and {outcome}")
