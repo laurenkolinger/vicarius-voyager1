@@ -45,7 +45,7 @@ BUNDLED_LIBRARY_FOLDERS = (Path("lib"), Path("python", "lib"))
 METASHAPE_PYTHON = "3.9"
 # The tests of the files step 1 imports that run without Metashape (each stands in for it).
 STEP1_SIDE_TESTS = ("tests/test_continuation_check.py", "tests/test_gap_fill_time_limit.py",
-                    "tests/test_heartbeat.py")
+                    "tests/test_heartbeat.py", "tests/test_card_check.py", "tests/test_both_cards.py")
 RUN_TIMEOUT_S = 900
 OUTPUT_TAIL_CHARS = 3000
 VERDICT_FAIL, VERDICT_SKIP = "fail", "skip"
