@@ -62,6 +62,7 @@ import manifest
 import gap_fill
 import heartbeat
 import time_point_result
+import card_check
 
 # Minimum free space on the temp volume (TMPDIR or /tmp) before we start.
 # Metashape spills depth_maps_pyramids here; running out mid-build is the
@@ -1184,6 +1185,31 @@ def assigned_card_buses(visible, run=None):
             card an entry names.
     """
     entries = [entry.strip() for entry in visible.split(",") if entry.strip()]
+    bus_of = {}
+    for index, uuid, bus in card_table(run):
+        bus_of[index] = bus_of[uuid] = bus
+    missing = [entry for entry in entries if entry not in bus_of]
+    if missing:
+        raise GpuAssignmentError(f"{CUDA_VISIBLE_DEVICES_ENV} names {', '.join(missing)}, "
+                                 f"which nvidia-smi does not list")
+    return [bus_of[entry] for entry in entries]
+
+
+def card_table(run=None):
+    """
+    Every card nvidia-smi lists, as (index, uuid, PCI bus number).
+
+    Args:
+        run: the command runner; None means subprocess.run, read when
+            called so a patched one is honoured. Tests pass a stand-in.
+
+    Returns:
+        list[tuple[str, str, int]]: the index and uuid as nvidia-smi prints
+            them, and the bus read as hex.
+
+    Raises:
+        GpuAssignmentError: nvidia-smi cannot be run or read.
+    """
     run = run if run is not None else subprocess.run
     try:
         done = run(list(CARD_BUS_QUERY), capture_output=True, text=True, timeout=CARD_BUS_TIMEOUT_S, check=False)
@@ -1191,21 +1217,51 @@ def assigned_card_buses(visible, run=None):
         raise GpuAssignmentError(f"nvidia-smi could not be asked for the cards' PCI bus ({e})") from e
     if done.returncode != 0:
         raise GpuAssignmentError(f"nvidia-smi exited {done.returncode} when asked for the cards' PCI bus")
-    bus_of = {}
+    table = []
     for line in (done.stdout or "").splitlines():
         fields = [field.strip() for field in line.split(",")]
         try:
             if len(fields) != CARD_BUS_FIELDS:
                 raise ValueError("not three fields")
-            bus_of[fields[0]] = bus_of[fields[1]] = pci_bus_number(fields[2])
+            table.append((fields[0], fields[1], pci_bus_number(fields[2])))
         except ValueError as e:
             raise GpuAssignmentError(f"nvidia-smi printed a card line that does not parse ({e}): "
                                      f"{line.strip()[:80]!r}") from e
-    missing = [entry for entry in entries if entry not in bus_of]
-    if missing:
-        raise GpuAssignmentError(f"{CUDA_VISIBLE_DEVICES_ENV} names {', '.join(missing)}, "
-                                 f"which nvidia-smi does not list")
-    return [bus_of[entry] for entry in entries]
+    return table
+
+
+def check_granted_cards(gpu_mask, gpu_devices, run=None):
+    """
+    Refuse before the build when Metashape would use a card this run was not granted (package V09).
+
+    The grant (CUDA_VISIBLE_DEVICES and the GPU claim of this process or an
+    ancestor) is read by the platform's confinement tool through card_check.
+
+    Args:
+        gpu_mask (int): the mask setup_gpu is about to give Metashape.
+        gpu_devices (list): Metashape.app.enumGPUDevices().
+        run: the command runner nvidia-smi is asked through (card_table).
+
+    Returns:
+        None. Logs the agreement, or a warning when there is no grant to
+        compare or it cannot be read; the build then goes on as before.
+
+    Raises:
+        GpuAssignmentError: the cards disagree, with the sentence that says how.
+    """
+    def card_lines():
+        try:
+            return card_table(run)
+        except GpuAssignmentError as e:
+            raise card_check.CardListUnreadable(str(e)) from e
+
+    verdict = card_check.before_build(gpu_mask, gpu_devices, card_lines, os.environ, os.getpid())
+    if verdict["verdict"] == card_check.DISAGREE:
+        raise GpuAssignmentError(verdict["sentence"])
+    if verdict["verdict"] == card_check.AGREE:
+        logging.info(f"GPU card check: {verdict['sentence']}")
+    else:
+        logging.warning(f"GPU card check: {verdict['sentence']} Step 1 builds on the cards Metashape is set to use.")
 
 
 def metashape_gpu_mask(buses, devices):
@@ -1256,7 +1312,8 @@ def setup_gpu(gpu_devices=None, run=None):
 
     Raises:
         GpuAssignmentError: a pinned card is not one both nvidia-smi and
-            Metashape list; the mask is then left as it was.
+            Metashape list, or the mask would use a card this run was not
+            granted (check_granted_cards); the mask is then left as it was.
     """
     if not USE_GPU:
         logging.info("GPU processing disabled in config")
@@ -1276,6 +1333,7 @@ def setup_gpu(gpu_devices=None, run=None):
         # Each bit in the mask corresponds to a GPU: every one is enabled.
         gpu_mask = (1 << len(gpu_devices)) - 1
 
+    check_granted_cards(gpu_mask, gpu_devices, run)
     Metashape.app.gpu_mask = gpu_mask
 
     # Enable GPU for depth maps and mesh generation
