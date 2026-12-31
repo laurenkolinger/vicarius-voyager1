@@ -627,7 +627,7 @@ class RestoreAllOrNothingTests(unittest.TestCase):
             run(chunk, clock=clock)
         text = str(caught.exception)
         self.assertIn("the chunk now holds 1001 photos where it held 1000", text)
-        self.assertNotIn("1 photo", text)
+        self.assertNotRegex(text, r"(?<![0-9])1 photo\b")
         self.assertNotIn("could not be put back (the chunk", text)
 
     def test_the_three_kinds_are_named_apart_in_one_sentence(self):

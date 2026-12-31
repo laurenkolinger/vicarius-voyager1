@@ -47,6 +47,8 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Optional
 
 DEFAULT_MAX_ROUNDS = 3
 DEFAULT_REMATCH = True
@@ -351,18 +353,18 @@ def _keep_or_put_back(chunk, before: list, say, label: str) -> tuple:
     At least as good: every camera aligned before the round still carries a
     transform, and no fewer cameras are aligned. A put-back sets every
     camera it can, even past one that refuses, and is then read back: a
-    camera that refused the write, or that was aligned before the round and
-    carries no transform now, is not put back.
+    camera aligned before the round that refused the write or carries no
+    transform now, a camera the round aligned that still carries one, and
+    a chunk whose photo count changed are each not put back.
 
     Returns:
-        (put back, [names of the cameras aligned before the round that could
-        not be put back]); the list is empty when nothing was put back or the
-        put-back is whole.
+        (put back, NotPutBack); the NotPutBack is empty when nothing was put
+        back or the put-back is whole.
     """
     now = [getattr(camera, "transform", None) for camera in chunk.cameras]
     kept_every = len(now) == len(before) and all(n is not None for n, b in zip(now, before) if b is not None)
     if kept_every and sum(n is not None for n in now) >= sum(b is not None for b in before):
-        return False, []
+        return False, NotPutBack()
     refused = set()
     for index, (camera, transform) in enumerate(zip(chunk.cameras, before)):
         try:
@@ -371,26 +373,79 @@ def _keep_or_put_back(chunk, before: list, say, label: str) -> tuple:
             refused.add(index)
             say(f"Gap fill for {label}: the transform of {_camera_name(camera, index)} could not be put back "
                 f"({type(exc).__name__}: {exc})")
-    missing = [_camera_name(camera, index) for index, (camera, transform) in enumerate(zip(chunk.cameras, before))
-               if index in refused or (transform is not None and getattr(camera, "transform", None) is None)]
-    if len(chunk.cameras) != len(before):
-        missing.append(f"the chunk now holds {len(chunk.cameras)} photos where it held {len(before)}")
+    missing = _not_put_back(chunk, before, refused)
     if not missing:
         say(f"Gap fill for {label}: the stopped round left the alignment worse, so the alignment of before the "
             "round was put back")
     return True, missing
 
 
-def _not_restored_sentence(label: str, missing: list, region_error) -> str:
-    """The one sentence that stops a time point whose alignment of before a stopped round was not put back whole."""
-    named = ", ".join(missing[:MAX_NOT_RESTORED_NAMED]) + (
-        f" and {len(missing) - MAX_NOT_RESTORED_NAMED} more" if len(missing) > MAX_NOT_RESTORED_NAMED else "")
-    photos = "1 photo" if len(missing) == 1 else f"{len(missing)} photos"
+@dataclass(frozen=True)
+class NotPutBack:
+    """What a put-back left unlike the alignment of before the round, each kind apart.
+
+    Attributes:
+        aligned_before: the photos aligned before the round that refused
+            the write or carry no transform now.
+        round_aligned: the photos the round aligned that still carry a
+            transform after the write that sets them back to not aligned.
+        photo_count: (photos now, photos before) when the chunk's photo
+            count changed, else None.
+    """
+
+    aligned_before: tuple = ()
+    round_aligned: tuple = ()
+    photo_count: Optional[tuple] = None
+
+    def __bool__(self) -> bool:
+        """True when anything was not put back."""
+        return bool(self.aligned_before or self.round_aligned or self.photo_count)
+
+
+def _not_put_back(chunk, before: list, refused: set) -> NotPutBack:
+    """The put-back read back against `before`, camera by camera, with the photo count compared apart."""
+    aligned_before, round_aligned = [], []
+    for index, (camera, transform) in enumerate(zip(chunk.cameras, before)):
+        now = getattr(camera, "transform", None)
+        if transform is not None and (index in refused or now is None):
+            aligned_before.append(_camera_name(camera, index))
+        elif transform is None and now is not None:
+            round_aligned.append(_camera_name(camera, index))
+    count = (len(chunk.cameras), len(before)) if len(chunk.cameras) != len(before) else None
+    return NotPutBack(tuple(aligned_before), tuple(round_aligned), count)
+
+
+def _photos(names: tuple) -> str:
+    """"1 photo" or "N photos" for `names`."""
+    return "1 photo" if len(names) == 1 else f"{len(names)} photos"
+
+
+def _named(names: tuple) -> str:
+    """The first MAX_NOT_RESTORED_NAMED names, then how many more."""
+    more = len(names) - MAX_NOT_RESTORED_NAMED
+    return ", ".join(names[:MAX_NOT_RESTORED_NAMED]) + (f" and {more} more" if more > 0 else "")
+
+
+def _not_restored_sentence(label: str, missing: NotPutBack, region_error) -> str:
+    """The one sentence that stops a time point whose alignment of before a stopped round was not put back whole.
+
+    Each kind is counted apart: photos aligned before the round, photos the
+    round aligned, and the chunk's photo count, so a count is never called
+    a photo and a photo the round aligned is never called aligned before it.
+    """
+    parts = []
+    if missing.aligned_before:
+        parts.append(f"{_photos(missing.aligned_before)} aligned before the round could not be put back "
+                     f"({_named(missing.aligned_before)})")
+    if missing.round_aligned:
+        parts.append(f"{_photos(missing.round_aligned)} the round aligned could not be set back to not aligned "
+                     f"({_named(missing.round_aligned)})")
+    if missing.photo_count:
+        parts.append(f"the chunk now holds {missing.photo_count[0]} photos where it held {missing.photo_count[1]}")
     region = (f", and its region could not be put back either ({type(region_error).__name__}: {region_error})"
               if region_error is not None else ", and its region was put back")
-    return (f"Gap fill for {label}: the round stopped at its time limit left the alignment worse, and {photos} "
-            f"aligned before the round could not be put back ({named}){region}, so nothing is built on this chunk "
-            "and it is not saved")
+    return (f"Gap fill for {label}: the round stopped at its time limit left the alignment worse, and "
+            f"{', and '.join(parts)}{region}, so nothing is built on this chunk and it is not saved")
 
 
 def _camera_name(camera, index: int) -> str:
@@ -606,7 +661,7 @@ def _stop_ending(stop_error: str, watch: _RoundWatch) -> str:
 
 
 def _stop_unbuilt(chunk, region_values: tuple, say, label: str, result: dict, round_in: tuple, watch: _RoundWatch,
-                  missing: list) -> None:
+                  missing: NotPutBack) -> None:
     """Put the region back whatever happens, then stop the time point: the alignment was not put back whole.
 
     round_in is (round number, cameras aligned going into the round).
