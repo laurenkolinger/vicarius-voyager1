@@ -902,6 +902,12 @@ class LauncherTests(_Transect):
         (self.folder / "frames" / "BTY_T2_2023ann" / "f0.tiff").write_bytes(b"changed")
         self.refused_run("differs from the before record")
 
+    def test_a_check_that_cannot_finish_is_a_refusal_not_a_crash(self):
+        """A file that vanishes while the folder is read refuses with a result, like any other difference."""
+        with mock.patch.object(continuation, "check_continuation", side_effect=FileNotFoundError(2, "gone")):
+            results = self.refused_run("The continuation check could not finish")
+        self.assertIn("FileNotFoundError", tpr.read_result(results[GAP][0])["reason"])
+
 
 # --- R17 to R19: step 1 ----------------------------------------------------------
 
@@ -1085,6 +1091,25 @@ class Step1Tests(unittest.TestCase):
             with self.assertRaises(SystemExit) as caught:
                 step1.main()
         self.assertNotEqual(caught.exception.code, 0)
+        build.assert_not_called()
+
+    def test_step1_refuses_a_check_that_cannot_finish_without_building(self):
+        step1 = self.step1
+        env = {continuation.ENV_NAME: continuation.to_env(self.c)}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.multiple(step1, check_temp_free_space=mock.DEFAULT, acquire_project_lock=mock.DEFAULT,
+                                    setup_gpu=mock.DEFAULT), \
+                mock.patch.object(step1, "frame_model_dirs", return_value=list(BUILT + (GAP,))), \
+                mock.patch.object(step1, "get_transect_status",
+                                  side_effect=lambda tid: {"Step 1 complete": "True" if tid in BUILT else "False"}), \
+                mock.patch.object(step1.continuation, "check_project", side_effect=PermissionError(13, "denied")), \
+                mock.patch.object(step1, "_build") as build, \
+                mock.patch.object(step1.registry_client, "configure"), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(SystemExit) as caught:
+                step1.main()
+        self.assertEqual(caught.exception.code, step1.CONTINUATION_REFUSED_EXIT)
+        self.assertIn("could not finish", out.getvalue())
         build.assert_not_called()
 
     def test_step1_refuses_a_project_opened_since_the_launcher_checked_it(self):
