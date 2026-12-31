@@ -580,6 +580,14 @@ class FragileChunk(RoundChunk):
         object.__setattr__(self, "_region", value)
 
 
+class GrowingChunk(FragileChunk):
+    """A chunk that holds one photo more after its round than before it, then fails the round as worse."""
+
+    def alignCameras(self, cameras, reset_alignment, **kw):
+        self.cameras.append(Camera(len(self.cameras), False))
+        super().alignCameras(cameras, reset_alignment, **kw)
+
+
 class RestoreAllOrNothingTests(unittest.TestCase):
     """G1: a put-back of the alignment of before a stopped round is all or nothing, and nothing is built on less."""
 
@@ -604,6 +612,29 @@ class RestoreAllOrNothingTests(unittest.TestCase):
         self.assertNotIn("; ", text)
         self.assertEqual(error.result["ended_by"], "time_limit")
         self.assertTrue(any(f"{ID}_frame_000250" in line for line in lines))
+
+    def test_a_photo_the_round_aligned_is_never_called_aligned_before_the_round(self):
+        _chunk, error, _lines = self.stopped(fragile=(500,))
+        text = str(error)
+        self.assertIn(f"1 photo the round aligned could not be set back to not aligned ({ID}_frame_000500)", text)
+        self.assertNotIn("aligned before the round could not be put back", text)
+        self.assertNotIn("; ", text)
+
+    def test_a_change_in_the_photo_count_is_never_counted_as_a_photo(self):
+        clock = Clock()
+        chunk = GrowingChunk(aligned=500, total=1000, traces=[SEVEN_HOURS], clock=clock, fragile=())
+        with self.assertRaises(gap_fill.AlignmentRestoreError) as caught:
+            run(chunk, clock=clock)
+        text = str(caught.exception)
+        self.assertIn("the chunk now holds 1001 photos where it held 1000", text)
+        self.assertNotIn("1 photo", text)
+        self.assertNotIn("could not be put back (the chunk", text)
+
+    def test_the_three_kinds_are_named_apart_in_one_sentence(self):
+        _chunk, error, _lines = self.stopped(fragile=(250, 500))
+        text = str(error)
+        self.assertIn(f"1 photo aligned before the round could not be put back ({ID}_frame_000250)", text)
+        self.assertIn(f"1 photo the round aligned could not be set back to not aligned ({ID}_frame_000500)", text)
 
     def test_a_region_that_cannot_be_put_back_either_is_named_too(self):
         chunk, error, _lines = self.stopped(region_fails=True)
