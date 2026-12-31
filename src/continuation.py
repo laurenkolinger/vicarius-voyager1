@@ -709,7 +709,7 @@ def way_back_refusal(c: Continuation, outcome: str) -> str:
         manifest = checked_path(c.manifest, "The before record")
         check_way_back(c, read_manifest(manifest, os.path.dirname(c.psx)), outcome)
     except ContinuationRefused as exc:
-        return str(exc)
+        return _ending(str(exc), outcome)
     except (OSError, ValueError) as exc:
         return _sentence(f"The saved copies of {c.psx} could not be checked ({type(exc).__name__}: {exc}), so "
                          f"{outcome}")
@@ -738,8 +738,14 @@ def saved_copies(c: Continuation) -> dict:
     return {rel: os.path.join(record, SAVED_FOLDER, rel) for rel in (name.format(stem=stem) for name in SAVED_FILES)}
 
 
+def _ending(sentence: str, outcome: str) -> str:
+    """`sentence` as one sentence ending ", so <outcome>", unless it already ends with `outcome`."""
+    flat = " ".join(str(sentence).split()).rstrip(".")
+    return _sentence(flat if flat.endswith(outcome) else f"{flat}, so {outcome}")
+
+
 def check_way_back(c: Continuation, doc: Mapping, outcome: str = "nothing was built") -> None:
-    """Refuse unless each saved copy is a plain file, reached without a link, equal to its before record line.
+    """Refuse unless each saved copy is a plain file of one name, reached without a link, equal to its record line.
 
     Metashape's save rewrites the project file and its index in place and
     is not atomic: after a cut save these copies are the way back. Each is
@@ -754,24 +760,51 @@ def check_way_back(c: Continuation, doc: Mapping, outcome: str = "nothing was bu
         if not isinstance(entry, Mapping) or entry.get("kind") != "file":
             raise _refused(f"The before record {c.manifest} lists no file {rel}, so its saved copy {path} cannot be "
                            f"proven as the way back and {outcome}")
-        try:
-            checked_path(path, f"The saved copy of {rel}")
-            info = os.lstat(path)
-        except FileNotFoundError:
-            raise _refused(f"The saved copy of {rel} at {path}, the way back if Metashape's save is cut, is missing, "
-                           f"so {outcome}") from None
-        except OSError as exc:
-            raise _refused(f"The saved copy of {rel} at {path} could not be read ({exc}), so {outcome}") from exc
-        if not stat.S_ISREG(info.st_mode):
-            raise _refused(f"The saved copy of {rel} at {path} is not a plain file, so {outcome}")
-        if info.st_size != entry["size"]:
-            words = f"its size: {entry['size']} bytes in the record, {info.st_size} in the copy"
-        else:
-            words = _hash_one(os.path.join(os.path.dirname(c.manifest), SAVED_FOLDER), rel, entry)
-            words = SHA_WORDS if words.endswith(f"({SHA_WORDS})") else words
-        if words:
-            raise _refused(f"The saved copy of {rel} at {path} does not match the before record ({words}), so it "
-                           f"is no way back and {outcome}")
+        _check_saved_copy(c, rel, path, entry, outcome)
+
+
+def _check_saved_copy(c: Continuation, rel: str, path: str, entry: Mapping, outcome: str) -> None:
+    """Refuse unless the saved copy `path` of the project's `rel` can bring that file back (check_way_back)."""
+    try:
+        checked_path(path, f"The saved copy of {rel}")
+        info = os.lstat(path)
+    except ContinuationRefused as exc:
+        raise _refused(_ending(str(exc), outcome)) from None
+    except FileNotFoundError:
+        raise _refused(f"The saved copy of {rel} at {path}, the way back if Metashape's save is cut, is missing, "
+                       f"so {outcome}") from None
+    except OSError as exc:
+        raise _refused(f"The saved copy of {rel} at {path} could not be read ({exc}), so {outcome}") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise _refused(f"The saved copy of {rel} at {path} is not a plain file, so {outcome}")
+    _check_one_name(c, rel, path, info, outcome)
+    if info.st_size != entry["size"]:
+        words = f"its size: {entry['size']} bytes in the record, {info.st_size} in the copy"
+    else:
+        words = _hash_one(os.path.join(os.path.dirname(c.manifest), SAVED_FOLDER), rel, entry)
+        words = SHA_WORDS if words.endswith(f"({SHA_WORDS})") else words
+    if words:
+        raise _refused(f"The saved copy of {rel} at {path} does not match the before record ({words}), so it "
+                       f"is no way back and {outcome}")
+
+
+def _check_one_name(c: Continuation, rel: str, path: str, info: os.stat_result, outcome: str) -> None:
+    """Refuse a saved copy that is the live file under a second name, or that has any second name (a hard link).
+
+    A rewrite in place through any of its names changes the copy too, so
+    such a copy is no way back even while its bytes equal the record.
+    """
+    live = os.path.join(os.path.dirname(c.psx), rel)
+    try:
+        now = os.lstat(live)
+    except OSError:  # silent-ok: a live file that is not there cannot share the copy; the link count still counts
+        now = None
+    if now is not None and (now.st_dev, now.st_ino) == (info.st_dev, info.st_ino):
+        raise _refused(f"The saved copy of {rel} at {path} is the project's own {rel} under a second name (a hard "
+                       f"link), which a rewrite in place would change too, so it is no way back and {outcome}")
+    if info.st_nlink > 1:
+        raise _refused(f"The saved copy of {rel} at {path} has {info.st_nlink} names on its disk (a hard link), "
+                       f"which a rewrite through another name would change too, so it is no way back and {outcome}")
 
 
 def allowed_new(rel: str, stem: str, new_key: int, gap_id: str) -> bool:
