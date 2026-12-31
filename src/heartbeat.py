@@ -44,9 +44,9 @@ The file (schema voyager1_heartbeat, version 2):
                       count last moved
     last_progress_at  when any of those moved, or Metashape's progress value
                       rose by at least MIN_PROGRESS_HUNDREDTHS hundredths of
-                      a percent above the last value that counted (the last
-                      real progress event); a lower value is the call
-                      beginning again and is not progress
+                      a percent above the call's highest value (the last
+                      real progress event); a fall is not progress and never
+                      lowers that mark
     last_checkpoint_at when this time point was saved and read back, or null;
                       for a time point that is its finished build
     cpu_s             processor seconds the build process and its children
@@ -92,7 +92,7 @@ MIN_CPU_ADVANCE_S = 1.0
 CPU_FRESH_S = 2 * MIN_WRITE_INTERVAL_S
 # Metashape's progress is counted in whole hundredths of a percent, as integers, never as rounded floats.
 HUNDREDTHS_PER_PERCENT = 100
-# The progress value moved when it rose by at least this many hundredths above the last value that counted.
+# The progress value moved when it rose by at least this many hundredths above the call's highest value.
 MIN_PROGRESS_HUNDREDTHS = 1
 # How often the timer offers a write; the write itself still waits for its minute.
 TICK_PERIOD_S = 15.0
@@ -297,7 +297,7 @@ class Heartbeat:
         self._lock = threading.RLock()
         self._starts = {}
         self._resumable = set()
-        self._counted = None
+        self._peaks = {}
         pid = os.getpid()
         caller = _caller_attempt(os.environ if environ is None else environ)
         attempt, source = (caller, "caller") if caller is not None else (_earlier_attempt(path, pid), "folder")
@@ -313,12 +313,15 @@ class Heartbeat:
         """Record that the sub-step labelled label began, counting a label begun before as a repeat."""
         self._starts[label] = self._starts.get(label, 0) + 1
         self._resumable.add(label)
-        self._counted = None
+        self._peaks.pop(label, None)
         self.state.update(sub_step=str(label), percent=None, progress_value=None, repeats=self._starts[label] - 1)
 
     def _resume(self, label: str) -> None:
-        """Return to a sub-step begun since the last round or phase (a call inside it reported in between)."""
-        self._counted = None
+        """Return to a sub-step begun since the last round or phase (a call inside it reported in between).
+
+        Neither a change nor progress: the call keeps its highest value, so
+        two calls taking turns at one value read as no progress.
+        """
         self.state.update(sub_step=str(label), percent=None, progress_value=None,
                           repeats=self._starts.get(label, 1) - 1)
 
@@ -347,7 +350,7 @@ class Heartbeat:
             if name != self.state["phase"]:
                 self.state.update(phase=str(name), phase_started_at=self._now().isoformat(), sub_step="",
                                   round=None, percent=None, progress_value=None)
-                self._counted = None
+                self._peaks = {}
                 self._resumable = set()
                 self._changed()
         self._guarded(change)
@@ -358,6 +361,7 @@ class Heartbeat:
             """A new call or round is a change; the same one again is not."""
             if label != self.state["sub_step"] or round_number != self.state["round"]:
                 self._resumable = set()
+                self._peaks = {}
                 self._begin(label)
                 self.state["round"] = round_number
                 self._changed()
@@ -366,12 +370,13 @@ class Heartbeat:
     def progress(self, label: str, pct) -> None:
         """Metashape reported pct for the call labelled label.
 
-        A new label or a rise into a new whole percent is a change; a rise
-        of at least MIN_PROGRESS_HUNDREDTHS hundredths above the last value
-        that counted, inside one whole percent, is progress. The same value
-        again is neither. A value below the last one that counted is the
-        call beginning again: neither, and it becomes the value the next
-        rise is counted from.
+        A call's first value, and a rise above the call's highest value into
+        a new whole percent, are changes; a rise of at least
+        MIN_PROGRESS_HUNDREDTHS hundredths above the call's highest value,
+        inside one whole percent, is progress. A repeat or a fall is
+        neither, and a fall never lowers the highest value: only a new call,
+        a new gap fill round or a new stage starts it again. A new label is
+        a change; going back to a label begun in the same round is not.
         """
         def change():
             """Record the label, the whole percent and the progress value."""
@@ -380,26 +385,25 @@ class Heartbeat:
                     self._resume(label)
                 else:
                     self._begin(label)
-                self._changed()
+                    self._changed()
             hundredths = _hundredths(pct)
             if hundredths is not None:
-                self._count(hundredths)
+                self._count(label, hundredths)
         self._guarded(change)
 
-    def _count(self, hundredths: int) -> None:
-        """Record a progress value in hundredths and judge it against the last value that counted."""
-        counted = self._counted
+    def _count(self, label: str, hundredths: int) -> None:
+        """Record a progress value in hundredths and judge it against the highest value of the call label."""
+        peak = self._peaks.get(label)
         self.state.update(progress_value=hundredths / HUNDREDTHS_PER_PERCENT,
                           percent=hundredths // HUNDREDTHS_PER_PERCENT)
-        if counted is None or hundredths < counted:
-            self._counted = hundredths
-            if counted is None:
-                self._changed()
+        if peak is None:
+            self._peaks[label] = hundredths
+            self._changed()
             return
-        if hundredths - counted < MIN_PROGRESS_HUNDREDTHS:
+        if hundredths - peak < MIN_PROGRESS_HUNDREDTHS:
             return
-        self._counted = hundredths
-        if hundredths // HUNDREDTHS_PER_PERCENT > counted // HUNDREDTHS_PER_PERCENT:
+        self._peaks[label] = hundredths
+        if hundredths // HUNDREDTHS_PER_PERCENT > peak // HUNDREDTHS_PER_PERCENT:
             self._changed()
         else:
             self._progressed()

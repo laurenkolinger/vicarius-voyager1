@@ -122,9 +122,14 @@ def lone_part_note(original_videos, readable_id):
 RECORDING_IN_PARTS = "recording_in_parts"
 RECORDING_MISSING = "recording_missing"
 RECORDING_FOLDER_UNREACHABLE = "recording_folder_unreachable"
-# The run id the driver hands Voyager 1 in VOYAGER1_RUN_ID: "<batch id>-turn<NNN>".
+RECORDING_FOLDER_MISSING = "recording_folder_missing"
+# Who started the run: VOYAGER1_STARTED_BY=driver is the driver's own word for it.
+STARTED_BY_ENV = "VOYAGER1_STARTED_BY"
+DRIVER = "driver"
+# Only when VOYAGER1_STARTED_BY is not set: the run ids the driver gives in VOYAGER1_RUN_ID,
+# "<batch id>-turn<NNN>", or "turn<NNN>" when it cannot read its batch file.
 RUN_ID_ENV = "VOYAGER1_RUN_ID"
-DRIVER_RUN_ID = re.compile(r"-turn\d{3,}$")
+DRIVER_RUN_ID = re.compile(r"(?:^|-)turn\d{3,}$")
 
 
 class RecordingInParts(ValueError):
@@ -145,23 +150,39 @@ class RecordingFolderUnreachable(RecordingMissing):
     code = RECORDING_FOLDER_UNREACHABLE
 
 
+class RecordingFolderMissing(RecordingMissing):
+    """Step 0 refuses a time point whose recording's folder does not exist; `code` is RECORDING_FOLDER_MISSING."""
+
+    code = RECORDING_FOLDER_MISSING
+
+
 def started_by_driver(environ=None):
-    """True when the run id the caller passed (VOYAGER1_RUN_ID) is one the driver gives, "<batch id>-turn<NNN>".
+    """True when the driver started this run.
+
+    VOYAGER1_STARTED_BY decides when it is set: "driver" is a driver run,
+    any other value is not. Only when it is not set, a run id in
+    VOYAGER1_RUN_ID of the driver's form ("<batch id>-turn<NNN>", or
+    "turn<NNN>") counts as a driver run. A run with neither is not.
 
     Parameters:
-        environ: where the run id is read; os.environ when None.
+        environ: where both are read; os.environ when None.
     """
-    given = (os.environ if environ is None else environ).get(RUN_ID_ENV) or ""
-    return bool(DRIVER_RUN_ID.search(str(given).strip()))
+    environ = os.environ if environ is None else environ
+    said = str(environ.get(STARTED_BY_ENV) or "").strip()
+    if said:
+        return said == DRIVER
+    return bool(DRIVER_RUN_ID.search(str(environ.get(RUN_ID_ENV) or "").strip()))
 
 
 def multi_part_refusal(readable_id, original_videos, environ=None):
     """The one sentence step 0 gives for a time point whose recording is still in parts.
 
     It says what is wrong (the recording is in several parts that have not
-    been joined into one file, and Voyager 1 does not build from parts) and
-    who joins them: the driver's merge step when the driver started the run
-    (started_by_driver), otherwise the person, by hand.
+    been joined into one file, and Voyager 1 does not build from parts). In
+    a run the driver started (started_by_driver) the driver's ingest has
+    already tried to join them and has not, so the sentence says so and
+    points to the driver's window for the reason; it promises no join.
+    Otherwise it says to join them by hand.
 
     Parameters:
         readable_id: the time point, such as BTY_T2_2024_pbl.
@@ -170,8 +191,8 @@ def multi_part_refusal(readable_id, original_videos, environ=None):
 
     Returns:
         A sentence naming the time point, how many parts its recording is in
-        (first to last), that Voyager 1 does not build from parts, and who
-        joins them.
+        (first to last), that Voyager 1 does not build from parts, and what
+        follows.
 
     Example:
         multi_part_refusal("BTY_T2_2024_pbl", "A_1.MP4;A_2.MP4", environ={})
@@ -182,10 +203,12 @@ def multi_part_refusal(readable_id, original_videos, environ=None):
     """
     parts = [name.strip() for name in str(original_videos).split(";") if name.strip()]
     span = f" ({parts[0]} to {parts[-1]})" if parts else ""
-    joins = ("the driver's merge step joins them into one recording before this time point is built"
-             if started_by_driver(environ) else "join them by hand into one recording and run this time point again")
-    return (f"{readable_id} was not extracted because its recording is in {len(parts)} parts{span} "
-            f"that have not been joined into one file, and Voyager 1 does not build from parts, so {joins}.")
+    start = f"{readable_id} was not extracted because its recording is in {len(parts)} parts{span} "
+    if started_by_driver(environ):
+        return (start + "that the driver's merge step did not join into one file in this turn, and Voyager 1 does "
+                "not build from parts (the driver's window shows why the merge did not join them).")
+    return (start + "that have not been joined into one file, and Voyager 1 does not build from parts, so join them "
+            "by hand into one recording and run this time point again.")
 
 
 def missing_recording_refusal(readable_id, path):
@@ -222,6 +245,22 @@ def unreachable_folder_refusal(readable_id, path):
     folder, name = os.path.split(str(path))
     return (f"{readable_id} was not extracted because the folder {folder or '.'}, which should hold its recording "
             f"{name}, cannot be reached, so reconnect the storage that holds it and run this time point again.")
+
+
+def missing_folder_refusal(readable_id, path):
+    """The one sentence step 0 gives when the folder that should hold a time point's recording does not exist.
+
+    Example:
+        missing_folder_refusal("MRS_T1_2023ann", "/a/b/X.MOV") gives
+        "MRS_T1_2023ann was not extracted because the folder /a/b, which
+        should hold its recording X.MOV, does not exist, so put the
+        recording in that folder or correct the time point's video folder,
+        and run this time point again."
+    """
+    folder, name = os.path.split(str(path))
+    return (f"{readable_id} was not extracted because the folder {folder or '.'}, which should hold its recording "
+            f"{name}, does not exist, so put the recording in that folder or correct the time point's video folder, "
+            "and run this time point again.")
 
 
 def refusal_reason(exc):

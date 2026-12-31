@@ -68,9 +68,10 @@ import frame_record
 import manifest
 import registry_client
 import videos
-from step0_naming import (RecordingFolderUnreachable, RecordingMissing, effective_frame_count,
-                         frame_output_pattern, identity_for, lone_part_note, missing_recording_refusal,
-                         names_a_single_part, refusal_reason, unreachable_folder_refusal)
+from step0_naming import (RecordingFolderMissing, RecordingFolderUnreachable, RecordingMissing,
+                         effective_frame_count, frame_output_pattern, identity_for, lone_part_note,
+                         missing_folder_refusal, missing_recording_refusal, names_a_single_part, refusal_reason,
+                         unreachable_folder_refusal)
 
 # Configure logging
 logging.basicConfig(
@@ -133,19 +134,47 @@ def _probe_recording(readable_id, path):
 
     ffprobe always fails on a file that does not exist; its own message
     names the path but not what to do. A folder that cannot be reached (its
-    storage gone) gets RecordingFolderUnreachable, and a reachable folder
-    without the file gets RecordingMissing, each with its sentence from
-    step0_naming. A probe that fails on a file that is there raises its own
-    error unchanged.
+    storage gone, see _folder_unreachable) gets RecordingFolderUnreachable,
+    a folder that does not exist gets RecordingFolderMissing, and a folder
+    that is there without the file gets RecordingMissing, each with its
+    sentence from step0_naming. A probe that fails on a file that is there
+    raises its own error unchanged.
     """
     try:
         return videos.probe(path)
     except Exception as exc:
         if os.path.isfile(path):
             raise
-        if not os.path.isdir(os.path.dirname(path) or "."):
+        folder = os.path.dirname(path) or "."
+        if os.path.isdir(folder):
+            raise RecordingMissing(missing_recording_refusal(readable_id, path)) from exc
+        if _folder_unreachable(folder):
             raise RecordingFolderUnreachable(unreachable_folder_refusal(readable_id, path)) from exc
-        raise RecordingMissing(missing_recording_refusal(readable_id, path)) from exc
+        raise RecordingFolderMissing(missing_folder_refusal(readable_id, path)) from exc
+
+
+def _folder_unreachable(folder):
+    """True when folder is not there because its storage is gone, False when it simply does not exist.
+
+    Walking up from folder: a folder that errors other than "no such file"
+    (a dropped network share, an I/O error) or a link that points nowhere
+    is storage gone; reaching a folder that is there, through ordinary
+    "no such file" answers, means the folder was never made.
+    """
+    current = os.path.abspath(folder)
+    while True:
+        if os.path.islink(current) and not os.path.exists(current):
+            return True
+        try:
+            os.stat(current)
+            return False
+        except FileNotFoundError:
+            parent = os.path.dirname(current)
+            if parent == current:
+                return False
+            current = parent
+        except OSError:
+            return True
 
 
 def registry_failure(readable_id, message):
