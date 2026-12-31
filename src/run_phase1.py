@@ -874,7 +874,7 @@ def _run_code_block(vicarius_run_dir) -> dict:
         params = yaml.safe_load(params_file.read_text(encoding="utf-8")) or {}
     except FileNotFoundError:
         return {}
-    except Exception as exc:  # any damage to the record must leave the run going
+    except Exception as exc:  # silent-ok: _replace_damaged_run_record says it in one line
         return _replace_damaged_run_record(params_file, exc)
     code = params.get("code") if isinstance(params, dict) else None
     return code if isinstance(code, dict) else {}
@@ -901,7 +901,7 @@ def _replace_damaged_run_record(params_file: Path, error: Exception) -> dict:
                  "code": code}
         params_file.write_text(yaml.safe_dump(fresh, sort_keys=False), encoding="utf-8")
         written = "a fresh one was written"
-    except Exception as exc:  # the fresh record is a convenience; its absence is said, never fatal
+    except Exception as exc:  # silent-ok: the cause goes into the one warning line printed below
         written = f"no fresh one could be written ({type(exc).__name__}: {exc})"
     print(f"  Warning: the run record {params_file} could not be read ({type(error).__name__}) and was set "
           f"aside as {kept}; {written}, and the run goes on.")

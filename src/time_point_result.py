@@ -182,7 +182,7 @@ def _project_json_id(run_folder: Path, say: Callable[[str], None]) -> str:
             raise ValueError(f"it is over {MAX_PROJECT_JSON_BYTES} bytes")
         document = json.loads(path.read_text(encoding="utf-8"))
         return check_run_id(document.get("id")) if isinstance(document, dict) else check_run_id(None)
-    except Exception as exc:  # any damage (bytes, nesting, wrong id) must leave the run going
+    except Exception as exc:  # silent-ok: the file is set aside and say() gives the one line
         try:
             kept = damaged_files.set_aside(str(path))
             where = f"was set aside as {kept}"
@@ -593,7 +593,7 @@ def record_proven_build(processing_folder, short_id: str, psx: str, environ: Opt
                               setup_run_id=context.get("setup_run_id") or "",
                               run_folder=context.get("run_folder") or "", code=context.get("code"))
         return write_result(processing_folder, result)
-    except Exception as exc:  # a record of the outcome must never stop the build it records
+    except Exception as exc:  # silent-ok: say() gives the one line; a record never stops a build
         say(f"The built result of {short_id} could not be written ({type(exc).__name__}: {exc}); "
             "its file is missing, which reads as no result.")
         return None

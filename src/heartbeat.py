@@ -492,7 +492,7 @@ def assess(path: str, now: Optional[datetime.datetime] = None, stalled_after_s: 
              "since_cpu_s": None, "cpu_advanced": None, "since_checkpoint_s": None, "over_limit": None}
     try:
         state = _read_state(path)
-    except Exception as exc:  # any damage (bytes, nesting, a time with no offset) reads as unreadable
+    except Exception as exc:  # silent-ok: the damage is returned as the unreadable verdict, with its cause
         return dict(blank, verdict="unreadable",
                     sentence=f"The heartbeat file {path} could not be read ({type(exc).__name__}: {str(exc)[:120]}).")
     since_write = (now - _aware(state["written_at"])).total_seconds()
