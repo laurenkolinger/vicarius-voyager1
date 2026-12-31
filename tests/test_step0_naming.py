@@ -125,6 +125,33 @@ class IdentityForTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             step0_naming.identity_for(row=row, tcrmp=True)
 
+    def test_multi_part_refusal_is_one_plain_sentence(self):
+        # Seen on 2026-12-29 for BTY_T2_2024_pbl: the old text said
+        # "multi-part original_videos not supported at step0", which named a
+        # column and a stage instead of what is wrong and who puts it right.
+        row = {
+            "original_videos": "TCRMP20240417_demo_BTY_T2_1.MP4;TCRMP20240417_demo_BTY_T2_2.MP4;"
+                               "TCRMP20240417_demo_BTY_T2_3.MP4;TCRMP20240417_demo_BTY_T2_4.MP4",
+            "readable_id": "BTY_T2_2024_pbl",
+        }
+        with self.assertRaises(ValueError) as caught:
+            step0_naming.identity_for(row=row, tcrmp=True)
+        text = str(caught.exception)
+        self.assertEqual(
+            text,
+            "BTY_T2_2024_pbl was not extracted because its recording is still in 4 parts "
+            "(TCRMP20240417_demo_BTY_T2_1.MP4 to TCRMP20240417_demo_BTY_T2_4.MP4), and the driver's "
+            "intake joins the parts into one recording before frames are extracted.")
+        self.assertEqual(text.count(". "), 0)
+        for jargon in ("original_videos", "step0", "multi-part", "atlasprep", ";"):
+            self.assertNotIn(jargon, text)
+
+    def test_multi_part_refusal_ignores_empty_parts(self):
+        row = {"original_videos": "A_1.MP4;;A_2.MP4; ", "readable_id": "MRS_T1_2023ann"}
+        with self.assertRaises(ValueError) as caught:
+            step0_naming.identity_for(row=row, tcrmp=True)
+        self.assertIn("still in 2 parts (A_1.MP4 to A_2.MP4)", str(caught.exception))
+
     def test_tcrmp_requires_row(self):
         with self.assertRaises(ValueError):
             step0_naming.identity_for(row=None, tcrmp=True)

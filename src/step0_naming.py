@@ -118,6 +118,29 @@ def lone_part_note(original_videos, readable_id):
             f"{part_number(original_videos)}, taken as the whole recording ({LONE_PART_RULING})")
 
 
+def multi_part_refusal(readable_id, original_videos):
+    """The one sentence step 0 gives for a time point whose recording is still in parts.
+
+    Parameters:
+        readable_id: the time point, such as BTY_T2_2024_pbl.
+        original_videos: its registry cell, the part names joined by ";".
+
+    Returns:
+        A sentence naming the time point, how many parts its recording is
+        still in (first to last), and that the driver's intake joins them.
+
+    Example:
+        multi_part_refusal("BTY_T2_2024_pbl", "A_1.MP4;A_2.MP4") gives
+        "BTY_T2_2024_pbl was not extracted because its recording is still in
+        2 parts (A_1.MP4 to A_2.MP4), and the driver's intake joins the parts
+        into one recording before frames are extracted."
+    """
+    parts = [name.strip() for name in str(original_videos).split(";") if name.strip()]
+    span = f" ({parts[0]} to {parts[-1]})" if parts else ""
+    return (f"{readable_id} was not extracted because its recording is still in {len(parts)} parts{span}, "
+            "and the driver's intake joins the parts into one recording before frames are extracted.")
+
+
 def identity_for(row=None, video_path=None, tcrmp=True):
     """Return (original_videos, readable_id) for one timepoint.
 
@@ -149,10 +172,7 @@ def identity_for(row=None, video_path=None, tcrmp=True):
         original_videos = row["original_videos"]
         readable_id = row["readable_id"]
         if ";" in original_videos:
-            raise ValueError(
-                f"{readable_id}: multi-part original_videos not supported at step0 "
-                f"({original_videos!r}); merge parts first (see atlasprep.md)."
-            )
+            raise ValueError(multi_part_refusal(readable_id, original_videos))
         return original_videos, readable_id
 
     if video_path is None:

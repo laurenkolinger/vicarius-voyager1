@@ -128,7 +128,7 @@ class WorkItemsKeepRefusedRows(RefusedRowTestCase):
         self.assertEqual(items, [])
         self.assertEqual(len(refused), 1, refused)
         self.assertEqual(refused[0][0], "MRS_T1_2024_pbl")
-        self.assertIn("multi-part", refused[0][1])
+        self.assertIn("its recording is still in 2 parts", refused[0][1])
 
     def test_good_rows_still_come_back_as_work(self):
         self._stub_registry([self._row("MRS_T1_2023ann", MERGED)])
@@ -182,7 +182,7 @@ class WorkItemsKeepRefusedRows(RefusedRowTestCase):
             items, refused = self.step0._tcrmp_work_items()
         self.assertEqual([i[0] for i in items], ["MRS_T3_2023ann", "MRS_T3_2025_pbl"])
         self.assertEqual([r[0] for r in refused], ["MRS_T3_2024_pbl"])
-        self.assertIn("multi-part", refused[0][1])
+        self.assertIn("its recording is still in 2 parts", refused[0][1])
         self.assertEqual(console.getvalue().count("NOTE:"), 1, console.getvalue())
 
     def test_rows_of_another_processing_folder_are_not_this_run_s_problem(self):
@@ -234,7 +234,7 @@ class TheRunCountsWhatItWasGiven(RefusedRowTestCase):
         self.assertNotIn("no videos to extract frames from", printed,
                          "the videos are on the disk; the row is unmerged, and saying otherwise "
                          "sends the reader to look in the wrong place")
-        self.assertIn("multi-part", printed)
+        self.assertIn("its recording is still in 2 parts", printed)
 
     def test_an_empty_folder_still_reports_nothing_to_do(self):
         code, printed = self._run_main([], per_timepoint=True)
