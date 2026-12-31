@@ -270,7 +270,7 @@ def before_build(mask: int, devices: list, card_lines: Callable[[], list], envir
         return _verdict(CANNOT_TELL, f"Step 1 cannot read this run's card grant because {exc}.")
     try:
         return _compare(tool, mask, devices, card_lines, environ, pid, claims_path, read_proc, tiers)
-    except Exception as exc:  # the check is doubt on any failure of its own or of the tool; the sentence says which
+    except Exception as exc:  # silent-ok: any failure is doubt, its sentence names the exception and step 1 logs it
         return _verdict(CANNOT_TELL, f"Step 1 could not compare the cards with this run's grant "
                                      f"({type(exc).__name__}: {_quote(str(exc))[1:-1]}).")
 
