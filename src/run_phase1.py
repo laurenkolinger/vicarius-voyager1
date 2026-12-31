@@ -2117,15 +2117,10 @@ def continuation_refusal(c, rows: list, skipped: list, hold_id: str) -> str:
     return ""
 
 
-def _refuse_continuation(args, c, sentence: str, started_at: str) -> None:
-    """Write a refused result for every time point the continuation asked for, in the run's own folder, say
-    the sentence, and exit with CONTINUATION_REFUSED_EXIT; the project folder is never written."""
-    run_dir = None
-    try:
-        run_dir = create_vicarius_run(resolve_purpose(args), "")
-        print(f"\n  VICARIUS run created: {run_dir.name}")
-    except Exception as exc:  # silent-ok: said; without a run folder the refusal is said on the console only
-        print(f"\n  Warning: Could not create VICARIUS run: {exc}")
+def _refuse_continuation(args, c, sentence: str, run_dir, started_at: str) -> None:
+    """Write a refused result for every time point the continuation asked for, in the run's own folder
+    `run_dir` (None: said on the console only), say the sentence, and exit with CONTINUATION_REFUSED_EXIT; the
+    project folder is never written."""
     context = _result_context(args, run_dir, started_at)
     for short_id in c.new_ids:
         _record_result(short_id, context, refusal=sentence)
@@ -2145,7 +2140,13 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
         print(f"  Checking the continuation of {continuing.psx} against its before record {continuing.manifest}...")
         sentence = continuation_refusal(continuing, rows, skipped, getattr(args, "hold_id", None))
         if sentence:
-            _refuse_continuation(args, continuing, sentence, time_point_result.now_ast())
+            refused_run_dir = None
+            try:
+                refused_run_dir = create_vicarius_run(resolve_purpose(args), "")
+                print(f"\n  VICARIUS run created: {refused_run_dir.name}")
+            except Exception as e:  # silent-ok: said; without a run folder the refusal is said on the console only
+                print(f"\n  Warning: Could not create VICARIUS run: {e}")
+            _refuse_continuation(args, continuing, sentence, refused_run_dir, time_point_result.now_ast())
         print(f"  The continuation may build: the project's chunks are {', '.join(continuing.expect)} as "
               "expected, and every file matches its before record.")
         _CONTINUATION_ENV[continuation.ENV_NAME] = continuation.to_env(continuing)
