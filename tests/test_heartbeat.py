@@ -10,6 +10,7 @@ No Metashape, no card. Run from github_repo:  python3 tests/test_heartbeat.py
 """
 import datetime
 import json
+import logging
 import os
 import shutil
 import sys
@@ -28,6 +29,8 @@ import heartbeat  # noqa: E402
 AST = datetime.timezone(datetime.timedelta(hours=-4))
 START = datetime.datetime(2026, 12, 28, 19, 54, 42, tzinfo=AST)
 ID = "BTY_T1_2023ann"
+# The one warning the hostile values test leaves: the marker it logs after them.
+NOTHING_ELSE = "the hostile values are over"
 
 
 class Clock:
@@ -165,12 +168,16 @@ class HeartbeatFileTests(_Beat):
 
     def test_hostile_values_never_raise(self):
         self.beat.phase("aligning")
-        with self.assertNoLogs(level="WARNING"):
+        # assertNoLogs is Python 3.10 and newer; Metashape's 3.9 runs this file too, so a marker line logged
+        # last must be the only warning.
+        with self.assertLogs(level="WARNING") as seen:
             for pct in (None, "abc", float("nan"), float("inf"), [], -5, 1e300):
                 with self.subTest(pct):
                     self.beat.progress("Aligning", pct)
             self.beat.cameras("many", None)
             self.beat.cameras(True, 5)
+            logging.getLogger().warning(NOTHING_ELSE)
+        self.assertEqual(seen.output, [f"WARNING:root:{NOTHING_ELSE}"])
         self.assertEqual(self.beat.state["percent"], 100)
         self.assertIsNone(self.beat.state["cameras"])
 
