@@ -9,8 +9,8 @@ Purpose: Prove that every file under src/ compiles, and that the tests of
          (Python 3.12), so this runs the real interpreter.
 Inputs:  the Metashape the launcher finds (run_phase1.detect_metashape:
          METASHAPE_PATH, the known install paths, then PATH), the Python in
-         its python/bin/python3.9, every file under src/, and the two test
-         files in STEP1_SIDE_TESTS.
+         its python/bin/python3.9, every file under src/, and the test files
+         in STEP1_SIDE_TESTS.
 Outputs: unittest results. Compiled files go to a throwaway folder that is
          removed at the end; Metashape itself never starts.
 
@@ -43,7 +43,9 @@ BUNDLED_PYTHON = Path("python", "bin", "python3.9")
 # The folders Metashape's own start script (metashape.sh) puts on LD_LIBRARY_PATH.
 BUNDLED_LIBRARY_FOLDERS = (Path("lib"), Path("python", "lib"))
 METASHAPE_PYTHON = "3.9"
-STEP1_SIDE_TESTS = ("tests/test_continuation_check.py", "tests/test_gap_fill_time_limit.py")
+# The tests of the files step 1 imports that run without Metashape (each stands in for it).
+STEP1_SIDE_TESTS = ("tests/test_continuation_check.py", "tests/test_gap_fill_time_limit.py",
+                    "tests/test_heartbeat.py")
 RUN_TIMEOUT_S = 900
 OUTPUT_TAIL_CHARS = 3000
 VERDICT_FAIL, VERDICT_SKIP = "fail", "skip"
