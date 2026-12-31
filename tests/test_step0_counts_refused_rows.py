@@ -443,6 +443,103 @@ class AMissingRecordingIsRefusedWithWhatToDo(RefusedRowTestCase):
                                  "does not exist, so put the recording in that folder or correct the time point's "
                                  "video folder, and run this time point again."])
 
+    def _linked_disk(self):
+        """L1: a mount folder /etc/fstab names that is itself a link; the kernel lists the mount at the link's target."""
+        target = os.path.join(self.project_dir, "disks", "tear_target")
+        os.makedirs(target)
+        mount = os.path.join(self.project_dir, "tear")
+        os.symlink(target, mount)
+        return mount, target
+
+    def test_a_mount_folder_that_is_a_link_reads_as_mounted_when_its_target_is(self):
+        """L1, probe C1: the disk is connected and the folder is missing, so the folder is named, never the disk."""
+        mount, target = self._linked_disk()
+        self._mounts(fstab=[mount], mounted=[target])
+        folder = os.path.join(mount, "3d", "MRS_T1_2023ann")
+        success, notes = self._refuse(os.path.join(folder, MERGED))
+        self.assertFalse(success)
+        self.assertEqual(notes, [f"step 0 could not start: [recording_folder_missing] MRS_T1_2023ann was not "
+                                 f"extracted because the folder {folder}, which should hold its recording {MERGED}, "
+                                 "does not exist, so put the recording in that folder or correct the time point's "
+                                 "video folder, and run this time point again."])
+
+    def test_a_recording_on_a_linked_mount_that_ffprobe_cannot_read_keeps_ffprobe_s_error(self):
+        """L1, probe C2: the recording is there and readable, so ffprobe's own error goes out, never 'not connected'."""
+        mount, target = self._linked_disk()
+        self._mounts(fstab=[mount], mounted=[target])
+        folder = os.path.join(mount, "3d", "MRS_T1_2023ann")
+        os.makedirs(folder)
+        open(os.path.join(folder, MERGED), "wb").close()
+        success, notes = self._refuse(os.path.join(folder, MERGED))
+        self.assertFalse(success)
+        self.assertEqual(notes, ["step 0 failed: ffprobe exited 1"])
+
+    def test_a_linked_mount_folder_whose_disk_is_not_connected_is_named_as_fstab_writes_it(self):
+        mount, _target = self._linked_disk()
+        self._mounts(fstab=[mount], mounted=[])
+        success, notes = self._refuse(os.path.join(mount, "3d", "MRS_T1_2023ann", MERGED))
+        self.assertIn(f"the disk that holds its recording {MERGED}, {mount}, is not connected", notes[0])
+
+    def _link_to_other_disk(self, make_folder):
+        """L2: a mounted disk holds a link into another disk /etc/fstab names that is not mounted now."""
+        mounted, other = os.path.join(self.project_dir, "rip"), os.path.join(self.project_dir, "nas")
+        os.makedirs(mounted)
+        os.makedirs(other)
+        os.symlink(os.path.join(other, "videos"), os.path.join(mounted, "videos"))
+        self._mounts(fstab=[mounted, other], mounted=[mounted])
+        if make_folder:
+            os.makedirs(os.path.join(other, "videos", "MRS_T1_2023ann"))
+        return mounted, other
+
+    def test_a_path_that_reaches_an_unmounted_disk_through_a_link_names_that_disk(self):
+        """L2, probes C3 and C4: never 'put the recording in that folder' or 'copy that recording' (the old K1)."""
+        for make_folder in (False, True):
+            with self.subTest(folder_on_the_empty_mount_folder=make_folder):
+                self.tearDown_links()
+                mounted, other = self._link_to_other_disk(make_folder)
+                success, notes = self._refuse(os.path.join(mounted, "videos", "MRS_T1_2023ann", MERGED))
+                self.assertFalse(success)
+                self.assertIn("[recording_folder_unreachable]", notes[0])
+                self.assertIn(f"the disk that holds its recording {MERGED}, {other}, is not connected, so connect "
+                              f"that disk at {other}", notes[0])
+                for wrong in ("put the recording", "copy that recording"):
+                    self.assertNotIn(wrong, notes[0])
+
+    def tearDown_links(self):
+        """Clear what _link_to_other_disk made, so each subtest starts on an empty project folder."""
+        for name in ("rip", "nas"):
+            shutil.rmtree(os.path.join(self.project_dir, name), ignore_errors=True)
+
+    def test_ffprobe_s_own_error_is_in_the_log_whatever_the_refusal(self):
+        """When ffprobe ran, its own words are shown: in the log beside every refusal."""
+        never = os.path.join(self.project_dir, "no_such_folder", "MRS_T1_2023ann")
+        with self.assertLogs(level="INFO") as logs:
+            success, notes = self._refuse(os.path.join(never, MERGED))
+        self.assertIn("[recording_folder_missing]", notes[0])
+        said = [record.getMessage() for record in logs.records
+                if "ffprobe exited 1" in record.getMessage() and MERGED in record.getMessage()]
+        self.assertEqual(len(said), 1, [record.getMessage() for record in logs.records])
+
+    def test_ffprobe_s_own_text_reaches_the_note_when_the_recording_is_there(self):
+        """A CalledProcessError's str() names only the command; ffprobe's text is in its stderr."""
+        import subprocess
+        row = self._row("MRS_T1_2023ann", MERGED)
+        self._stub_registry([row])
+        recording = os.path.join(self.project_dir, MERGED)
+        open(recording, "wb").close()
+        failure = subprocess.CalledProcessError(1, ["ffprobe", "-v", "error", recording], output=b"",
+                                                stderr=f"{recording}: moov atom not found\n".encode())
+        notes = []
+        with mock.patch.object(self.step0, "registry_note", side_effect=lambda rid, text: notes.append(text)), \
+                mock.patch.object(self.step0.registry_client, "stage", return_value=None), \
+                mock.patch.object(self.step0.videos, "probe", side_effect=failure):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                _, success = self.step0.process_timepoint("MRS_T1_2023ann", [recording], row=row)
+        self.assertFalse(success)
+        self.assertEqual(len(notes), 1, notes)
+        self.assertTrue(notes[0].startswith("step 0 failed: "), notes[0])
+        self.assertIn("moov atom not found", notes[0])
+
     def test_a_probe_that_fails_on_a_recording_that_is_there_keeps_its_own_error(self):
         row = self._row("MRS_T1_2023ann", MERGED)
         self._stub_registry([row])
