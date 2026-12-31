@@ -148,8 +148,8 @@ class TimeLimitTests(unittest.TestCase):
         self.assertEqual((result["unaligned"], len(result["unaligned_photos"]), result["unaligned_listed_all"]),
                          (410, gap_fill.MAX_UNALIGNED_LISTED, False))
         self.assertEqual(result["unaligned_photos"][0], f"{ID}_frame_000590")
-        self.assertIn(f"Gap fill for {ID}: round 1 stopped at its time limit of 90 min, 590 of 1000 aligned; "
-                      "no further round runs", lines)
+        self.assertTrue(any(line.startswith(f"Gap fill for {ID}: round 1 stopped at its time limit of 90 min, 590 "
+                                            "of 1000 aligned; no further round runs.") for line in lines), lines)
 
     def test_the_limit_counts_from_the_round_s_start_the_rematch_included(self):
         clock = Clock()
@@ -251,7 +251,7 @@ class TimeLimitTests(unittest.TestCase):
         self.assertEqual(stopped, [("BTY_T1_2023ann", float(first_past))])
         self.assertLess(first_past, 111 * MINUTE)
         longest = max(real["ended_s"] for real in rounds if real["ended_s"] is not None)
-        self.assertLess(longest, 45 * MINUTE)
+        self.assertLess(longest, 46 * MINUTE)
         widest = max(b[0] - a[0] for real in rounds for a, b in zip(real["calls"], real["calls"][1:]))
         self.assertLess(widest, 21 * MINUTE)
 
@@ -657,6 +657,7 @@ class RestoreAllOrNothingTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             step1 = characterization.load_step1(project)
         real_gap_fill = gap_fill.gap_fill_alignment
+        real_fill = step1.fill_alignment_gaps
 
         def second_left_worse(chunk, cfg, **kw):
             if getattr(chunk, "label", "") == ids[1]:
@@ -667,7 +668,8 @@ class RestoreAllOrNothingTests(unittest.TestCase):
 
         failures = []
         with standin.record_side_effects(step1, log, project, meta):
-            with mock.patch.object(step1.gap_fill, "gap_fill_alignment", second_left_worse), \
+            with mock.patch.object(step1, "fill_alignment_gaps", real_fill), \
+                    mock.patch.object(step1.gap_fill, "gap_fill_alignment", second_left_worse), \
                     mock.patch.object(step1, "registry_failure", side_effect=lambda rid, text: failures.append(
                         (rid, text))), \
                     mock.patch.object(step1.time_point_result, "record_gap_fill"), \

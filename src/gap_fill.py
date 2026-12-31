@@ -65,8 +65,14 @@ SECONDS_PER_MINUTE = 60
 # How a round ended: it finished and gained, it was stopped at its time limit,
 # or it finished and gained nothing.
 ENDED_DONE, ENDED_TIME_LIMIT, ENDED_NO_PROGRESS = "done", "time_limit", "no_progress"
+# How a stopped alignCameras call came back: with the stop's own exception, with an error of
+# Metashape's own, or as a normal return (Metashape passed over the stop).
+ENDING_HANDED_BACK, ENDING_OWN_ERROR, ENDING_RETURNED = "handed_back", "own_error", "returned"
 # The photos left unaligned are named in the result up to this many; the count is always given.
 MAX_UNALIGNED_LISTED = 100
+# A put-back that fails names this many photos that could not be put back; the count is always given.
+MAX_NOT_RESTORED_NAMED = 5
+MAX_STOP_ERROR_CHARS = 300
 # Metashape keeps the settings a chunk was matched with as metadata strings
 # under "MatchPhotos/<argument>": on the tie point cloud in Metashape 2.x
 # (chunk.tie_points.meta), on the chunk in some older projects (chunk.meta).
@@ -99,6 +105,21 @@ class RegionRestoreError(Exception):
 
 class RoundTimeLimit(Exception):
     """Raised from a gap fill round's alignCameras progress callback once the round has run past its time limit."""
+
+
+class AlignmentRestoreError(Exception):
+    """The alignment of before a stopped round could not be put back whole, so the time point stops unbuilt.
+
+    Carries `result`, gap_fill_alignment's counts up to the stop, like
+    RegionRestoreError. Step 1 fails the time point and never saves the
+    chunk: building on, or saving, a chunk worse than before the round is
+    what this guards against.
+    """
+
+    def __init__(self, message: str, result: dict):
+        """Hold the sentence naming what could not be put back, and the gap fill's result."""
+        super().__init__(message)
+        self.result = result
 
 
 def _monotonic() -> float:
@@ -139,6 +160,51 @@ def round_time_limit_minutes(cfg) -> int:
     return value
 
 
+def _max_rounds(block: Mapping) -> int:
+    """processing.gap_fill.max_rounds of the block; TypeError or ValueError when it does not read."""
+    rounds = block.get(MAX_ROUNDS_KEY, DEFAULT_MAX_ROUNDS)
+    if isinstance(rounds, bool) or not isinstance(rounds, int):
+        raise TypeError(f"processing.gap_fill.max_rounds must be a whole number, got {rounds!r}")
+    if not 1 <= rounds <= MAX_ROUNDS_LIMIT:
+        raise ValueError(f"processing.gap_fill.max_rounds must be 1 to {MAX_ROUNDS_LIMIT}, got {rounds}")
+    return rounds
+
+
+def _rematch_setting(block: Mapping) -> bool:
+    """processing.gap_fill.rematch of the block; TypeError when it is not true or false."""
+    rematch = block.get(REMATCH_KEY, DEFAULT_REMATCH)
+    if not isinstance(rematch, bool):
+        raise TypeError(f"processing.gap_fill.rematch must be true or false, got {rematch!r}")
+    return rematch
+
+
+def _limit_setting(block: Mapping) -> int:
+    """processing.gap_fill.round_time_limit_minutes of the block; ValueError when it does not read."""
+    return round_time_limit_minutes({"processing": {GAP_FILL_KEY: block}})
+
+
+# Each setting, its default, and the function that reads it from the block on its own.
+SETTINGS = ((MAX_ROUNDS_KEY, DEFAULT_MAX_ROUNDS, _max_rounds), (REMATCH_KEY, DEFAULT_REMATCH, _rematch_setting),
+            (ROUND_TIME_LIMIT_KEY, DEFAULT_ROUND_TIME_LIMIT_MINUTES, _limit_setting))
+
+
+def read_each_setting(cfg) -> tuple:
+    """Each gap fill setting read on its own: ({setting: value} for those that read, {setting: why not} for the rest).
+
+    Raises:
+        TypeError: when cfg, processing or gap_fill is not a mapping (no
+            setting can be read then).
+    """
+    block = _gap_fill_block(cfg)
+    values, errors = {}, {}
+    for key, _default, read in SETTINGS:
+        try:
+            values[key] = read(block)
+        except (TypeError, ValueError) as exc:
+            errors[key] = str(exc)
+    return values, errors
+
+
 def gap_fill_settings(cfg) -> dict:
     """The gap fill settings of an analysis parameter mapping, validated.
 
@@ -157,15 +223,8 @@ def gap_fill_settings(cfg) -> dict:
             the time limit does not read (round_time_limit_minutes).
     """
     block = _gap_fill_block(cfg)
-    rounds = block.get(MAX_ROUNDS_KEY, DEFAULT_MAX_ROUNDS)
-    if isinstance(rounds, bool) or not isinstance(rounds, int):
-        raise TypeError(f"processing.gap_fill.max_rounds must be a whole number, got {rounds!r}")
-    if not 1 <= rounds <= MAX_ROUNDS_LIMIT:
-        raise ValueError(f"processing.gap_fill.max_rounds must be 1 to {MAX_ROUNDS_LIMIT}, got {rounds}")
-    rematch = block.get(REMATCH_KEY, DEFAULT_REMATCH)
-    if not isinstance(rematch, bool):
-        raise TypeError(f"processing.gap_fill.rematch must be true or false, got {rematch!r}")
-    return {"max_rounds": rounds, "rematch": rematch, ROUND_TIME_LIMIT_KEY: round_time_limit_minutes(cfg)}
+    return {"max_rounds": _max_rounds(block), "rematch": _rematch_setting(block),
+            ROUND_TIME_LIMIT_KEY: round_time_limit_minutes(cfg)}
 
 
 def _match_defaults(cfg: Mapping) -> Mapping:
@@ -259,6 +318,7 @@ class _RoundWatch:
         self.limit_s, self.clock, self.started = limit_s, clock, started
         self.tripped = False
         self.before = []
+        self.ending = ""
 
     def elapsed(self) -> float:
         """Seconds since the round began."""
@@ -285,22 +345,52 @@ def _transforms(chunk) -> list:
     return [getattr(camera, "transform", None) for camera in chunk.cameras]
 
 
-def _keep_or_put_back(chunk, before: list, say, label: str) -> bool:
+def _keep_or_put_back(chunk, before: list, say, label: str) -> tuple:
     """After a stopped round: keep what it aligned when that is at least as good, else put back `before`.
 
     At least as good: every camera aligned before the round still carries a
-    transform, and no fewer cameras are aligned. Returns True when the
-    transforms of before the round were put back.
+    transform, and no fewer cameras are aligned. A put-back sets every
+    camera it can, even past one that refuses, and is then read back: a
+    camera that refused the write, or that was aligned before the round and
+    carries no transform now, is not put back.
+
+    Returns:
+        (put back, [names of the cameras aligned before the round that could
+        not be put back]); the list is empty when nothing was put back or the
+        put-back is whole.
     """
     now = [getattr(camera, "transform", None) for camera in chunk.cameras]
     kept_every = len(now) == len(before) and all(n is not None for n, b in zip(now, before) if b is not None)
     if kept_every and sum(n is not None for n in now) >= sum(b is not None for b in before):
-        return False
-    for camera, transform in zip(chunk.cameras, before):
-        camera.transform = transform
-    say(f"Gap fill for {label}: the stopped round left the alignment worse, so the alignment of before the round "
-        "was put back")
-    return True
+        return False, []
+    refused = set()
+    for index, (camera, transform) in enumerate(zip(chunk.cameras, before)):
+        try:
+            camera.transform = transform
+        except Exception as exc:  # silent-ok: every camera is tried, and each one that refused is named below
+            refused.add(index)
+            say(f"Gap fill for {label}: the transform of {_camera_name(camera, index)} could not be put back "
+                f"({type(exc).__name__}: {exc})")
+    missing = [_camera_name(camera, index) for index, (camera, transform) in enumerate(zip(chunk.cameras, before))
+               if index in refused or (transform is not None and getattr(camera, "transform", None) is None)]
+    if len(chunk.cameras) != len(before):
+        missing.append(f"the chunk now holds {len(chunk.cameras)} photos where it held {len(before)}")
+    if not missing:
+        say(f"Gap fill for {label}: the stopped round left the alignment worse, so the alignment of before the "
+            "round was put back")
+    return True, missing
+
+
+def _not_restored_sentence(label: str, missing: list, region_error) -> str:
+    """The one sentence that stops a time point whose alignment of before a stopped round was not put back whole."""
+    named = ", ".join(missing[:MAX_NOT_RESTORED_NAMED]) + (
+        f" and {len(missing) - MAX_NOT_RESTORED_NAMED} more" if len(missing) > MAX_NOT_RESTORED_NAMED else "")
+    photos = "1 photo" if len(missing) == 1 else f"{len(missing)} photos"
+    region = (f", and its region could not be put back either ({type(region_error).__name__}: {region_error})"
+              if region_error is not None else ", and its region was put back")
+    return (f"Gap fill for {label}: the round stopped at its time limit left the alignment worse, and {photos} "
+            f"aligned before the round could not be put back ({named}){region}, so nothing is built on this chunk "
+            "and it is not saved")
 
 
 def _camera_name(camera, index: int) -> str:
@@ -409,7 +499,7 @@ def gap_fill_alignment(chunk, cfg, log=None, progress=None, on_round=None, clock
     total = len(chunk.cameras)
     before = aligned_count(chunk)
     result = {"total": total, "aligned_before": before, "rounds": [], "aligned_after": before, "gained": 0,
-              "limit_minutes": settings[ROUND_TIME_LIMIT_KEY], "ended_by": ENDED_DONE}
+              "limit_minutes": settings[ROUND_TIME_LIMIT_KEY], "ended_by": ENDED_DONE, "stop_error": ""}
     unaligned = unaligned_cameras(chunk)
     if not unaligned:
         say(f"Gap fill for {label}: every enabled camera is aligned ({before} of {total}); nothing to do")
@@ -429,9 +519,12 @@ def gap_fill_alignment(chunk, cfg, log=None, progress=None, on_round=None, clock
         restored = False
         if settings["rematch"] and number == 1:
             _rematch(chunk, cfg, progress, say, label, result)
-        stopped = _align_round(chunk, unaligned, progress, label, number, watch)
+        stopped, stop_error = _align_round(chunk, unaligned, progress, label, number, watch)
+        result["stop_error"] = stop_error
         if stopped:
-            restored = _keep_or_put_back(chunk, watch.before, say, label)
+            restored, missing = _keep_or_put_back(chunk, watch.before, say, label)
+            if missing:
+                _stop_unbuilt(chunk, region_values, say, label, result, (number, current), watch, missing)
         after = aligned_count(chunk)
         ended_by = ENDED_TIME_LIMIT if stopped else (ENDED_DONE if after > current else ENDED_NO_PROGRESS)
         result["rounds"].append({"round": number, "seconds": round(watch.elapsed(), 1), "aligned_before": current,
@@ -439,7 +532,8 @@ def gap_fill_alignment(chunk, cfg, log=None, progress=None, on_round=None, clock
         result["ended_by"] = ended_by
         if stopped:
             say(f"Gap fill for {label}: round {number} stopped at its time limit of "
-                f"{settings[ROUND_TIME_LIMIT_KEY]} min, {after} of {total} aligned; no further round runs")
+                f"{settings[ROUND_TIME_LIMIT_KEY]} min, {after} of {total} aligned; no further round runs. "
+                f"{_stop_ending(stop_error, watch)}")
         else:
             say(f"Gap fill for {label}: round {number} aligned {after - current} more, {after} of {total} aligned")
         added, current = after - current, after
@@ -464,14 +558,20 @@ def _rematch(chunk, cfg, progress, say, label: str, result: dict) -> None:
                       **_progress_for(progress, f"Matching unaligned photos again for {label}"))
 
 
-def _align_round(chunk, unaligned: list, progress, label: str, number: int, watch: _RoundWatch) -> bool:
-    """One round's alignCameras over the unaligned cameras; True when its time limit stopped it.
+def _align_round(chunk, unaligned: list, progress, label: str, number: int, watch: _RoundWatch) -> tuple:
+    """One round's alignCameras over the unaligned cameras.
 
     The transforms of before the round are kept on the watch (watch.before)
     for _keep_or_put_back. With no limit the call is the one made before
     the limit existed. With a limit, any exception out of alignCameras after
     the callback has raised is the stop (Metashape may hand back its own
-    error for a cancelled call), and so is a normal return after it.
+    error for a cancelled call), and so is a normal return after it; an
+    exception that is not the stop's own RoundTimeLimit is kept as text.
+
+    Returns:
+        (stopped, stop error): True when the time limit stopped the round,
+        and "<class>: <text>" of what Metashape raised after the stop when
+        that was its own error, else "".
     """
     for camera in unaligned:
         camera.transform = None
@@ -479,11 +579,54 @@ def _align_round(chunk, unaligned: list, progress, label: str, number: int, watc
     call_label = f"Gap fill round {number} for {label}"
     if watch.limit_s <= 0:
         chunk.alignCameras(cameras=unaligned, reset_alignment=False, **_progress_for(progress, call_label))
-        return False
+        return False, ""
     inner = progress(call_label) if progress is not None else None
     try:
         chunk.alignCameras(cameras=unaligned, reset_alignment=False, progress=watch.callback(inner))
-    except Exception:  # silent-ok: after the callback raised this is the stop, which the caller logs
+    except RoundTimeLimit:
+        watch.ending = ENDING_HANDED_BACK
+        return True, ""
+    except Exception as exc:  # silent-ok: after the callback raised this is the stop, kept as text and logged
         if not watch.tripped:
             raise
-    return watch.tripped
+        watch.ending = ENDING_OWN_ERROR
+        return True, " ".join(f"{type(exc).__name__}: {exc}".split())[:MAX_STOP_ERROR_CHARS]
+    watch.ending = ENDING_RETURNED if watch.tripped else ""
+    return watch.tripped, ""
+
+
+def _stop_ending(stop_error: str, watch: _RoundWatch) -> str:
+    """How alignCameras ended after the stop, as one sentence for the stop line."""
+    if watch.ending == ENDING_OWN_ERROR:
+        return f"Metashape raised its own error after the stop: {stop_error}."
+    if watch.ending == ENDING_RETURNED:
+        return ("alignCameras returned normally after the stop, so Metashape may have passed over it and run the "
+                "round to its end.")
+    return "Metashape handed back the stop itself."
+
+
+def _stop_unbuilt(chunk, region_values: tuple, say, label: str, result: dict, round_in: tuple, watch: _RoundWatch,
+                  missing: list) -> None:
+    """Put the region back whatever happens, then stop the time point: the alignment was not put back whole.
+
+    round_in is (round number, cameras aligned going into the round).
+
+    Raises:
+        AlignmentRestoreError: always, naming the photos not put back and
+            whether the region was; carries the counts up to the stop.
+    """
+    region_error = None
+    try:
+        _restore_region(chunk, region_values, say, label, result)
+    except RegionRestoreError as exc:  # silent-ok: _restore_region said it, and the sentence below names it again
+        region_error = exc.__cause__ if exc.__cause__ is not None else exc
+    after = aligned_count(chunk)
+    number, aligned_in = round_in
+    result["rounds"].append({"round": number, "seconds": round(watch.elapsed(), 1),
+                             "aligned_before": aligned_in, "aligned_after": after,
+                             "ended_by": ENDED_TIME_LIMIT, "restored": False})
+    result.update({"ended_by": ENDED_TIME_LIMIT, "aligned_after": after, "gained": after - result["aligned_before"]})
+    result.update(_unaligned_summary(chunk))
+    message = _not_restored_sentence(label, missing, region_error)
+    say(message)
+    raise AlignmentRestoreError(message, result)

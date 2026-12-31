@@ -92,6 +92,7 @@ RESULT_SUFFIX = ".json"
 # Step 1's record of a time point's gap fill, beside its result: <short id>.gap_fill.json.
 GAP_FILL_SUFFIX = ".gap_fill.json"
 GAP_FILL_SCHEMA = "voyager1_gap_fill"
+GAP_FILL_SCHEMA_VERSION = 1
 GAP_FILL_ENDINGS = (gap_fill.ENDED_DONE, gap_fill.ENDED_TIME_LIMIT, gap_fill.ENDED_NO_PROGRESS)
 # Bounds a gap fill record's numbers must keep: photos in a chunk, seconds in a round.
 MAX_GAP_FILL_COUNT = 10 ** 7
@@ -485,7 +486,8 @@ def gap_fill_record(summary) -> Optional[dict]:
 
 
 def _gap_fill_of_run(processing_folder, short_id: str, run_id: str) -> Optional[dict]:
-    """Step 1's gap fill record of this time point in this run, or None (no file, another run, or a file that does not read)."""
+    """Step 1's gap fill record of this time point in this run, or None (no file, another run or schema version, or a
+    file that does not read)."""
     if not processing_folder:
         return None
     try:
@@ -493,7 +495,9 @@ def _gap_fill_of_run(processing_folder, short_id: str, run_id: str) -> Optional[
         if not path.is_file() or path.stat().st_size > MAX_RESULT_BYTES:
             return None
         doc = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(doc, Mapping) or doc.get("schema") != GAP_FILL_SCHEMA or doc.get("run_id") != run_id:
+        version = doc.get("schema_version") if isinstance(doc, Mapping) else None
+        if not isinstance(doc, Mapping) or doc.get("schema") != GAP_FILL_SCHEMA or doc.get("run_id") != run_id \
+                or isinstance(version, bool) or version != GAP_FILL_SCHEMA_VERSION:
             return None
         return gap_fill_record(doc.get("gap_fill"))
     except Exception:  # silent-ok: a record that does not read is no record, and the result says null
@@ -522,7 +526,8 @@ def record_gap_fill(processing_folder, short_id: str, summary, environ: Optional
         if not folder.is_absolute() or not folder.is_dir():
             raise ResultError(_sentence(f"The folder {str(folder)[:200]} is not a folder on this machine"))
         path = gap_fill_path(folder, short_id)
-        doc = {"schema": GAP_FILL_SCHEMA, "short_id": short_id, "run_id": context["run"]["id"],
+        doc = {"schema": GAP_FILL_SCHEMA, "schema_version": GAP_FILL_SCHEMA_VERSION, "short_id": short_id,
+               "run_id": context["run"]["id"],
                "written_at": now_ast(), "gap_fill": gap_fill_record(summary)}
         _write_json(path, doc)
         return path

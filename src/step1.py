@@ -629,6 +629,15 @@ def _progress_logger(label, min_interval_s=30):
 # --- gap fill after the alignment -------------------------------------------
 
 
+def _with_gap_fill_block(params, block):
+    """A copy of `params` whose processing.gap_fill is `block`, the rest of processing kept."""
+    base = params if isinstance(params, dict) else {}
+    processing = base.get("processing")
+    processing = dict(processing) if isinstance(processing, dict) else {}
+    processing[gap_fill.GAP_FILL_KEY] = block
+    return {**base, "processing": processing}
+
+
 def gap_fill_params(params):
     """The analysis parameters the gap fill reads, with its settings known to read.
 
@@ -637,28 +646,32 @@ def gap_fill_params(params):
 
     Returns:
         `params` itself when its processing.gap_fill block reads (a missing
-        block reads as the code defaults); otherwise a copy whose block is the
-        code defaults (gap_fill.DEFAULT_MAX_ROUNDS rounds, rematch
-        gap_fill.DEFAULT_REMATCH), after a warning naming what did not read.
-        The rest of processing, the match defaults included, is kept; the
-        fallback keeps the default round time limit
-        (gap_fill.DEFAULT_ROUND_TIME_LIMIT_MINUTES), and config.py has
-        already refused a limit that does not read.
+        block reads as the code defaults). Otherwise a copy in which each
+        setting that does not read takes its code default alone
+        (gap_fill.SETTINGS), after one warning naming each, and every setting
+        that reads keeps its value: a valid time limit of 0 or 30 stays 0 or
+        30. A block that is not a mapping takes every default. The rest of
+        processing, the match defaults included, is kept.
     """
     try:
         gap_fill.gap_fill_settings(params)
         return params
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError):  # silent-ok: each setting is read again on its own below, and the warning names it
+        pass
+    defaults = {key: default for key, default, _read in gap_fill.SETTINGS}
+    try:
+        values, errors = gap_fill.read_each_setting(params)
+    except TypeError as exc:
         logging.warning(f"processing.gap_fill in analysis_params.yaml does not read ({exc}); the gap fill uses "
                         f"its defaults of {gap_fill.DEFAULT_MAX_ROUNDS} rounds with the rematch "
-                        f"{'on' if gap_fill.DEFAULT_REMATCH else 'off'}")
-    base = params if isinstance(params, dict) else {}
-    processing = base.get("processing")
-    processing = dict(processing) if isinstance(processing, dict) else {}
-    processing[gap_fill.GAP_FILL_KEY] = {gap_fill.MAX_ROUNDS_KEY: gap_fill.DEFAULT_MAX_ROUNDS,
-                                         gap_fill.REMATCH_KEY: gap_fill.DEFAULT_REMATCH,
-                                         gap_fill.ROUND_TIME_LIMIT_KEY: gap_fill.DEFAULT_ROUND_TIME_LIMIT_MINUTES}
-    return {**base, "processing": processing}
+                        f"{'on' if gap_fill.DEFAULT_REMATCH else 'off'} and a round time limit of "
+                        f"{gap_fill.DEFAULT_ROUND_TIME_LIMIT_MINUTES} min")
+        return _with_gap_fill_block(params, defaults)
+    block = {key: values.get(key, defaults[key]) for key in defaults}
+    logging.warning("Some gap fill settings in analysis_params.yaml do not read, and each takes its default alone: "
+                    + ", ".join(f"{errors[key]} (default {defaults[key]!r})" for key in errors)
+                    + ". Every other gap fill setting keeps its value.")
+    return _with_gap_fill_block(params, block)
 
 
 def log_gap_fill_counts(transect_id, result, region_kept):
@@ -668,8 +681,13 @@ def log_gap_fill_counts(transect_id, result, region_kept):
                  f"gained, region {'kept' if region_kept else 'not kept'}")
 
 
+# process_transect's answer for a time point whose chunk a stopped gap fill round left worse:
+# failed like None, and its chunk is never saved (process_model takes it out of the project).
+CHUNK_LEFT_WORSE = object()
+
+
 def fill_alignment_gaps(transect_id, chunk):
-    """Run the gap fill on a freshly aligned chunk and log what it did; a failure never stops the run.
+    """Run the gap fill on a freshly aligned chunk and log what it did; only a partial put-back stops the time point.
 
     The registry row keeps the aligning stage meanwhile: the gap fill is
     part of the alignment.
@@ -685,10 +703,16 @@ def fill_alignment_gaps(transect_id, chunk):
         counts are recorded for the result file, see report_gap_fill), the
         counts carried by a region that could not
         be put back, or None when the gap fill raised anything else. Every
-        failure is a warning naming the transect and the error, and the
+        such failure is a warning naming the transect and the error, and the
         alignment stays as the gap fill left it. A region that was not put
         back costs nothing here: process_transect resets the region itself
         right after.
+
+    Raises:
+        gap_fill.AlignmentRestoreError: when a stopped round left the
+            alignment worse and it could not be put back whole; logged as an
+            error and recorded first. The time point fails, and
+            process_model never saves its chunk (CHUNK_LEFT_WORSE).
     """
     beat = _CURRENT_HEARTBEAT["beat"]
     chunk_label = str(getattr(chunk, "label", "") or "chunk")
@@ -702,6 +726,10 @@ def fill_alignment_gaps(transect_id, chunk):
     try:
         result = gap_fill.gap_fill_alignment(chunk, gap_fill_params(PARAMS), log=logging.info,
                                              progress=_progress_logger, on_round=on_round)
+    except gap_fill.AlignmentRestoreError as exc:
+        logging.error(f"Gap fill for model {transect_id}: {exc}")
+        report_gap_fill(transect_id, exc.result)
+        raise
     except gap_fill.RegionRestoreError as exc:
         cause = exc.__cause__ if exc.__cause__ is not None else exc
         logging.warning(f"Gap fill for model {transect_id} could not put the region back ({type(cause).__name__}: "
@@ -1890,9 +1918,11 @@ def process_transect(transect_id, chunk, doc, psx_path):
         psx_path (str): The path the document is saved to
 
     Returns:
-        dict: the run's facts (timings, scale, counts) on success, or None on
-        failure. The tracking row is written either way; "Step 1 complete"
-        stays False until the caller has verified the save on disk.
+        dict: the run's facts (timings, scale, counts) on success, None on
+        failure, or CHUNK_LEFT_WORSE when a stopped gap fill round left the
+        alignment worse and it could not be put back whole (the caller never
+        saves that chunk). The tracking row is written either way; "Step 1
+        complete" stays False until the caller has verified the save on disk.
     """
     try:
         start_time = datetime.datetime.now()
@@ -1980,7 +2010,33 @@ def process_transect(transect_id, chunk, doc, psx_path):
             "Notes": status_note(transect_id, error_msg),
         })
         registry_failure(transect_id, error_msg)
+        if isinstance(e, gap_fill.AlignmentRestoreError):
+            return CHUNK_LEFT_WORSE
         return None
+
+
+def _drop_chunk_left_worse(doc, chunk, transect_id):
+    """Take a chunk a stopped gap fill round left worse out of the open project, so no later save carries it.
+
+    The chunk was added in this run and never saved, so taking it out leaves
+    the project as its last save had it for this time point; the time point
+    is already marked failed. Reopening the project from its last save was
+    the other way, and it reloads every chunk of the document under the
+    references step 1 still holds, which no stand-in can prove.
+
+    Raises:
+        RuntimeError: when the chunk cannot be taken out; step 1 then stops
+            for this project without saving anything more.
+    """
+    try:
+        doc.remove([chunk])
+    except Exception as exc:
+        raise RuntimeError(f"The chunk of {transect_id}, left worse by a stopped gap fill round, could not be taken "
+                           f"out of the open project ({type(exc).__name__}: {exc}), so step 1 stops here without "
+                           "saving anything more") from exc
+    logging.error(f"The chunk of {transect_id} was left worse by a stopped gap fill round and was never saved: it is "
+                  "taken out of the open project, so no save carries it, and the project keeps its last saved state "
+                  "for this time point")
 
 
 def process_model(transect_ids, psx_path):
@@ -2106,6 +2162,9 @@ def process_model(transect_ids, psx_path):
 
         facts = process_transect(transect_id, chunk, doc, psx_path)
 
+        if facts is CHUNK_LEFT_WORSE:
+            _drop_chunk_left_worse(doc, chunk, transect_id)
+            continue
         if facts is not None:
             update_tracking(transect_id, {"PSX file": psx_path})
 
