@@ -1,20 +1,22 @@
 """
 Module:  src/heartbeat.py
-Purpose: A small state file per time point that tells a build that is working
-         from one that is slow and from one that has stalled, without parsing
-         Metashape's text. Step 1 updates it from its own events: the stage
-         word it gives the registry, the label of each Metashape call, the
-         percent Metashape reports for that call and the gap fill's rounds.
-         Each write also records the processor time the build process and its
-         children have used, read from /proc, so a call that reports no
-         progress for hours can be told apart: processor time still moving is
-         slow work, processor time standing still with no progress is a stall.
+Purpose: A small state file per time point that says whether its build is
+         running, slow or stalled, without parsing Metashape's text. Step 1
+         updates it from its own events: the stage word it gives the registry,
+         the label of each Metashape call, the progress Metashape reports for
+         that call and the gap fill's rounds. A timer also writes it once a
+         minute with no event, so a process that has gone quiet is seen. Each
+         write records the processor time the build process and its children
+         have used, read from /proc; that is said beside the verdict (busy or
+         idle) and never decides it, because a core can spin without work.
          Nothing here stops, pauses or ends a build: the heartbeat only measures.
 Inputs:  calls from src/step1.py and src/gap_fill.py while a build runs;
          VOYAGER1_ATTEMPT, the caller's count of tries for the time point.
 Outputs: <processing folder>/console/<short id>.heartbeat.json, replaced in
          one rename and never more than once a minute: a change inside the
-         minute waits and is written by the first event after it.
+         minute waits for the next event or the timer. The final state of a
+         time point (its checkpoint, or the end of the step 1 call) is
+         written at once.
 
 The file (schema voyager1_heartbeat, version 2):
 
@@ -35,9 +37,14 @@ The file (schema voyager1_heartbeat, version 2):
     repeats           how many times this process has begun the current
                       sub-step again (repeated work inside one try)
     percent           the whole percent Metashape last reported, or null
+    progress_value    the percent Metashape last reported, to two decimals,
+                      or null
     cameras           {"aligned", "total"} when known, else null
     last_change_at    when phase, sub-step, round, whole percent or camera
-                      count last moved (last meaningful progress)
+                      count last moved
+    last_progress_at  when any of those moved, or Metashape's progress value
+                      moved by at least MIN_PROGRESS_STEP (the last real
+                      progress event)
     last_checkpoint_at when this time point was saved and read back, or null;
                       for a time point that is its finished build
     cpu_s             processor seconds the build process and its children
@@ -47,11 +54,13 @@ The file (schema voyager1_heartbeat, version 2):
     cpu_advanced_at   the write at which cpu_s last grew (the first reading
                       counts), so processor time has stood still since then
 
-A reader judges it with assess(): finished when the time point was saved and
-verified, ended when the process is gone, working while progress moved
-within the stall limit, and past that limit slow when processor time still
-advanced, stalled when neither progress nor processor time moved, and
-no_progress when processor time cannot be read.
+A reader judges it with assess(), by progress only:
+    finished  the time point was saved and verified
+    ended     the process is gone and the time point was never saved and verified
+    running   a stage, call, round, whole percent or camera count moved within the stall limit
+    slow      none of those moved within the limit, but Metashape's progress value still did
+    stalled   nothing moved within the limit while the process lives; its processor time
+              is said beside the word (busy without progress, or idle), never instead of it
 
 Runs under Metashape's Python 3.9 and the system Python; standard library only.
 """
@@ -62,6 +71,7 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import time
 from typing import Callable, Iterable, Mapping, Optional
 
@@ -76,6 +86,15 @@ MIN_WRITE_INTERVAL_S = 60.0
 DEFAULT_STALLED_AFTER_S = 60 * 60
 # Processor time moved when it grew by at least this much between two readings a minute or more apart.
 MIN_CPU_ADVANCE_S = 1.0
+# Processor time that moved within this long reads as still advancing.
+CPU_FRESH_S = 2 * MIN_WRITE_INTERVAL_S
+# Metashape's progress value moved when it changed by at least this many percentage points.
+MIN_PROGRESS_STEP = 0.01
+PROGRESS_DECIMALS = 2
+# How often the timer offers a write; the write itself still waits for its minute.
+TICK_PERIOD_S = 15.0
+TICKER_JOIN_S = 2.0
+BUSY = "its processor time is still advancing (busy without progress)"
 ATTEMPT_ENV = "VOYAGER1_ATTEMPT"
 MAX_ATTEMPT = 1000
 MAX_HEARTBEAT_BYTES = 64 * 1024
@@ -107,15 +126,21 @@ def _aware(stamp) -> Optional[datetime.datetime]:
     return when if when.utcoffset() is not None else None
 
 
-def _whole_percent(pct) -> Optional[int]:
-    """pct as a whole percent from 0 to 100, or None for a value that is not a finite number."""
+def _percent_value(pct) -> Optional[float]:
+    """pct as a percent from 0 to 100 to two decimals, or None for a value that is not a finite number."""
     try:
         value = float(pct)
     except (TypeError, ValueError, OverflowError):
         return None
     if value != value or value in (float("inf"), float("-inf")):
         return None
-    return max(0, min(100, int(value)))
+    return round(max(0.0, min(100.0, value)), PROGRESS_DECIMALS)
+
+
+def _whole_percent(pct) -> Optional[int]:
+    """pct as a whole percent from 0 to 100, or None for a value that is not a finite number."""
+    value = _percent_value(pct)
+    return None if value is None else int(value)
 
 
 # --- processor time, from /proc ------------------------------------------------
@@ -268,6 +293,7 @@ class Heartbeat:
         self._last_write = None
         self._pending = False
         self._warned = False
+        self._lock = threading.RLock()
         self._starts = {}
         self._resumable = set()
         pid = os.getpid()
@@ -277,92 +303,133 @@ class Heartbeat:
         self.state = {"schema": SCHEMA, "schema_version": SCHEMA_VERSION, "short_id": short_id,
                       "pid": pid, "attempt": attempt, "attempt_source": source, "started_at": stamp,
                       "written_at": stamp, "phase": "", "phase_started_at": stamp, "sub_step": "",
-                      "round": None, "repeats": 0, "percent": None, "cameras": None,
-                      "last_change_at": stamp, "last_checkpoint_at": None,
+                      "round": None, "repeats": 0, "percent": None, "progress_value": None, "cameras": None,
+                      "last_change_at": stamp, "last_progress_at": stamp, "last_checkpoint_at": None,
                       "cpu_s": None, "cpu_advanced": None, "cpu_advanced_at": None}
 
     def _begin(self, label: str) -> None:
         """Record that the sub-step labelled label began, counting a label begun before as a repeat."""
         self._starts[label] = self._starts.get(label, 0) + 1
         self._resumable.add(label)
-        self.state.update(sub_step=str(label), percent=None, repeats=self._starts[label] - 1)
+        self.state.update(sub_step=str(label), percent=None, progress_value=None, repeats=self._starts[label] - 1)
 
     def _resume(self, label: str) -> None:
         """Return to a sub-step begun since the last round or phase (a call inside it reported in between)."""
-        self.state.update(sub_step=str(label), percent=None, repeats=self._starts.get(label, 1) - 1)
+        self.state.update(sub_step=str(label), percent=None, progress_value=None,
+                          repeats=self._starts.get(label, 1) - 1)
 
     def _changed(self) -> None:
-        """Mark the last meaningful progress as now."""
-        self.state["last_change_at"] = self._now().isoformat()
+        """Mark a stage, call, round, whole percent or camera count as moved now (also real progress)."""
+        stamp = self._now().isoformat()
+        self.state.update(last_change_at=stamp, last_progress_at=stamp)
 
-    def phase(self, name: str) -> None:
-        """A new stage began: record it."""
+    def _progressed(self) -> None:
+        """Mark Metashape's own progress value as moved now, below a whole percent."""
+        self.state["last_progress_at"] = self._now().isoformat()
+
+    def _guarded(self, change: Callable[[], None]) -> None:
+        """Apply one change to the state under the lock, then offer a write; never raises."""
         try:
-            if name != self.state["phase"]:
-                self.state.update(phase=str(name), phase_started_at=self._now().isoformat(), sub_step="",
-                                  round=None, percent=None)
-                self._resumable = set()
-                self._changed()
-            self._offer()
+            with self._lock:
+                change()
+                self._offer()
         except Exception as exc:  # a heartbeat must never stop the build it reports on
             self._warn(exc)
 
+    def phase(self, name: str) -> None:
+        """A new stage began: record it."""
+        def change():
+            """The stage moved: a new phase clears the call, the round and the percent."""
+            if name != self.state["phase"]:
+                self.state.update(phase=str(name), phase_started_at=self._now().isoformat(), sub_step="",
+                                  round=None, percent=None, progress_value=None)
+                self._resumable = set()
+                self._changed()
+        self._guarded(change)
+
     def sub_step(self, label: str, round_number: Optional[int] = None) -> None:
         """A Metashape call began under the current phase (round_number for a gap fill round)."""
-        try:
+        def change():
+            """A new call or round is a change; the same one again is not."""
             if label != self.state["sub_step"] or round_number != self.state["round"]:
                 self._resumable = set()
                 self._begin(label)
                 self.state["round"] = round_number
                 self._changed()
-            self._offer()
-        except Exception as exc:  # a heartbeat must never stop the build it reports on
-            self._warn(exc)
+        self._guarded(change)
 
     def progress(self, label: str, pct) -> None:
-        """Metashape reported pct for the call labelled label; a new label or a whole-percent move is a change."""
-        try:
+        """Metashape reported pct for the call labelled label.
+
+        A new label or a whole-percent move is a change; a move of the
+        progress value by at least MIN_PROGRESS_STEP below a whole percent is
+        progress; the same value again is neither.
+        """
+        def change():
+            """Record the label, the whole percent and the progress value."""
             if label != self.state["sub_step"]:
                 if label in self._resumable:
                     self._resume(label)
                 else:
                     self._begin(label)
                 self._changed()
-            whole = _whole_percent(pct)
-            if whole is not None and whole != self.state["percent"]:
+            value = _percent_value(pct)
+            if value is None:
+                return
+            whole, before = int(value), self.state["progress_value"]
+            self.state["progress_value"] = value
+            if whole != self.state["percent"]:
                 self.state["percent"] = whole
                 self._changed()
-            self._offer()
-        except Exception as exc:  # a heartbeat must never stop the build it reports on
-            self._warn(exc)
+            elif before is None or abs(value - before) >= MIN_PROGRESS_STEP:
+                self._progressed()
+        self._guarded(change)
 
     def cameras(self, aligned: int, total: int) -> None:
         """The count of aligned cameras out of the chunk's total; a new count is a change."""
-        try:
+        def change():
+            """Record a new count as a change; ignore values that are not whole numbers."""
             if not all(isinstance(n, int) and not isinstance(n, bool) for n in (aligned, total)):
                 return
             counts = {"aligned": aligned, "total": total}
             if counts != self.state["cameras"]:
                 self.state["cameras"] = counts
                 self._changed()
-            self._offer()
-        except Exception as exc:  # a heartbeat must never stop the build it reports on
-            self._warn(exc)
+        self._guarded(change)
 
     def checkpoint(self) -> None:
-        """The project was saved with this time point in it and read back: its build is finished."""
+        """The project was saved with this time point in it and read back: its build is finished.
+
+        The final state is written at once, inside the minute too, because
+        no later event may come to write it.
+        """
         try:
-            self.state["last_checkpoint_at"] = self._now().isoformat()
-            self._changed()
-            self._offer()
+            with self._lock:
+                self.state["last_checkpoint_at"] = self._now().isoformat()
+                self._changed()
+                self._write()
         except Exception as exc:  # a heartbeat must never stop the build it reports on
             self._warn(exc)
 
-    def flush(self) -> None:
-        """Write a change that waited, once the minute since the last write has passed."""
+    def flush(self, final: bool = False) -> None:
+        """Write a change that waited: once its minute has passed, or at once when final (the call has ended)."""
         try:
-            if self._pending and self._may_write():
-                self._write()
+            with self._lock:
+                if self._pending and (final or self._may_write()):
+                    self._write()
+        except Exception as exc:  # a heartbeat must never stop the build it reports on
+            self._warn(exc)
+
+    def tick(self) -> None:
+        """The timer's beat: rewrite the state with fresh processor time once the minute has passed.
+
+        No progress is recorded, so a process that has gone quiet shows as
+        a fresh file whose last progress grows old.
+        """
+        try:
+            with self._lock:
+                if self._may_write():
+                    self._write()
         except Exception as exc:  # a heartbeat must never stop the build it reports on
             self._warn(exc)
 
@@ -371,7 +438,7 @@ class Heartbeat:
         return self._last_write is None or self._clock() - self._last_write >= self._min_interval
 
     def _offer(self) -> None:
-        """Write now when the interval allows, otherwise keep the change for the next event."""
+        """Write now when the interval allows, otherwise keep the change for the next event or the timer."""
         if self._may_write():
             self._write()
         else:
@@ -424,11 +491,60 @@ class Heartbeat:
                         "the build goes on without it.")
 
 
-def flush_pending(beats: Iterable[Optional[Heartbeat]]) -> None:
-    """Let every heartbeat write a change that waited for its minute (None entries are passed over)."""
+def flush_pending(beats: Iterable[Optional[Heartbeat]], final: bool = False) -> None:
+    """Let every heartbeat write a change that waited (at once when final); None entries are passed over."""
     for beat in beats:
         if beat is not None:
-            beat.flush()
+            beat.flush(final=final)
+
+
+class Ticker:
+    """A background thread that offers each live heartbeat a write every period, so silence is seen.
+
+    The thread is a daemon: it never keeps a process alive, and it never
+    raises. Each beat still writes at most once a minute.
+    """
+
+    def __init__(self, beats: Callable[[], Iterable[Optional[Heartbeat]]], period_s: float = TICK_PERIOD_S):
+        """Prepare the thread; nothing runs until start().
+
+        Parameters:
+            beats: returns the heartbeats to tick (None entries are passed over).
+            period_s: seconds between two offers.
+        """
+        self._beats, self._period = beats, float(period_s)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="voyager1-heartbeat", daemon=True)
+
+    def start(self) -> None:
+        """Start the thread."""
+        self._thread.start()
+
+    def _run(self) -> None:
+        """Offer every beat a write each period until stopped."""
+        while not self._stop.wait(self._period):
+            try:
+                beats = list(self._beats())
+            except Exception as exc:  # the timer must outlive whatever lists the beats
+                logging.warning(f"The heartbeat timer could not list its beats ({type(exc).__name__}: {exc}).")
+                continue
+            for beat in beats:
+                if beat is not None:
+                    beat.tick()
+
+    def wait(self, seconds: float) -> None:
+        """Sleep for seconds, or less when the ticker is stopped meanwhile."""
+        self._stop.wait(seconds)
+
+    def stop(self) -> None:
+        """Stop the thread and wait for it a short while."""
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(TICKER_JOIN_S)
+
+    def alive(self) -> bool:
+        """True while the thread runs."""
+        return self._thread.is_alive()
 
 
 # --- the reader ------------------------------------------------------------------
@@ -453,88 +569,106 @@ def _minutes(seconds: float) -> str:
     return f"{seconds / 60:.0f} min"
 
 
-def _processor(state: Mapping, now: datetime.datetime, live: Optional[float], stalled_after_s: float) -> tuple:
-    """(advanced, since_cpu_s, since_text) about processor time: advanced is True, False or None (unknown)."""
+def _processor(state: Mapping, now: datetime.datetime, live: Optional[float]) -> tuple:
+    """(advancing, since_cpu_s, words) about processor time, said beside a verdict and never deciding it.
+
+    advancing is True, False or None (unknown); words is the clause the
+    stalled sentence ends with.
+    """
     beat_cpu = state.get("cpu_s")
     if live is None or not isinstance(beat_cpu, (int, float)) or isinstance(beat_cpu, bool):
-        return None, None, ""
+        return None, None, "its processor time could not be read"
+    written = _aware(state["written_at"])
     if live - float(beat_cpu) >= MIN_CPU_ADVANCE_S:
-        return True, None, f"since the last beat at {_ast_text(state['written_at'])}"
-    steady = _aware(state.get("cpu_advanced_at")) or _aware(state["written_at"])
+        if (now - written).total_seconds() <= CPU_FRESH_S:
+            return True, 0.0, BUSY
+        return True, 0.0, f"its processor time advanced after the last beat at {_ast_text(state['written_at'])}"
+    steady = _aware(state.get("cpu_advanced_at")) or written
     since_cpu = (now - steady).total_seconds()
-    if since_cpu <= stalled_after_s:
-        return True, since_cpu, f"until {_ast_text(steady.isoformat())}"
-    return False, since_cpu, f"since {_ast_text(steady.isoformat())}"
+    if since_cpu <= CPU_FRESH_S:
+        return True, since_cpu, BUSY
+    return False, since_cpu, (f"its processor time has not moved for {_minutes(since_cpu)} "
+                              f"(since {_ast_text(steady.isoformat())})")
 
 
 def assess(path: str, now: Optional[datetime.datetime] = None, stalled_after_s: float = DEFAULT_STALLED_AFTER_S,
            limit_s: Optional[float] = None, alive: Callable[[object], bool] = pid_alive,
            cpu: Callable[[int], Optional[float]] = process_cpu_seconds) -> dict:
-    """What a watcher concludes from a heartbeat file; never raises on its contents.
+    """What a watcher concludes from a heartbeat file, by progress only; never raises on its contents.
 
     Parameters:
         path: the heartbeat file.
         now: the time to judge at (an aware datetime); the clock when None.
-        stalled_after_s: progress older than this is slow or stalled.
+        stalled_after_s: the stall limit: progress older than this is slow or stalled.
         limit_s: the reader's time limit for one build, or None.
         alive: tells whether the file's process still runs (pid_alive, from /proc).
         cpu: reads the live processor seconds of the process (process_cpu_seconds).
 
     Returns:
-        {"verdict": finished, ended, working, slow, stalled, no_progress or
-         unreadable, "sentence", "state", "elapsed_s", "since_change_s",
-         "since_write_s", "since_cpu_s", "cpu_advanced", "since_checkpoint_s",
-         "over_limit"}. A build over the limit whose verdict is working or
-        slow was still advancing: a timeout, not a hang.
+        {"verdict": finished, ended, running, slow, stalled or unreadable,
+         "sentence", "state", "elapsed_s", "since_change_s",
+         "since_progress_s", "since_write_s", "since_cpu_s", "cpu_advanced",
+         "since_checkpoint_s", "over_limit"}. Processor time fills
+        cpu_advanced and the end of a stalled sentence (busy without
+        progress, or idle); it never makes a build running or slow.
     """
     now = now or _now_ast()
-    blank = {"state": None, "elapsed_s": None, "since_change_s": None, "since_write_s": None,
-             "since_cpu_s": None, "cpu_advanced": None, "since_checkpoint_s": None, "over_limit": None}
+    blank = {"state": None, "elapsed_s": None, "since_change_s": None, "since_progress_s": None,
+             "since_write_s": None, "since_cpu_s": None, "cpu_advanced": None, "since_checkpoint_s": None,
+             "over_limit": None}
     try:
         state = _read_state(path)
     except Exception as exc:  # silent-ok: the damage is returned as the unreadable verdict, with its cause
         return dict(blank, verdict="unreadable",
                     sentence=f"The heartbeat file {path} could not be read ({type(exc).__name__}: {str(exc)[:120]}).")
-    since_write = (now - _aware(state["written_at"])).total_seconds()
-    since_change = (now - _aware(state["last_change_at"])).total_seconds()
+    changed_at = _aware(state["last_change_at"])
+    progress_at = max(changed_at, _aware(state.get("last_progress_at")) or changed_at)
     started = _aware(state.get("started_at")) or _aware(state["written_at"])
     checkpoint = _aware(state.get("last_checkpoint_at"))
-    measured = dict(blank, state=state, since_write_s=since_write, since_change_s=since_change,
+    measured = dict(blank, state=state, since_write_s=(now - _aware(state["written_at"])).total_seconds(),
+                    since_change_s=(now - changed_at).total_seconds(),
+                    since_progress_s=(now - progress_at).total_seconds(),
                     elapsed_s=(now - started).total_seconds(),
                     since_checkpoint_s=(now - checkpoint).total_seconds() if checkpoint else None)
     measured["over_limit"] = None if limit_s is None else measured["elapsed_s"] > limit_s
+    return dict(measured, **_verdict(state, now, measured, stalled_after_s, alive, cpu))
+
+
+def _where(state: Mapping) -> str:
+    """The stage, call and whole percent a sentence names, such as "aligning, Gap fill round 1 for X at 4%"."""
     where = state.get("phase") or "no phase"
     if state.get("sub_step"):
         where += f", {state['sub_step']}"
     if state.get("percent") is not None:
         where += f" at {state['percent']}%"
-    who = state.get("short_id")
-    progress_text = f"no progress for {_minutes(since_change)} (since {_ast_text(state['last_change_at'])})"
-    if checkpoint:
-        return dict(measured, verdict="finished",
-                    sentence=f"{who} was saved and verified at {_ast_text(state['last_checkpoint_at'])}.")
+    return where
+
+
+def _verdict(state: Mapping, now: datetime.datetime, measured: Mapping, stalled_after_s: float,
+             alive: Callable[[object], bool], cpu: Callable[[int], Optional[float]]) -> dict:
+    """{"verdict", "sentence"} plus the processor time facts, from the measured times of a readable file."""
+    who, where = state.get("short_id"), _where(state)
+    if state.get("last_checkpoint_at"):
+        return {"verdict": "finished",
+                "sentence": f"{who} was saved and verified at {_ast_text(state['last_checkpoint_at'])}."}
     if not alive(state.get("pid")):
-        return dict(measured, verdict="ended", sentence=(f"The process building {who} has ended (last seen in "
-                                                         f"{where}); its last beat was at "
-                                                         f"{_ast_text(state['written_at'])}."))
+        return {"verdict": "ended", "sentence": (f"The process building {who} has ended (last seen in {where}); "
+                                                 f"its last beat was at {_ast_text(state['written_at'])}.")}
     try:
         live = cpu(state.get("pid"))
-    except Exception:  # silent-ok: an unreadable processor time is the no_progress verdict below
+    except Exception:  # silent-ok: an unreadable processor time is said as unknown in the sentence
         live = None
-    advanced, since_cpu, cpu_text = _processor(state, now, live, stalled_after_s)
-    measured.update(cpu_advanced=advanced, since_cpu_s=since_cpu)
-    if since_change <= stalled_after_s:
-        verdict = "working"
-        sentence = f"{who} is working ({where}); last progress at {_ast_text(state['last_change_at'])}."
-    elif advanced:
-        verdict = "slow"
-        sentence = f"{who} is slow: {progress_text}, but its processor time advanced {cpu_text} ({where})."
-    elif advanced is False:
-        verdict = "stalled"
-        sentence = (f"{who} has stalled: {progress_text} and no processor time for {_minutes(since_cpu)} "
-                    f"({cpu_text}) ({where}).")
-    else:
-        verdict = "no_progress"
-        sentence = (f"{who} has made {progress_text}, and its processor time could not be read, so slow work "
-                    f"cannot be told from a stall ({where}).")
-    return dict(measured, verdict=verdict, sentence=sentence)
+    advancing, since_cpu, cpu_words = _processor(state, now, live)
+    facts = {"cpu_advanced": advancing, "since_cpu_s": since_cpu}
+    progress_at = now - datetime.timedelta(seconds=measured["since_progress_s"])
+    if measured["since_change_s"] <= stalled_after_s:
+        return dict(facts, verdict="running",
+                    sentence=f"{who} is running ({where}); last progress at {_ast_text(state['last_change_at'])}.")
+    if measured["since_progress_s"] <= stalled_after_s:
+        return dict(facts, verdict="slow", sentence=(
+            f"{who} is slow: no stage, call or whole percent moved for {_minutes(measured['since_change_s'])} "
+            f"(since {_ast_text(state['last_change_at'])}), but Metashape's progress still moved, last at "
+            f"{_ast_text(progress_at.isoformat())} ({where})."))
+    return dict(facts, verdict="stalled", sentence=(
+        f"{who} has stalled: no progress for {_minutes(measured['since_progress_s'])} "
+        f"(since {_ast_text(progress_at.isoformat())}) ({where}); {cpu_words}."))

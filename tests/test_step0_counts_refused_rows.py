@@ -246,12 +246,13 @@ class TheRunCountsWhatItWasGiven(RefusedRowTestCase):
 
 
 class AMissingRecordingIsRefusedWithWhatToDo(RefusedRowTestCase):
-    def test_a_recording_that_is_not_in_its_folder_is_refused_before_any_probe(self):
+    def test_a_recording_that_is_not_in_its_folder_is_refused_with_what_to_do(self):
         row = self._row("MRS_T1_2023ann", MERGED)
         self._stub_registry([row])
         notes = []
         with mock.patch.object(self.step0, "registry_note", side_effect=lambda rid, text: notes.append(text)), \
-                mock.patch.object(self.step0.videos, "probe", side_effect=AssertionError("probed")):
+                mock.patch.object(self.step0.registry_client, "stage", return_value=None), \
+                mock.patch.object(self.step0.videos, "probe", side_effect=RuntimeError("ffprobe exited 1")):
             with contextlib.redirect_stdout(io.StringIO()):
                 readable_id, success = self.step0.process_timepoint("MRS_T1_2023ann",
                                                                     [os.path.join(self.project_dir, MERGED)], row=row)
@@ -260,6 +261,21 @@ class AMissingRecordingIsRefusedWithWhatToDo(RefusedRowTestCase):
         self.assertTrue(notes[0].startswith("step 0 could not start: [recording_missing] MRS_T1_2023ann was not "
                                             f"extracted because its recording {MERGED} is not in "), notes[0])
         self.assertTrue(notes[0].endswith("so copy that recording into the folder and run this time point again."))
+        self.assertIn((("MRS_T1_2023ann", {"stage": "failed"})), self.updates)
+
+    def test_a_probe_that_fails_on_a_recording_that_is_there_keeps_its_own_error(self):
+        row = self._row("MRS_T1_2023ann", MERGED)
+        self._stub_registry([row])
+        open(os.path.join(self.project_dir, MERGED), "wb").close()
+        notes = []
+        with mock.patch.object(self.step0, "registry_note", side_effect=lambda rid, text: notes.append(text)), \
+                mock.patch.object(self.step0.registry_client, "stage", return_value=None), \
+                mock.patch.object(self.step0.videos, "probe", side_effect=RuntimeError("ffprobe exited 1")):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                _, success = self.step0.process_timepoint("MRS_T1_2023ann",
+                                                          [os.path.join(self.project_dir, MERGED)], row=row)
+        self.assertFalse(success)
+        self.assertEqual(notes, ["step 0 failed: ffprobe exited 1"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

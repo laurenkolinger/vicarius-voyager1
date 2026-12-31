@@ -1557,21 +1557,73 @@ def _asked_by_name(args) -> bool:
 def _record_skipped_results(skipped: list, context: dict, args) -> None:
     """Write the result of every time point the caller asked for that the selection skipped.
 
-    The file goes to the run's own record folder, never to the skipped row's
-    processing folder, which may be an edit bench or another job's folder.
-    A row skipped because step 1 already finished it is judged on the
-    evidence (built when its chunk is in the saved project); every other
-    skip is a refusal at preparation with the selection's reason. A run that
-    named nothing (every pending row eligible) records no skip: it never
-    asked for those rows, and they are said on the console.
+    The record goes to the run's own record folder, never to the skipped
+    row's processing folder, which may be an edit bench or another job's
+    folder. A row skipped because step 1 already finished it is judged on
+    the evidence (built when its chunk is in the saved project), and a copy
+    of its record also goes to its processing folder's results/, where a
+    reader that follows the registry looks, when that folder is free
+    (_copy_built_skip). Every other skip is a refusal at preparation with
+    the selection's reason. A run that named nothing (every pending row
+    eligible) records no skip: it never asked for those rows, and they are
+    said on the console.
     """
     if not _asked_by_name(args):
         return
     for row, reason in skipped:
         if reason == ALREADY_BUILT:
-            _record_result(row["readable_id"], context, step1_exit=0)
+            recorded = _record_result(row["readable_id"], context, step1_exit=0)
+            if recorded is not None:
+                _copy_built_skip(row, recorded)
         else:
             _record_result(row["readable_id"], context, refusal=reason)
+
+
+def _copy_refusal(folder: str) -> str:
+    """Why a skipped time point's record may not be copied into folder, or "" when it may."""
+    if not folder or not os.path.isdir(folder):
+        return "it is not a folder on this machine"
+    try:
+        bench = edit_bench_check()(folder)
+    except RuntimeError as exc:
+        return f"the edit bench places could not be read ({_one_line(exc)})"
+    return f"it {bench}" if bench else ""
+
+
+def _copy_built_skip(row: dict, recorded: dict) -> None:
+    """Copy an already-built skip's record into its processing folder's results/, said in one line.
+
+    The copy is written only into a folder on this machine that is not an
+    edit bench and whose processing lock no process holds; the lock is
+    tried without waiting and without writing to it, and released at once.
+    The record in the run's own folder stands whatever happens here.
+    """
+    readable_id, folder = row["readable_id"], str(row.get("processing_location") or "")
+    reason = _copy_refusal(folder)
+    lock_fp = None
+    try:
+        if not reason:
+            lock_path = os.path.join(folder, ".processing.lock")
+            if os.path.exists(lock_path):
+                lock_fp = open(lock_path, "r")
+                try:
+                    fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    reason = "another process holds its lock"
+        if reason:
+            print(f"  RESULT {readable_id}: no copy in its processing folder ({reason}); the record is in "
+                  f"this run's folder")
+            return
+        path = time_point_result.write_result(folder, recorded)
+        print(f"  RESULT {readable_id}: copied to {path}")
+    except Exception as exc:
+        # Broad on purpose: the copy is for a reader's convenience, and the
+        # record in the run's folder already stands. Said, never fatal.
+        print(f"  RESULT {readable_id}: no copy in its processing folder ({type(exc).__name__}: {exc}); the "
+              "record is in this run's folder")
+    finally:
+        if lock_fp is not None:
+            lock_fp.close()
 
 
 def edit_bench_root() -> str:

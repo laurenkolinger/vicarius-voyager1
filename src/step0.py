@@ -68,8 +68,8 @@ import frame_record
 import manifest
 import registry_client
 import videos
-from step0_naming import (effective_frame_count, frame_output_pattern, identity_for, lone_part_note,
-                         names_a_single_part, refusal_reason)
+from step0_naming import (RecordingMissing, effective_frame_count, frame_output_pattern, identity_for,
+                         lone_part_note, missing_recording_refusal, names_a_single_part, refusal_reason)
 
 # Configure logging
 logging.basicConfig(
@@ -125,6 +125,22 @@ def registry_note(readable_id, text):
     if len(combined) > NOTE_MAX_CHARS:
         combined = combined[-NOTE_MAX_CHARS:]
     registry_client.update(readable_id, notes=combined)
+
+
+def _probe_recording(readable_id, path):
+    """videos.probe(path); when the probe fails because the recording is not there, RecordingMissing instead.
+
+    ffprobe always fails on a file that does not exist; its own message
+    names the path but not what to do, so that case gets the refusal
+    sentence (step0_naming.missing_recording_refusal). A probe that fails
+    on a file that is there raises its own error unchanged.
+    """
+    try:
+        return videos.probe(path)
+    except Exception as exc:
+        if not os.path.isfile(path):
+            raise RecordingMissing(missing_recording_refusal(readable_id, path)) from exc
+        raise
 
 
 def registry_failure(readable_id, message):
@@ -527,7 +543,7 @@ def process_timepoint(readable_id, video_paths, row=None, tcrmp=True):
         registry_client.update(readable_id, console_log=step_log_path("step0"))
 
         first_path = video_paths[0]
-        probe_info = videos.probe(first_path)
+        probe_info = _probe_recording(readable_id, first_path)
 
         width, height = probe_info.get("width"), probe_info.get("height")
         codec = probe_info.get("codec")
@@ -546,7 +562,7 @@ def process_timepoint(readable_id, video_paths, row=None, tcrmp=True):
         part_details = []
         total_duration = 0.0
         for path in video_paths:
-            info = probe_info if path == first_path else videos.probe(path)
+            info = probe_info if path == first_path else _probe_recording(readable_id, path)
             part_duration = info.get("duration_s") or 0.0
             total_duration += part_duration
             part_details.append({
@@ -698,7 +714,10 @@ def process_timepoint(readable_id, video_paths, row=None, tcrmp=True):
         # The registry already says stage="extracting" from the top of this
         # function. Left there, the atlas counts this row as a live run for
         # ever. Writing the failure closes it out; a no-op outside TCRMP mode.
-        registry_failure(readable_id, f"step 0 failed: {str(e)}")
+        if isinstance(e, RecordingMissing):
+            registry_failure(readable_id, f"step 0 could not start: {refusal_reason(e)}")
+        else:
+            registry_failure(readable_id, f"step 0 failed: {str(e)}")
         return readable_id, False
 
 

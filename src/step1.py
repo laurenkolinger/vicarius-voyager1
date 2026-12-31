@@ -471,10 +471,18 @@ def now_stamp():
 # progress callbacks report to that one.
 _HEARTBEATS = {}
 _CURRENT_HEARTBEAT = {"beat": None}
+# The timer that writes the current heartbeat once a minute while no event comes (heartbeat.Ticker).
+_TICKER = {"ticker": None}
+# The reason code of a built result whose end-of-call bookkeeping failed.
+FINALIZATION_FAILED = "finalization_failed"
 
 
 def _heartbeat_for(transect_id):
-    """The heartbeat of a time point, made on first use; None, with a warning, when it cannot be made."""
+    """The heartbeat of a time point, made on first use; None, with a warning, when it cannot be made.
+
+    A heartbeat handed out also starts the timer, when it is not running,
+    that writes the current one once a minute while no event comes.
+    """
     if transect_id not in _HEARTBEATS:
         try:
             path = heartbeat.heartbeat_path(DIRECTORIES["console"], transect_id)
@@ -483,7 +491,30 @@ def _heartbeat_for(transect_id):
             logging.warning(f"No heartbeat file for {transect_id} ({type(exc).__name__}: {exc}); "
                             "the build goes on without one.")
             _HEARTBEATS[transect_id] = None
+    if _HEARTBEATS[transect_id] is not None:
+        _start_ticker()
     return _HEARTBEATS[transect_id]
+
+
+def _start_ticker():
+    """Start the heartbeat timer once per call; a timer that cannot start is warned about and the build goes on."""
+    if _TICKER["ticker"] is not None:
+        return
+    try:
+        ticker = heartbeat.Ticker(lambda: [_CURRENT_HEARTBEAT["beat"]])
+        ticker.start()
+        _TICKER["ticker"] = ticker
+    except Exception as exc:  # the timer is a measurement; the build never waits on it
+        logging.warning(f"The heartbeat timer could not start ({type(exc).__name__}: {exc}); heartbeats are "
+                        "written on step 1's own events only.")
+
+
+def _close_heartbeats():
+    """At the end of a step 1 call: stop the timer and write every waiting change at once (the final states)."""
+    ticker, _TICKER["ticker"] = _TICKER["ticker"], None
+    if ticker is not None:
+        ticker.stop()
+    heartbeat.flush_pending(list(_HEARTBEATS.values()), final=True)
 
 
 def _flush_heartbeats():
@@ -499,6 +530,47 @@ def _set_stage(transect_id, stage):
     if beat is not None:
         beat.phase(stage)
     _flush_heartbeats()
+
+
+def _record_registry_word(transect_id, word, psx_path, reason="", reason_code=""):
+    """Give the time point's built result the registry word just written; never raises (see time_point_result)."""
+    time_point_result.record_registry_word(DIRECTORIES["base"], transect_id, word, psx_path, reason=reason,
+                                           reason_code=reason_code, say=logging.warning)
+
+
+def _finish_registry(results, final_psx_path):
+    """Write each finished time point's numbers to the registry, then its result's registry word.
+
+    The registry row goes first and the result second, so a process ended
+    between the two leaves a result that names the registry write as
+    pending, never one that says complete ahead of the registry.
+    """
+    finished = datetime.datetime.now()
+    for transect_id, facts in results.items():
+        facts["end_time"] = finished.strftime("%Y-%m-%d %H:%M:%S")
+        facts["seconds"] = round((finished - facts["started_at"]).total_seconds(), 1)
+        registry_success(transect_id, facts, final_psx_path)
+        _record_registry_word(transect_id, "complete", final_psx_path)
+
+
+def _fail_registry(results, exc):
+    """Record a failed end of the call against every time point it built: the registry first, then each result."""
+    for transect_id in results:
+        try:
+            registry_failure(
+                transect_id,
+                f"reconstruction completed and verified on disk, but step 1 "
+                f"finalization (psx rename or registry write-back) failed: {exc}",
+            )
+        except Exception as note_exc:
+            logging.error(
+                f"Could not record the finalization failure for {transect_id}: {note_exc}")
+            continue
+        _record_registry_word(
+            transect_id, "failed", None,
+            reason=(f"Its build is saved and verified on disk, but step 1 could not finish the psx rename or "
+                    f"the registry write-back: {exc}"),
+            reason_code=FINALIZATION_FAILED)
 
 
 def _record_proven_build(transect_id, psx_path):
@@ -2062,28 +2134,23 @@ def process_model(transect_ids, psx_path):
 
         # Wall time for the timepoint, measured here so the atlas sees the
         # save, the verification and the rename, not the reconstruction alone.
-        finished = datetime.datetime.now()
-        for transect_id, facts in results.items():
-            facts["end_time"] = finished.strftime("%Y-%m-%d %H:%M:%S")
-            facts["seconds"] = round((finished - facts["started_at"]).total_seconds(), 1)
-            registry_success(transect_id, facts, final_psx_path)
+        _finish_registry(results, final_psx_path)
 
     except Exception as exc:
         logging.error(
             f"Step 1 finalization failed for {os.path.basename(psx_path)}: {exc}")
         traceback.print_exc()
-        for transect_id in results:
-            try:
-                registry_failure(
-                    transect_id,
-                    f"reconstruction completed and verified on disk, but step 1 "
-                    f"finalization (psx rename or registry write-back) failed: {exc}",
-                )
-            except Exception as note_exc:
-                logging.error(
-                    f"Could not record the finalization failure for {transect_id}: {note_exc}")
+        _fail_registry(results, exc)
 
     return final_psx_path, results
+
+
+def _build(transect_ids, psx_path):
+    """process_model, then the heartbeats' final writes and the timer's stop, whether it returned or raised."""
+    try:
+        return process_model(transect_ids, psx_path)
+    finally:
+        _close_heartbeats()
 
 
 def preferred_psx(site, transect, readable_id=None):
@@ -2254,7 +2321,7 @@ def main():
                 f"{transect_id}: {'starting' if is_new else 'appending to'} "
                 f"{os.path.basename(psx_path)}"
             )
-            final_psx_path, results = process_model([transect_id], psx_path)
+            final_psx_path, results = _build([transect_id], psx_path)
             for done_id, facts in results.items():
                 processed.append((done_id, final_psx_path, facts))
     else:
@@ -2262,7 +2329,7 @@ def main():
         for psx_path, batch in non_tcrmp_batches(unprocessed_transects, timestamp):
             checkpoint_pause(f"before {os.path.basename(psx_path)}")
             logging.info(f"Starting {os.path.basename(psx_path)} with {len(batch)} model(s)")
-            final_psx_path, results = process_model(batch, psx_path)
+            final_psx_path, results = _build(batch, psx_path)
             for done_id, facts in results.items():
                 processed.append((done_id, final_psx_path, facts))
 

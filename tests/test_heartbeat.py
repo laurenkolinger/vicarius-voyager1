@@ -213,7 +213,7 @@ class AssessTests(_Beat):
         self.assertIn("its processor time advanced after the last beat at", busy["sentence"])
         flat = self.assess(now=much_later, cpu=lambda pid: self.cpu.seconds - 50)
         self.assertEqual((flat["verdict"], flat["cpu_advanced"]), ("stalled", False))
-        self.assertIn("its processor time has not moved for 125 min", flat["sentence"])
+        self.assertIn("its processor time has not moved for 126 min", flat["sentence"])
         unknown = self.assess(now=much_later, cpu=lambda pid: None)
         self.assertEqual(unknown["verdict"], "stalled")
         self.assertIn("its processor time could not be read", unknown["sentence"])
@@ -590,6 +590,7 @@ class Step1WiringTests(unittest.TestCase):
     def setUp(self):
         self.step1._HEARTBEATS.clear()
         self.step1._CURRENT_HEARTBEAT["beat"] = None
+        self.addCleanup(self.step1._close_heartbeats)
         self.path = os.path.join(self.project, "console", f"{ID}{heartbeat.SUFFIX}")
         if os.path.exists(self.path):
             os.unlink(self.path)
@@ -655,6 +656,20 @@ class Step1WiringTests(unittest.TestCase):
         self.assertEqual(self.read()["phase"], "report")
         self.assertIsNotNone(self.step1._TICKER["ticker"])
         self.step1._close_heartbeats()
+        self.assertEqual(self.read()["phase"], "saving")
+        self.assertIsNone(self.step1._TICKER["ticker"])
+
+    def test_a_build_call_that_raises_still_writes_its_waiting_change_and_stops_the_timer(self):
+        """E7: a step 1 build call that fails part way also ends with its final heartbeat writes."""
+        def failing(transect_ids, psx_path):
+            with mock.patch.object(self.step1.registry_client, "stage"):
+                self.step1._set_stage(ID, "report")
+                self.step1._set_stage(ID, "saving")
+            raise RuntimeError("Metashape refused the chunk")
+
+        with mock.patch.object(self.step1, "process_model", side_effect=failing):
+            with self.assertRaises(RuntimeError):
+                self.step1._build([ID], os.path.join(self.project, "MRS_T1.psx"))
         self.assertEqual(self.read()["phase"], "saving")
         self.assertIsNone(self.step1._TICKER["ticker"])
 

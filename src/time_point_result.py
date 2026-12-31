@@ -25,7 +25,8 @@ The contract (also in README.md, section "The result of each time point"):
     outcome           "built", "refused" or "failed"
     stage             where the outcome was decided: "preparation",
                       "extraction" or "build"
-    reason            "" for built, otherwise one sentence
+    reason            "" for built (unless its registry write failed),
+                      otherwise one sentence
     reason_code       a stable code beside the sentence, such as
                       "recording_in_parts", or ""
     written_at        ISO 8601 with the -04:00 offset
@@ -41,9 +42,20 @@ The contract (also in README.md, section "The result of each time point"):
                        frame_record: path or null}
     build             {status: ok|failed|not_run, exit_code: int or null,
                        psx: path or null, chunk_in_project: bool or null,
-                       step1_status: "complete" in a built result, otherwise
-                       the registry's word or "", proven_by: "step1",
-                       "launcher" or null}
+                       step1_status: the registry's step 1 word for the time
+                       point as Voyager 1 last wrote or read it ("running"
+                       from step 1's proof until the end of the step 1 call,
+                       then "complete", or "failed" when that end failed),
+                       registry_pending: true while a proven build waits for
+                       its registry write at the end of the call (the
+                       registry may then read running or complete),
+                       proven_by: "step1", "launcher" or null}
+
+The order step 1 keeps: the proof writes built with step1_status "running"
+and registry_pending true; at the end of the call each time point's registry
+row is written first and its result second, so a process ended at any point
+leaves the result either agreeing with the registry or naming the registry
+write as pending, and never "complete" ahead of the registry.
 
 A reader counts a time point as built only when a file of the run it started
 (run.id equal to the id it passed, and neither run.started_at nor written_at
@@ -90,6 +102,8 @@ REFUSED_NOTE = "step 0 could not start:"
 FAILED_NOTE = "step 0 failed:"
 NOTE_SEPARATOR = "; "
 STEP1_COMPLETE = "complete"
+STEP1_RUNNING = "running"
+STEP1_FAILED = "failed"
 PROJECT_ZIP = "project.zip"
 DOC_XML = "doc.xml"
 PROJECT_JSON = "project.json"
@@ -383,7 +397,7 @@ def _skeleton(short_id: str, processing_folder, run, setup_run_id: str, run_fold
         "extraction": {"status": "not_run", "frames": int(extraction.get("frames") or 0),
                        "frame_record": extraction.get("frame_record")},
         "build": {"status": "not_run", "exit_code": step1_exit, "psx": psx, "chunk_in_project": None,
-                  "step1_status": step1_status, "proven_by": None},
+                  "step1_status": step1_status, "registry_pending": False, "proven_by": None},
     }
 
 
@@ -392,14 +406,15 @@ def proven_build(short_id: str, processing_folder, psx: str, run, setup_run_id: 
     """The built result step 1 writes the moment its own check finds the time point's saved chunk.
 
     Step 1's check reopens the saved project and finds the chunk with its
-    model and texture; that is the proof, so step1_status is "complete" here
-    although the registry gets the word only at the end of the step 1 call.
+    model and texture; that is the proof. The registry still reads
+    "running" (step 1 writes "complete" only at the end of its call), so the
+    result says that word and names the registry write as pending.
     """
     extraction = extraction_facts(processing_folder, short_id)
     result = _skeleton(short_id, processing_folder, run, setup_run_id, run_folder, code, extraction, None,
-                       str(psx), STEP1_COMPLETE)
+                       str(psx), STEP1_RUNNING)
     result["extraction"]["status"] = "ok"
-    result["build"].update(status="ok", chunk_in_project=True, proven_by="step1")
+    result["build"].update(status="ok", chunk_in_project=True, proven_by="step1", registry_pending=True)
     result.update(outcome="built", reason="")
     return validate(result)
 
@@ -501,6 +516,8 @@ def validate(result) -> dict:
                                         f"{', '.join(allowed)}"))
     if result["build"].get("proven_by") not in PROOFS:
         raise ResultError("The result's build.proven_by is not step1, launcher or null.")
+    if not isinstance(result["build"].get("registry_pending"), bool):
+        raise ResultError("The result's build.registry_pending is not true or false.")
     if not isinstance(result.get("reason"), str) or not isinstance(result.get("reason_code", ""), str):
         raise ResultError("The result's reason or reason_code is not text.")
     if aware_time(result.get("written_at")) is None:
@@ -508,8 +525,10 @@ def validate(result) -> dict:
                                     "is not an ISO 8601 time with its offset"))
     run_block(result.get("run"))
     built = result["outcome"] == "built"
-    if built != (result["reason"] == ""):
-        raise ResultError(_sentence("A built result carries no reason and every other result carries one"))
+    needs_reason = not built or result["build"].get("step1_status") == STEP1_FAILED
+    if needs_reason == (result["reason"] == ""):
+        raise ResultError(_sentence("A built result carries no reason unless its registry write failed, and every "
+                                    "other result carries one"))
     if built and (result["build"].get("status") != "ok" or result["build"].get("chunk_in_project") is not True):
         raise ResultError(_sentence("A built result needs a build status of ok and its chunk found in the project"))
     return dict(result)
@@ -610,6 +629,44 @@ def record_proven_build(processing_folder, short_id: str, psx: str, environ: Opt
     except Exception as exc:  # silent-ok: say() gives the one line; a record never stops a build
         say(f"The built result of {short_id} could not be written ({type(exc).__name__}: {exc}); "
             "its file is missing, which reads as no result.")
+        return None
+
+
+def record_registry_word(processing_folder, short_id: str, word: str, psx: Optional[str] = None,
+                         reason: str = "", reason_code: str = "", environ: Optional[Mapping] = None,
+                         say: Callable[[str], None] = print) -> Optional[Path]:
+    """Give this run's built result of short_id the registry word step 1 has just written; never raises.
+
+    Step 1 calls it right after its registry write at the end of the call:
+    "complete" after the registry success, "failed" (with the reason) when
+    the end of the call failed. registry_pending becomes false, and psx the
+    final name when given. Nothing is written without the run's facts
+    (a step 1 started by hand), or when the folder holds no built result of
+    this run (said in one line).
+
+    Returns:
+        the path written, or None.
+    """
+    context = context_from_env(environ)
+    if context is None:
+        return None
+    path = Path(processing_folder) / RESULTS_FOLDER / f"{short_id}.json"
+    try:
+        if not _built_of_the_same_run(path, context["run"]["id"]):
+            say(f"No built result of run {context['run']['id']} for {short_id} in {path.parent} to give the "
+                f"registry's word {word!r}; the registry write itself stands.")
+            return None
+        result = read_result(path)
+        result["build"].update(step1_status=str(word), registry_pending=False)
+        if psx:
+            result["build"]["psx"] = str(psx)
+        if reason:
+            result.update(reason=_sentence(reason), reason_code=str(reason_code or ""))
+        result["written_at"] = now_ast()
+        return write_result(processing_folder, validate(result))
+    except Exception as exc:  # silent-ok: say() gives the one line; a record never stops a build
+        say(f"The registry word of {short_id} could not be written into its result ({type(exc).__name__}: "
+            f"{exc}); the result still names the registry write as pending.")
         return None
 
 

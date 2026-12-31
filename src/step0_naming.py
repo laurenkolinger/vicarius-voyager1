@@ -120,6 +120,7 @@ def lone_part_note(original_videos, readable_id):
 
 # The stable code beside the refusal sentence, for a reader that matches on a word rather than a sentence.
 RECORDING_IN_PARTS = "recording_in_parts"
+RECORDING_MISSING = "recording_missing"
 
 
 class RecordingInParts(ValueError):
@@ -128,11 +129,18 @@ class RecordingInParts(ValueError):
     code = RECORDING_IN_PARTS
 
 
+class RecordingMissing(ValueError):
+    """Step 0 refuses a time point whose recording is not in its folder; `code` is RECORDING_MISSING."""
+
+    code = RECORDING_MISSING
+
+
 def multi_part_refusal(readable_id, original_videos):
     """The one sentence step 0 gives for a time point whose recording is still in parts.
 
-    It says only what Voyager 1 knows: the recording is in several parts that
-    have not been joined into one file, and Voyager 1 does not build from parts.
+    It says what Voyager 1 knows (the recording is in several parts that have
+    not been joined into one file, and Voyager 1 does not build from parts)
+    and what to do: join them into one recording, then run again.
 
     Parameters:
         readable_id: the time point, such as BTY_T2_2024_pbl.
@@ -140,18 +148,42 @@ def multi_part_refusal(readable_id, original_videos):
 
     Returns:
         A sentence naming the time point, how many parts its recording is in
-        (first to last), and that Voyager 1 does not build from parts.
+        (first to last), that Voyager 1 does not build from parts, and what to do.
 
     Example:
         multi_part_refusal("BTY_T2_2024_pbl", "A_1.MP4;A_2.MP4") gives
         "BTY_T2_2024_pbl was not extracted because its recording is in 2 parts
         (A_1.MP4 to A_2.MP4) that have not been joined into one file, and
-        Voyager 1 does not build from parts."
+        Voyager 1 does not build from parts, so join them into one recording
+        and run this time point again."
     """
     parts = [name.strip() for name in str(original_videos).split(";") if name.strip()]
     span = f" ({parts[0]} to {parts[-1]})" if parts else ""
     return (f"{readable_id} was not extracted because its recording is in {len(parts)} parts{span} "
-            "that have not been joined into one file, and Voyager 1 does not build from parts.")
+            "that have not been joined into one file, and Voyager 1 does not build from parts, so join them "
+            "into one recording and run this time point again.")
+
+
+def missing_recording_refusal(readable_id, path):
+    """The one sentence step 0 gives for a time point whose recording is not in its folder.
+
+    Parameters:
+        readable_id: the time point, such as MRS_T1_2023ann.
+        path: the recording step 0 was given.
+
+    Returns:
+        A sentence naming the time point, the recording, the folder it should
+        be in, and what to do.
+
+    Example:
+        missing_recording_refusal("MRS_T1_2023ann", "/a/b/X.MOV") gives
+        "MRS_T1_2023ann was not extracted because its recording X.MOV is not
+        in /a/b, so copy that recording into the folder and run this time
+        point again."
+    """
+    folder, name = os.path.split(str(path))
+    return (f"{readable_id} was not extracted because its recording {name} is not in {folder or '.'}, "
+            "so copy that recording into the folder and run this time point again.")
 
 
 def refusal_reason(exc):

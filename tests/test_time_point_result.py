@@ -354,7 +354,7 @@ class SummarizeTests(_Folder):
         result.update(outcome="built", reason="", stage="build",
                       extraction={"status": "ok", "frames": 1, "frame_record": None},
                       build={"status": "ok", "exit_code": 0, "psx": "p", "chunk_in_project": True,
-                             "step1_status": "complete", "proven_by": "launcher"})
+                             "step1_status": "complete", "registry_pending": False, "proven_by": "launcher"})
         tpr.write_result(folder or self.folder, result)
 
     def test_three_successful_chunks_and_one_refusal_produce_a_partial_outcome(self):
@@ -376,7 +376,7 @@ class SummarizeTests(_Folder):
         old.update(outcome="built", reason="", written_at="2026-12-01T00:00:00-04:00",
                    extraction={"status": "ok", "frames": 1, "frame_record": None},
                    build={"status": "ok", "exit_code": 0, "psx": "p", "chunk_in_project": True,
-                          "step1_status": "complete", "proven_by": "launcher"})
+                          "step1_status": "complete", "registry_pending": False, "proven_by": "launcher"})
         tpr.write_result(self.folder, old)
         summary = tpr.summarize([ID, "MRS_T1_2024ann", "MRS_T1_2025_pbl"],
                                 {ID: self.folder, "MRS_T1_2024ann": self.folder},
@@ -402,7 +402,7 @@ def built_result(short_id, folder, run=RUN, written_at=None):
     result.update(outcome="built", reason="", stage="build",
                   extraction={"status": "ok", "frames": 1, "frame_record": None},
                   build={"status": "ok", "exit_code": 0, "psx": "p", "chunk_in_project": True,
-                         "step1_status": "complete", "proven_by": "launcher"})
+                         "step1_status": "complete", "registry_pending": False, "proven_by": "launcher"})
     if written_at:
         result["written_at"] = written_at
     return result
@@ -770,9 +770,12 @@ class LauncherWritesOneResultPerTimePoint(_TcrmpLoopHarness):
         self.assertEqual(outcomes, ["built", "built", "built", "failed"])
 
     def test_a_run_writes_results_only_in_folders_it_owns(self):
-        """D2: a skipped row's result goes to the run's own results folder, never to its processing folder."""
+        """D2: a skipped row on an edit bench, or one refused, gets its result in the run's own folder only."""
         self._stand_in_steps()
         bench = Path(self.corpus_root) / "editbench" / "BID_T2_3D"
+        patcher = mock.patch.object(run_phase1, "edit_bench_root", return_value=str(bench.parent))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         staging = Path(self.corpus_root) / "voyager1_stage" / "turn006" / "LBH_T3_3D"
         for folder in (bench, staging):
             folder.mkdir(parents=True)
@@ -809,6 +812,7 @@ class LauncherWritesOneResultPerTimePoint(_TcrmpLoopHarness):
         skipped = tpr.read_result(run_results / "LBH_T3_2023ann.json")
         self.assertEqual((skipped["outcome"], skipped["stage"]), ("refused", "preparation"))
         self.assertEqual(tpr.read_result(run_results / "BID_T2_2023ann.json")["run"]["id"], self.run_dirs[-1].name)
+        self.assertIn("RESULT BID_T2_2023ann: no copy in its processing folder (it sits on the edit bench", out)
 
     def test_an_already_built_skip_is_also_copied_where_the_driver_reads(self):
         """E6: the run folder holds the record; the processing folder gets a copy when no other job holds it."""

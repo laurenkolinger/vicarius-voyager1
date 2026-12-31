@@ -141,7 +141,8 @@ class IdentityForTests(unittest.TestCase):
             text,
             "BTY_T2_2024_pbl was not extracted because its recording is in 4 parts "
             "(TCRMP20240417_demo_BTY_T2_1.MP4 to TCRMP20240417_demo_BTY_T2_4.MP4) that have not been "
-            "joined into one file, and Voyager 1 does not build from parts.")
+            "joined into one file, and Voyager 1 does not build from parts, so join them into one recording "
+            "and run this time point again.")
         self.assertEqual(text.count(". "), 0)
         # Only what Voyager 1 knows: nothing about what another part of VICARIUS does or will do.
         for jargon in ("original_videos", "step0", "multi-part", "atlasprep", ";", "driver", "intake", "will"):
