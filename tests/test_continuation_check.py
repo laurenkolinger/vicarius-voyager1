@@ -194,13 +194,16 @@ class _Project(unittest.TestCase):
 
     def check(self, c=None, cap=4, manifest=None, proc_root=None):
         """check_continuation on this project, the before record taken now unless one is given."""
-        manifest = manifest or write_manifest(self.psx)
-        c = c or a_continuation(self.psx, manifest)
+        if c is None:
+            c = a_continuation(self.psx, manifest or write_manifest(self.psx))
         return continuation.check_continuation(c, cap=cap, frames_dir=str(self.frames),
                                                proc_root=str(proc_root or self.empty_proc))
 
     def refused(self, words, **kw):
         """check() raises ContinuationRefused naming `words`, as one sentence, and changes nothing."""
+        manifest = kw.pop("manifest", None)
+        if kw.get("c") is None:
+            kw["c"] = a_continuation(self.psx, manifest or write_manifest(self.psx))
         before = listing(self.root)
         with self.assertRaises(continuation.ContinuationRefused) as caught:
             self.check(**kw)
@@ -217,8 +220,9 @@ class _Project(unittest.TestCase):
 
 class AcceptTests(_Project):
     def test_check_continuation_accepts_the_three_expected_chunks(self):
+        manifest = write_manifest(self.psx)
         before = listing(self.root)
-        self.assertIsNone(self.check())
+        self.assertIsNone(self.check(manifest=manifest))
         self.assertEqual(listing(self.root), before)
 
     def test_what_a_build_may_change_or_add_is_accepted_on_a_resume(self):

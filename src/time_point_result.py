@@ -125,6 +125,7 @@ RUN_ID_ENV = "VOYAGER1_RUN_ID"
 CONTEXT_ENV = "VOYAGER1_RESULT_CONTEXT"
 # A saved project's chunk list is a few kilobytes; one far larger is not a project index.
 MAX_DOC_BYTES = 8 * 1024 * 1024
+MAX_CHUNK_KEY_DIGITS = 9
 MAX_REASON_CHARS = 600
 MAX_RESULT_BYTES = 64 * 1024
 MAX_CONTEXT_CHARS = 8 * 1024
@@ -335,7 +336,7 @@ def step0_note(notes: str) -> tuple:
 # --- what step 1 saved ------------------------------------------------------
 
 
-def _read_xml(archive: Path, what: str) -> ElementTree.Element:
+def read_doc(archive: Path, what: str) -> ElementTree.Element:
     """The root of doc.xml inside one of a project's zip files; ResultError when it does not read."""
     try:
         with zipfile.ZipFile(archive) as bundle:
@@ -350,12 +351,25 @@ def _read_xml(archive: Path, what: str) -> ElementTree.Element:
         raise ResultError(_sentence(f"The {what} {archive} could not be read ({type(exc).__name__}: {exc})")) from exc
 
 
-def psx_chunk_labels(psx) -> list:
-    """The labels of every chunk in a saved Metashape project, read from its files without Metashape.
+def _chunk_key(psx: Path, text) -> int:
+    """A chunk's key from the project index, as a number; ResultError when it is not one."""
+    if not isinstance(text, str) or not text.isdigit() or len(text) > MAX_CHUNK_KEY_DIGITS:
+        raise ResultError(_sentence(f"The project index of {psx} names a chunk with the key {str(text)[:20]!r}, "
+                                    "which is not a number"))
+    return int(text)
+
+
+def psx_chunk_table(psx) -> dict:
+    """Every chunk of a saved Metashape project, read from its files without Metashape.
 
     A project <name>.psx keeps <name>.files/project.zip, whose doc.xml lists
-    each chunk's folder; each chunk's <folder>/chunk.zip holds a doc.xml whose
-    root carries the label. Voyager 1 labels a chunk with its short id.
+    each chunk's key and folder; each chunk's <folder>/chunk.zip holds a
+    doc.xml whose root carries the label. Voyager 1 labels a chunk with its
+    short id.
+
+    Returns:
+        {"chunks": [{"key": int, "label": str, "path": str}] in the index's
+        order, "next_key": the key Metashape gives the next chunk added}.
 
     Raises:
         ResultError: naming the file, when the project or a chunk does not read.
@@ -364,15 +378,31 @@ def psx_chunk_labels(psx) -> list:
     if not psx.is_file():
         raise ResultError(_sentence(f"The project {psx} is not on disk"))
     files = psx.with_suffix(".files")
-    index = _read_xml(files / PROJECT_ZIP, "project index")
-    labels = []
+    index = read_doc(files / PROJECT_ZIP, "project index")
+    chunks = []
     for chunk in index.iter("chunk"):
         relative = chunk.get("path") or ""
         if not relative or relative.startswith("/") or ".." in relative.split("/"):
             raise ResultError(_sentence(f"The project index of {psx} names a chunk at {relative[:80]!r}, "
                                         "which is not a folder inside the project"))
-        labels.append(_read_xml(files / relative, "chunk").get("label") or "")
-    return labels
+        key = _chunk_key(psx, chunk.get("id"))
+        chunks.append({"key": key, "label": read_doc(files / relative, "chunk").get("label") or "",
+                       "path": relative})
+    following = max([c["key"] for c in chunks], default=-1) + 1
+    listed = index.find("chunks")
+    stated = listed.get("next_id") if listed is not None else None
+    if isinstance(stated, str) and stated.isdigit() and len(stated) <= MAX_CHUNK_KEY_DIGITS:
+        following = max(following, int(stated))
+    return {"chunks": chunks, "next_key": following}
+
+
+def psx_chunk_labels(psx) -> list:
+    """The labels of every chunk in a saved Metashape project, in the index's order (psx_chunk_table).
+
+    Raises:
+        ResultError: naming the file, when the project or a chunk does not read.
+    """
+    return [chunk["label"] for chunk in psx_chunk_table(psx)["chunks"]]
 
 
 def chunk_in_project(psx, short_id: str) -> tuple:
