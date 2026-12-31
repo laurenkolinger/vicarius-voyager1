@@ -210,5 +210,22 @@ class EffectiveFrameCountTests(unittest.TestCase):
         self.assertEqual(step0_naming.effective_frame_count(1000, 0), 0)
 
 
+
+class MissingRecordingTests(unittest.TestCase):
+    """A recording that is not in its folder: what is missing, where, and what to do."""
+
+    def test_the_sentence_says_what_is_missing_where_and_what_to_do(self):
+        sentence = step0_naming.missing_recording_refusal(
+            "MRS_T1_2023ann", "/mnt/tear/3d/processing/voyager1/MRS_T1_2023ann/TCRMP20231015_3D_MRS_T1.MOV")
+        self.assertEqual(sentence, "MRS_T1_2023ann was not extracted because its recording "
+                                   "TCRMP20231015_3D_MRS_T1.MOV is not in /mnt/tear/3d/processing/voyager1/"
+                                   "MRS_T1_2023ann, so copy that recording into the folder and run this time point "
+                                   "again.")
+        for word in ("driver", "intake", ";", ". "):
+            self.assertNotIn(word, sentence[:-1])
+        exc = step0_naming.RecordingMissing(sentence)
+        self.assertEqual(step0_naming.refusal_reason(exc), "[recording_missing] " + sentence)
+        self.assertEqual(step0_naming.RECORDING_MISSING, "recording_missing")
+
 if __name__ == "__main__":
     unittest.main()

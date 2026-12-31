@@ -428,7 +428,37 @@ class BuiltIsNeverUndoneTests(_Folder):
         result = tpr.proven_build(ID, self.folder, str(self.folder / "MRS_T1.psx"), run=RUN, run_folder="run_x")
         self.assertEqual((result["outcome"], result["build"]["proven_by"], result["build"]["chunk_in_project"]),
                          ("built", "step1", True))
-        self.assertEqual(result["build"]["step1_status"], "complete")
+        self.assertEqual((result["build"]["step1_status"], result["build"]["registry_pending"]), ("running", True),
+                         "E3: the registry still reads running until the end of the step 1 call")
+
+    def test_the_registry_word_is_written_once_the_registry_has_it(self):
+        """E3: after the registry write, the result carries the same word and nothing pending."""
+        tpr.write_result(self.folder, tpr.proven_build(ID, self.folder, "old.psx", run=RUN))
+        context = {"run": RUN, "run_folder": "run_x", "setup_run_id": "", "code": {}}
+        environ = {tpr.CONTEXT_ENV: tpr.context_to_env(context)}
+        tpr.record_registry_word(self.folder, ID, "complete", "new.psx", environ=environ)
+        build = tpr.read_result(self.folder / "results" / f"{ID}.json")["build"]
+        self.assertEqual((build["step1_status"], build["registry_pending"], build["psx"]), ("complete", False, "new.psx"))
+        tpr.record_registry_word(self.folder, ID, "failed", "new.psx", reason="The psx rename failed",
+                                 reason_code="finalization_failed", environ=environ)
+        result = tpr.read_result(self.folder / "results" / f"{ID}.json")
+        self.assertEqual((result["outcome"], result["build"]["step1_status"], result["reason_code"]),
+                         ("built", "failed", "finalization_failed"))
+        lines = []
+        self.assertIsNone(tpr.record_registry_word(self.folder, "MRS_T1_2024ann", "complete", "p", environ=environ,
+                                                   say=lines.append))
+        self.assertEqual(len(lines), 1)
+        other = {tpr.CONTEXT_ENV: tpr.context_to_env(dict(context, run=EARLIER_RUN))}
+        self.assertIsNone(tpr.record_registry_word(self.folder, ID, "complete", "p", environ=other, say=lines.append))
+        self.assertEqual(tpr.read_result(self.folder / "results" / f"{ID}.json")["build"]["step1_status"], "failed")
+
+    def test_the_launcher_s_built_result_names_nothing_pending(self):
+        make_frames(self.folder, ID)
+        psx = make_psx(self.folder, [ID])
+        result = tpr.decide(ID, {"step1_status": "complete", "psx_file": psx}, self.folder,
+                            tpr.extraction_facts(self.folder, ID), 0, run=RUN)
+        self.assertEqual((result["outcome"], result["build"]["step1_status"], result["build"]["registry_pending"]),
+                         ("built", "complete", False))
 
     def test_not_reached_is_judged_on_the_evidence_first(self):
         make_frames(self.folder, ID)
@@ -779,6 +809,32 @@ class LauncherWritesOneResultPerTimePoint(_TcrmpLoopHarness):
         skipped = tpr.read_result(run_results / "LBH_T3_2023ann.json")
         self.assertEqual((skipped["outcome"], skipped["stage"]), ("refused", "preparation"))
         self.assertEqual(tpr.read_result(run_results / "BID_T2_2023ann.json")["run"]["id"], self.run_dirs[-1].name)
+
+    def test_an_already_built_skip_is_also_copied_where_the_driver_reads(self):
+        """E6: the run folder holds the record; the processing folder gets a copy when no other job holds it."""
+        self._stand_in_steps()
+        self._run(_args(ids=",".join(FOUR)))
+        started = datetime.datetime.now(AST).replace(microsecond=0).isoformat()
+        out = self._run(_args(ids=",".join(FOUR)))
+        run_id = self.run_dirs[-1].name
+        here = tpr.summarize(FOUR, {i: str(self._project_dir()) for i in FOUR}, run_id=run_id, not_before=started)
+        self.assertEqual(here["outcome"], "complete", out)
+        for short_id in FOUR:
+            record = tpr.read_result(self.run_dirs[-1] / "results" / f"{short_id}.json")
+            copy = tpr.read_result(self._project_dir() / "results" / f"{short_id}.json")
+            self.assertEqual(record, copy)
+        lock = open(self._project_dir() / ".processing.lock", "a")
+        self.addCleanup(lock.close)
+        import fcntl
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        before = {name: (self._project_dir() / "results" / name).read_bytes()
+                  for name in os.listdir(self._project_dir() / "results")}
+        out = self._run(_args(ids=",".join(FOUR)))
+        after = {name: (self._project_dir() / "results" / name).read_bytes()
+                 for name in os.listdir(self._project_dir() / "results")}
+        self.assertEqual(after, before, "a folder another process holds gets no copy")
+        self.assertEqual(out.count("no copy in its processing folder"), 4, out)
+        self.assertEqual(sorted(os.listdir(self.run_dirs[-1] / "results")), sorted(f"{i}.json" for i in FOUR))
 
     def test_a_damaged_run_record_is_set_aside_and_never_stops_the_run(self):
         """D5: a run record that is not UTF-8 or is deeply nested is kept aside, a fresh one written, the run goes on."""

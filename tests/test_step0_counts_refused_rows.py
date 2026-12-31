@@ -244,5 +244,22 @@ class TheRunCountsWhatItWasGiven(RefusedRowTestCase):
         self.assertIn("no videos to extract frames from", printed)
 
 
+
+class AMissingRecordingIsRefusedWithWhatToDo(RefusedRowTestCase):
+    def test_a_recording_that_is_not_in_its_folder_is_refused_before_any_probe(self):
+        row = self._row("MRS_T1_2023ann", MERGED)
+        self._stub_registry([row])
+        notes = []
+        with mock.patch.object(self.step0, "registry_note", side_effect=lambda rid, text: notes.append(text)), \
+                mock.patch.object(self.step0.videos, "probe", side_effect=AssertionError("probed")):
+            with contextlib.redirect_stdout(io.StringIO()):
+                readable_id, success = self.step0.process_timepoint("MRS_T1_2023ann",
+                                                                    [os.path.join(self.project_dir, MERGED)], row=row)
+        self.assertEqual((readable_id, success), ("MRS_T1_2023ann", False))
+        self.assertEqual(len(notes), 1, notes)
+        self.assertTrue(notes[0].startswith("step 0 could not start: [recording_missing] MRS_T1_2023ann was not "
+                                            f"extracted because its recording {MERGED} is not in "), notes[0])
+        self.assertTrue(notes[0].endswith("so copy that recording into the folder and run this time point again."))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
