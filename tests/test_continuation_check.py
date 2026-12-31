@@ -148,8 +148,18 @@ def listing(folder: Path) -> dict:
     return found
 
 
-def write_manifest(psx, labels=BUILT, root=None, complete=True, record=None, chunks=None, edit=None) -> Path:
-    """The before record the driver writes, format 1, under <transect>/record/<stamp>/before_manifest.json."""
+SAVED_FOLDER = "saved"
+
+
+def saved_files(stem=STEM) -> tuple:
+    """The four files a build rewrites, whose copies the driver keeps in <record>/saved/ (the way back)."""
+    return (f"{stem}.psx", f"{stem}.files/project.zip", "status.csv", "analysis_params.yaml")
+
+
+def write_manifest(psx, labels=BUILT, root=None, complete=True, record=None, chunks=None, edit=None,
+                   saved=True) -> Path:
+    """The before record the driver writes, format 1, under <transect>/record/<stamp>/before_manifest.json,
+    with the saved copies of the four files a build rewrites in <stamp>/saved/ unless saved is False."""
     psx = Path(psx)
     folder = psx.parent
     record = Path(record) if record else folder.parent / "record" / STAMP_FOLDER
@@ -171,13 +181,31 @@ def write_manifest(psx, labels=BUILT, root=None, complete=True, record=None, chu
         edit(doc)
     path = record / "before_manifest.json"
     path.write_text(json.dumps(doc))
+    if saved:
+        for rel in saved_files(psx.stem):
+            target = record / SAVED_FOLDER / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((folder / rel).read_bytes())
     return path
 
 
-def a_continuation(psx, manifest, expect=BUILT, new_ids=(GAP,)):
+def a_continuation(psx, manifest, expect=BUILT, new_ids=(GAP,), hold_id=HOLD):
     """The continuation the launcher would build from its flags."""
     return continuation.Continuation(psx=str(psx), expect=tuple(expect), new_ids=tuple(new_ids),
-                                     manifest=str(manifest))
+                                     manifest=str(manifest), hold_id=hold_id)
+
+
+def held_registry(missing=(), other=()):
+    """(rows, facts) of BTY_T2 as the registry gives them, every row held by HOLD except those named."""
+    ids = BUILT + (GAP,)
+    rows = [{"readable_id": i, "site": "BTY", "transect": "T2"} for i in ids]
+    facts = {}
+    for i in ids:
+        if i in missing:
+            continue
+        held = OTHER_HOLD if i in other else HOLD
+        facts[i] = {"continuation": {"held_by": {"value": held}, "copy": {"value": COPY}}}
+    return rows, facts
 
 
 class _Project(unittest.TestCase):
@@ -459,6 +487,48 @@ class BeforeRecordRefusalTests(_Project):
         self.refused("reports/BTY_T2_2023ann_step1.pdf differs from the before record (a file before, a link now)",
                      manifest=manifest)
 
+    def rewrite_index(self, **kw):
+        """project.zip rewritten with the same chunk table, as a program other than this build would."""
+        write_zip(self.files / "project.zip", index_doc([(k, f"{k}/chunk.zip") for k in range(3)], **kw))
+
+    def test_an_index_rewritten_with_the_same_chunks_is_refused(self):
+        manifest = write_manifest(self.psx)
+        text = index_doc([(k, f"{k}/chunk.zip") for k in range(3)]).replace('value="false"', 'value="true"')
+        write_zip(self.files / "project.zip", text)
+        self.refused(f"{STEM}.files/project.zip differs from the before record", manifest=manifest)
+
+    def test_an_index_naming_another_next_chunk_key_is_refused(self):
+        manifest = write_manifest(self.psx)
+        self.rewrite_index(next_id=7)
+        self.refused(f"{STEM}.files/project.zip differs from the before record", manifest=manifest)
+
+    def test_a_rewritten_project_file_is_refused(self):
+        manifest = write_manifest(self.psx)
+        self.psx.write_text(PSX_TEXT + "\n")
+        self.refused(f"{STEM}.psx differs from the before record", manifest=manifest)
+
+    def test_a_record_with_a_false_fingerprint_for_both_files_metashape_opens_is_refused(self):
+        def lie(doc):
+            for line in doc["files"]:
+                if line["path"] in (f"{STEM}.psx", f"{STEM}.files/project.zip"):
+                    line["sha256"], line["size"] = "0" * 64, line["size"] + 1
+        manifest = write_manifest(self.psx, edit=lie)
+        self.refused("differs from the before record", manifest=manifest)
+
+    def test_only_the_lock_status_and_parameters_may_differ_before_the_build(self):
+        self.assertEqual(sorted(continuation.changed_before_build()),
+                         [".processing.lock", "analysis_params.yaml", "status.csv"])
+
+    def test_after_the_build_the_project_file_and_its_index_may_differ(self):
+        manifest = write_manifest(self.psx)
+        self.rewrite_index(next_id=4)
+        self.psx.write_text(PSX_TEXT + "\n")
+        doc = continuation.read_manifest(str(manifest), str(self.folder))
+        self.assertEqual(continuation.compare_with_manifest(doc, str(self.folder), stem=STEM, new_key=3, gap_id=GAP,
+                                                            after_build=True), [])
+        self.assertEqual(len(continuation.compare_with_manifest(doc, str(self.folder), stem=STEM, new_key=3,
+                                                                gap_id=GAP)), 2)
+
     def test_a_record_that_is_not_complete_is_refused(self):
         self.refused("is not complete", manifest=write_manifest(self.psx, complete=False))
 
@@ -503,6 +573,40 @@ class BeforeRecordRefusalTests(_Project):
         manifest = write_manifest(self.psx)
         manifest.unlink()
         self.refused("could not be read", manifest=manifest)
+
+
+class WayBackRefusalTests(_Project):
+    """The way back after a cut save: the saved copies of the four files a build rewrites, beside the record."""
+
+    def saved(self, manifest, rel):
+        return Path(manifest).parent / SAVED_FOLDER / rel
+
+    def test_the_saved_copies_are_named_where_the_design_puts_them(self):
+        manifest = write_manifest(self.psx)
+        c = a_continuation(self.psx, manifest)
+        self.assertEqual(continuation.saved_copies(c), {rel: str(self.saved(manifest, rel)) for rel in saved_files()})
+
+    def test_a_missing_saved_copy_of_the_project_file_is_refused(self):
+        manifest = write_manifest(self.psx)
+        self.saved(manifest, f"{STEM}.psx").unlink()
+        sentence = self.refused("saved copy", manifest=manifest)
+        self.assertIn(str(self.saved(manifest, f"{STEM}.psx")), sentence)
+
+    def test_a_saved_copy_of_the_index_that_differs_from_the_record_is_refused(self):
+        manifest = write_manifest(self.psx)
+        self.saved(manifest, f"{STEM}.files/project.zip").write_bytes(b"not the index")
+        sentence = self.refused("saved copy", manifest=manifest)
+        self.assertIn("project.zip", sentence)
+
+    def test_a_saved_copy_that_is_a_link_is_refused(self):
+        manifest = write_manifest(self.psx)
+        copy = self.saved(manifest, "status.csv")
+        copy.unlink()
+        os.symlink(self.folder / "status.csv", copy)
+        self.refused("saved copy", manifest=manifest)
+
+    def test_a_record_without_any_saved_copy_is_refused(self):
+        self.refused("saved copy", manifest=write_manifest(self.psx, saved=False))
 
 
 class PathRefusalTests(_Project):
@@ -567,6 +671,15 @@ class FlagTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     continuation.parse_expect(bad)
+
+    def test_the_hold_id_reaches_step_1(self):
+        c = continuation.Continuation(psx="/a/BTY_T2/BTY_T2_3D/BTY_T2_2023_2025.psx", expect=BUILT, new_ids=(GAP,),
+                                      manifest="/a/BTY_T2/record/x/before_manifest.json", hold_id=HOLD)
+        self.assertEqual(continuation.from_env({continuation.ENV_NAME: continuation.to_env(c)}).hold_id, HOLD)
+        hostile = json.loads(continuation.to_env(c))
+        hostile["hold_id"] = "batch\nturn"
+        with self.assertRaises(ValueError):
+            continuation.from_env({continuation.ENV_NAME: json.dumps(hostile)})
 
     def test_the_continuation_reaches_step_1_whole(self):
         c = continuation.Continuation(psx="/a/BTY_T2/BTY_T2_3D/BTY_T2_2023_2025.psx", expect=BUILT,
@@ -636,6 +749,12 @@ class ParserTests(unittest.TestCase):
         for extra in (("--force",), ("--own-project-per-job",), ("--no-tcrmp",)):
             with self.subTest(extra=extra):
                 self.refused("A continuation", *(self.FULL + extra))
+
+    def test_a_hold_id_without_the_project_is_refused(self):
+        self.refused("--hold-id is used only with --continue-project", "--tcrmp", "--ids", GAP, "--hold-id", HOLD)
+
+    def test_the_hold_id_rides_with_the_continuation(self):
+        self.assertEqual(self.parse(*self.FULL).continuation.hold_id, HOLD)
 
     def test_a_hold_id_of_hostile_text_is_refused(self):
         self.refused("--hold-id may hold only", "--tcrmp", "--hold-id", "batch\nturn")
@@ -827,6 +946,8 @@ class LauncherTests(_Transect):
             environ = dict(os.environ, **run_phase1._RESULT_ENV, **run_phase1._CONTINUATION_ENV)
             handed = continuation.from_env(environ)
             self.assertEqual(handed.psx, str(self.psx))
+            self.assertEqual(handed.hold_id, HOLD)
+            self.assertEqual(tpr.context_from_env(environ)["continuation"]["before_record"], str(self.manifest))
             append_chunk(self.psx, GAP)
             registry_client.update(GAP, step1_status="complete", stage="done", psx_file=str(self.psx))
 
@@ -851,8 +972,11 @@ class LauncherTests(_Transect):
             self.assertEqual(registry_client.row(short_id)["processing_location"], SERVER_FORM)
         doc = continuation.read_manifest(str(self.manifest), str(self.folder))
         self.assertEqual(continuation.compare_with_manifest(doc, str(self.folder), stem=STEM, new_key=3,
-                                                            gap_id=GAP), [])
+                                                            gap_id=GAP, after_build=True), [])
         self.assertEqual(tpr.psx_chunk_labels(self.psx), list(BUILT) + [GAP])
+        self.assertEqual(result["continuation"]["saved_copies"],
+                         continuation.saved_copies(a_continuation(self.psx, self.manifest)))
+        self.assertEqual(result["continuation"]["before_record"], str(self.manifest))
 
     def refused_run(self, words, **kw):
         """run_tcrmp_mode exits 2 saying `words`, before any step and without changing the project."""
@@ -878,6 +1002,7 @@ class LauncherTests(_Transect):
         result = tpr.read_result(results[GAP][0])
         self.assertEqual((result["outcome"], result["stage"]), ("refused", "preparation"))
         self.assertIn("Metashape's lock file", result["reason"])
+        self.assertEqual(result["continuation"]["project"], str(self.psx))
         self.assertTrue(str(results[GAP][0]).startswith(str(self.runs)))
 
     def test_a_continuation_not_held_by_its_turn_is_refused(self):
@@ -897,6 +1022,10 @@ class LauncherTests(_Transect):
         self.hold(ids=BUILT + (GAP, "BTY_T2_2026ann"))
         results = self.refused_run("exactly one time point", new_ids=(GAP, "BTY_T2_2026ann"))
         self.assertEqual(sorted(results), sorted([GAP, "BTY_T2_2026ann"]))
+
+    def test_a_missing_way_back_is_refused_before_anything(self):
+        (self.manifest.parent / SAVED_FOLDER / f"{STEM}.files" / "project.zip").unlink()
+        self.refused_run("saved copy")
 
     def test_a_record_that_no_longer_matches_is_refused_before_anything(self):
         (self.folder / "frames" / "BTY_T2_2023ann" / "f0.tiff").write_bytes(b"changed")
@@ -969,7 +1098,7 @@ class Step1Tests(unittest.TestCase):
         self.c = a_continuation(self.psx, self.manifest)
         self.step1 = load_step1(self.folder)
 
-    def process(self, world, facts=None, **patches):
+    def process(self, world, facts=None, registry=None, **patches):
         step1 = self.step1
         quiet = {"process_transect": mock.DEFAULT, "verify_psx_chunk": mock.DEFAULT,
                  "get_transect_status": mock.DEFAULT, "update_tracking": mock.DEFAULT,
@@ -977,8 +1106,11 @@ class Step1Tests(unittest.TestCase):
                  "_record_proven_build": mock.DEFAULT, "_set_stage": mock.DEFAULT,
                  "years_in_psx": mock.DEFAULT, "registry_note": mock.DEFAULT, "checkpoint_pause": mock.DEFAULT,
                  "_heartbeat_for": mock.DEFAULT}
+        rows, holds = held_registry(**(registry or {}))
         with mock.patch.multiple(step1, **quiet) as mocks, mock.patch.object(step1, "Metashape", world.module()), \
-                mock.patch.object(step1.manifest, "append_event"):
+                mock.patch.object(step1.manifest, "append_event"), \
+                mock.patch.object(step1.registry_client, "all_rows", return_value=rows), \
+                mock.patch.object(step1.registry_client, "all_fact_sections_by_id", return_value=holds):
             mocks["process_transect"].return_value = facts
             mocks["verify_psx_chunk"].return_value = True
             mocks["get_transect_status"].return_value = {}
@@ -1032,6 +1164,68 @@ class Step1Tests(unittest.TestCase):
             self.process(world, facts={"started_at": None, "report_file": ""})
         self.assertNotIn("remove", [call[0] for call in world.calls])
         self.assertNotIn("save", [call[0] for call in world.calls])
+
+    def test_a_hold_gone_since_the_launcher_stops_the_build_before_the_project_is_opened(self):
+        world = FakeWorld()
+        with self.assertRaises(continuation.ContinuationRefused) as caught:
+            self.process(world, facts={"started_at": None, "report_file": ""}, registry={"missing": (GAP,)})
+        self.assertIn("is not held by this turn", str(caught.exception))
+        self.assertEqual(world.calls, [])
+
+    def test_a_hold_of_another_turn_stops_the_build_before_the_project_is_opened(self):
+        world = FakeWorld()
+        with self.assertRaises(continuation.ContinuationRefused) as caught:
+            self.process(world, facts={"started_at": None, "report_file": ""},
+                         registry={"other": ("BTY_T2_2023ann",)})
+        self.assertIn(OTHER_HOLD, str(caught.exception))
+        self.assertEqual(world.calls, [])
+
+    def test_a_continuation_handed_no_hold_id_is_refused_before_the_open(self):
+        self.c = a_continuation(self.psx, self.manifest, hold_id="")
+        world = FakeWorld()
+        with self.assertRaises(continuation.ContinuationRefused) as caught:
+            self.process(world, facts={"started_at": None, "report_file": ""})
+        self.assertIn("no hold", str(caught.exception))
+        self.assertEqual(world.calls, [])
+
+    def test_step1_exits_2_when_the_hold_is_gone(self):
+        step1 = self.step1
+        world = FakeWorld()
+        rows, holds = held_registry(missing=(GAP,))
+        env = {continuation.ENV_NAME: continuation.to_env(self.c)}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.multiple(step1, check_temp_free_space=mock.DEFAULT, acquire_project_lock=mock.DEFAULT,
+                                    setup_gpu=mock.DEFAULT, checkpoint_pause=mock.DEFAULT), \
+                mock.patch.object(step1, "Metashape", world.module()), \
+                mock.patch.object(step1, "frame_model_dirs", return_value=list(BUILT + (GAP,))), \
+                mock.patch.object(step1, "get_transect_status",
+                                  side_effect=lambda tid: {"Step 1 complete": "True" if tid in BUILT else "False"}), \
+                mock.patch.object(step1.registry_client, "configure"), \
+                mock.patch.object(step1.registry_client, "all_rows", return_value=rows), \
+                mock.patch.object(step1.registry_client, "all_fact_sections_by_id", return_value=holds), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(SystemExit) as caught:
+                step1.main()
+        self.assertEqual(caught.exception.code, step1.CONTINUATION_REFUSED_EXIT)
+        self.assertIn("is not held by this turn", out.getvalue())
+        self.assertEqual(world.calls, [])
+
+    def test_a_way_back_gone_since_the_launcher_saves_nothing(self):
+        (self.manifest.parent / SAVED_FOLDER / f"{STEM}.psx").unlink()
+        world = FakeWorld()
+        with self.assertRaises(continuation.ContinuationRefused) as caught:
+            self.process(world, facts={"started_at": None, "report_file": ""})
+        self.assertIn("saved copy", str(caught.exception))
+        self.assertNotIn("save", [call[0] for call in world.calls])
+
+    def test_the_result_step1_writes_names_the_way_back(self):
+        block = {"project": str(self.psx), "before_record": str(self.manifest),
+                 "saved_copies": continuation.saved_copies(self.c)}
+        context = {"run": {"id": "run_20261231_090000", "started_at": "2026-12-31T09:00:00-04:00"}, "code": {},
+                   "continuation": block}
+        environ = {tpr.CONTEXT_ENV: tpr.context_to_env(context)}
+        path = tpr.record_proven_build(str(self.folder), GAP, str(self.psx), environ=environ, say=lambda line: None)
+        self.assertEqual(tpr.read_result(path)["continuation"], block)
 
     def test_continuation_target_is_the_named_project(self):
         step1 = self.step1
