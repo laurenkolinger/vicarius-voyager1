@@ -828,9 +828,11 @@ A time point's save is checked by reopening the project before the registry says
 | What you see | Cause | What to do |
 |---|---|---|
 | Exit code 42 | The run paused | Start the same selection again (`src/run_phase1.py` line 152). |
+| Exit code 1 | The run stopped on an error it printed after `ERROR`, or it was started with no `--yes` and no terminal to answer the confirmation | Read the printed sentence and the console log; for the second case start again with `--yes` (`src/run_phase1.py` lines 257, 2042 and 2398). |
+| Exit code 2 | A continuation was refused before anything was opened | Read the sentence; the project is left exactly as its last save had it (`src/run_phase1.py` line 178; `src/step1.py` line 113). |
 | `Step 1 save verification failed` in `status.csv` | The saved project did not hold the time point's chunk | Rerun the time point with `--force` after reading the console log (`src/step1.py` line 2125). |
 | `skipped: manual edits present; use --force to rebuild` | A chunk holding hand edits is not rebuilt without force | Rebuild only on purpose (Gotchas and troubleshooting). |
-| A result with outcome `refused` and a reason code | Step 0 refused the recording (parts, missing, unreadable, folder unreachable) | Fix the recording, then start again (The result of each time point). |
+| A result with outcome `refused` and a reason code | Step 0 refused the recording (parts, missing, unreadable, folder unreachable) | Fix the recording, then start again (The result of each time point). A refused or failed step 0 sets the row's `stage` to `failed` and appends a note with step 0's sentence; `Step 0 complete` is not set, so a later run tries the time point again (`src/step0.py` lines 365 to 374, 937 and 939). |
 | The build refuses over cards | The mask would use a card outside the grant | Read the sentence and start again when the traffic matrix allows (The card check before a build). |
 | A step is skipped for disk | Less than `processing.min_free_disk_gb` GiB free | Free room, or ask the driver to clear (`src/run_phase1.py` line 852). |
 | The refusal names the processing lock | Another step holds the folder | Wait; see Gotchas and troubleshooting. |
