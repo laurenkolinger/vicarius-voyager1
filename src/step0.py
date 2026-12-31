@@ -44,6 +44,7 @@ every timepoint failed. A timepoint that fails is closed out in the registry
 with stage="failed" and a note, so the atlas stops counting it as live.
 """
 
+import errno
 import os
 import pwd
 import sys
@@ -69,8 +70,9 @@ import frame_record
 import manifest
 import registry_client
 import videos
-from step0_naming import (RecordingFolderMissing, RecordingFolderNotReadable, RecordingFolderUnreachable,
-                         RecordingMissing, RecordingNotReadable, effective_frame_count, folder_not_readable_refusal,
+from step0_naming import (RecordingFolderLinkLoop, RecordingFolderMissing, RecordingFolderNotReadable,
+                         RecordingFolderUnreachable, RecordingMissing, RecordingNotReadable, disk_not_connected_refusal,
+                         effective_frame_count, folder_not_readable_refusal, link_loop_refusal,
                          frame_output_pattern, identity_for, lone_part_note, missing_folder_refusal,
                          missing_recording_refusal, names_a_single_part, recording_not_readable_refusal,
                          refusal_reason, unreachable_folder_refusal)
@@ -136,7 +138,10 @@ def _probe_recording(readable_id, path):
 
     ffprobe always fails on a file that does not exist; its own message
     names the path but not what to do. Checked in this order, each with
-    its sentence from step0_naming: a folder on the way that the account
+    its sentence from step0_naming: a disk the path sits on that is not
+    mounted (RecordingFolderUnreachable, naming the mount, see
+    _unmounted_mount), a link on the way that points back to itself
+    (RecordingFolderLinkLoop, naming the link), a folder on the way that the account
     Voyager 1 runs as may not read (RecordingFolderNotReadable, naming that
     folder and the account), a recording that is there but may not be read
     (RecordingNotReadable), a folder that is there without the file
@@ -149,6 +154,12 @@ def _probe_recording(readable_id, path):
         return videos.probe(path)
     except Exception as exc:
         folder = os.path.dirname(path) or "."
+        mount = _unmounted_mount(folder)
+        if mount is not None:
+            raise RecordingFolderUnreachable(disk_not_connected_refusal(readable_id, path, mount)) from exc
+        link = _looping_link(folder)
+        if link is not None:
+            raise RecordingFolderLinkLoop(link_loop_refusal(readable_id, path, link)) from exc
         blocked = _first_unreadable_folder(folder)
         if blocked is not None:
             raise RecordingFolderNotReadable(
@@ -162,6 +173,91 @@ def _probe_recording(readable_id, path):
         if _folder_unreachable(folder):
             raise RecordingFolderUnreachable(unreachable_folder_refusal(readable_id, path)) from exc
         raise RecordingFolderMissing(missing_folder_refusal(readable_id, path)) from exc
+
+
+FSTAB_PATH = "/etc/fstab"
+MOUNTINFO_PATH = "/proc/self/mountinfo"
+# fstab fields: device, mount point, ...; mountinfo fields: id, parent, major:minor, root, mount point, ...
+FSTAB_MOUNT_FIELD = 1
+MOUNTINFO_MOUNT_FIELD = 4
+MOUNT_TABLE_MAX_BYTES = 1024 * 1024
+
+
+def _read_fstab():
+    """The text of /etc/fstab (at most MOUNT_TABLE_MAX_BYTES)."""
+    with open(FSTAB_PATH, encoding="utf-8", errors="replace") as handle:
+        return handle.read(MOUNT_TABLE_MAX_BYTES)
+
+
+def _read_mountinfo():
+    """The text of /proc/self/mountinfo (at most MOUNT_TABLE_MAX_BYTES)."""
+    with open(MOUNTINFO_PATH, encoding="utf-8", errors="replace") as handle:
+        return handle.read(MOUNT_TABLE_MAX_BYTES)
+
+
+def _unescape_mount(field):
+    """A mount point as both tables write it, with a space, tab, newline or backslash as an octal escape (\\040)."""
+    for code in ("040", "011", "012", "134"):
+        field = field.replace("\\" + code, chr(int(code, 8)))
+    return field
+
+
+def _mount_points(text, field):
+    """The absolute mount points in one table's text, column `field`; lines that do not read are skipped."""
+    points = set()
+    for line in str(text).splitlines():
+        parts = line.split()
+        if not parts or parts[0].startswith("#") or len(parts) <= field:
+            continue
+        point = _unescape_mount(parts[field])
+        if os.path.isabs(point):
+            points.add(os.path.normpath(point))
+    return points
+
+
+def _unmounted_mount(folder):
+    """The mount point /etc/fstab names for folder that is not mounted now, or None.
+
+    The deepest mount point at or above folder that /etc/fstab names is
+    looked up in /proc/self/mountinfo; when it is not there, its disk is not
+    connected. Tables that cannot be read give None, and the other checks
+    decide as before.
+    """
+    try:
+        named, mounted = _mount_points(_read_fstab(), FSTAB_MOUNT_FIELD), _mount_points(
+            _read_mountinfo(), MOUNTINFO_MOUNT_FIELD)
+    except (OSError, ValueError) as exc:  # silent-ok: without the tables the other checks decide, and the line says why
+        logging.info(f"Step 0 could not read the mount tables ({type(exc).__name__}: {exc}); "
+                     "an unmounted disk is not looked for.")
+        return None
+    current = os.path.normpath(os.path.abspath(folder))
+    under = [point for point in named
+             if point != os.sep and (current == point or current.startswith(point.rstrip(os.sep) + os.sep))]
+    if not under:
+        return None
+    deepest = max(under, key=len)
+    return None if deepest in mounted else deepest
+
+
+def _looping_link(folder):
+    """The first link, from the top down, on the way into folder that points back to itself, or None."""
+    current = os.path.abspath(folder)
+    chain = []
+    while True:
+        chain.append(current)
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    for candidate in reversed(chain):
+        if not os.path.islink(candidate):
+            continue
+        try:
+            os.stat(candidate)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return candidate
+    return None
 
 
 def _account():

@@ -125,6 +125,7 @@ RECORDING_FOLDER_UNREACHABLE = "recording_folder_unreachable"
 RECORDING_FOLDER_MISSING = "recording_folder_missing"
 RECORDING_FOLDER_NOT_READABLE = "recording_folder_not_readable"
 RECORDING_NOT_READABLE = "recording_not_readable"
+RECORDING_FOLDER_LINK_LOOP = "recording_folder_link_loop"
 # Who started the run: VOYAGER1_STARTED_BY=driver is the driver's own word for it.
 STARTED_BY_ENV = "VOYAGER1_STARTED_BY"
 DRIVER = "driver"
@@ -168,6 +169,12 @@ class RecordingNotReadable(RecordingMissing):
     """Step 0 refuses a time point whose recording is there but may not be read; `code` is RECORDING_NOT_READABLE."""
 
     code = RECORDING_NOT_READABLE
+
+
+class RecordingFolderLinkLoop(RecordingMissing):
+    """Step 0 refuses a time point when a link on the way to its recording points back to itself."""
+
+    code = RECORDING_FOLDER_LINK_LOOP
 
 
 def started_by_driver(environ=None):
@@ -313,6 +320,30 @@ def recording_not_readable_refusal(readable_id, path, account):
     return (f"{readable_id} was not extracted because the account {account} that Voyager 1 runs as may not read its "
             f"recording {name} in {folder or '.'}, so give {account} read access to that file and run this time "
             "point again.")
+
+
+def disk_not_connected_refusal(readable_id, path, mount):
+    """The one sentence step 0 gives when the disk a recording sits on is not mounted.
+
+    The mount folder of a disk that is not mounted is an empty folder on
+    the system disk, so the sentence never offers it as a place for the
+    recording.
+
+    Example:
+        disk_not_connected_refusal("MRS_T1_2023ann", "/mnt/tear/3d/v/X.MOV", "/mnt/tear") gives
+        "MRS_T1_2023ann was not extracted because the disk that holds its recording X.MOV, /mnt/tear,
+        is not connected, so connect that disk at /mnt/tear and run this time point again."
+    """
+    name = os.path.basename(str(path))
+    return (f"{readable_id} was not extracted because the disk that holds its recording {name}, {mount}, is not "
+            f"connected, so connect that disk at {mount} and run this time point again.")
+
+
+def link_loop_refusal(readable_id, path, link):
+    """The one sentence step 0 gives when a link on the way to a recording points back to itself (directly or in a loop)."""
+    name = os.path.basename(str(path))
+    return (f"{readable_id} was not extracted because the link {link}, on the way to its recording {name}, points "
+            "back to itself, so correct that link and run this time point again.")
 
 
 def refusal_reason(exc):
