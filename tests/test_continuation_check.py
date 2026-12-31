@@ -617,6 +617,13 @@ class WayBackRefusalTests(_Project):
         sentence = self.refused("saved copy", manifest=manifest)
         self.assertIn("project.zip", sentence)
 
+    def test_a_saved_copy_of_the_same_size_and_other_bytes_is_named_by_its_fingerprint(self):
+        manifest = write_manifest(self.psx)
+        copy = self.saved(manifest, "status.csv")
+        copy.write_bytes(copy.read_bytes()[:-1] + b"X")
+        sentence = self.refused("saved copy", manifest=manifest)
+        self.assertIn("does not match the before record (its SHA-256), so it is no way back", sentence)
+
     def test_a_saved_copy_that_is_a_link_is_refused(self):
         manifest = write_manifest(self.psx)
         copy = self.saved(manifest, "status.csv")
