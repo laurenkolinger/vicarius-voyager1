@@ -85,7 +85,7 @@ The folder holds seven things and nothing else:
 | `console/` | One log file per step run, `step0_{YYYYMMDD_HHMMSS}.log` and `step1_{YYYYMMDD_HHMMSS}.log`. The atlas tails the newest of these. Beside them, one `{readable_id}.heartbeat.json` per timepoint step 1 has built (see The heartbeat of a build, below). |
 | `frames/` | One subfolder per timepoint, named by readable id, holding frames named after the source video, and beside each subfolder its frame record, `<readable id>.frame_record.json` (see The frame record, below). |
 | `reports/` | One `{readable_id}_step1.pdf` per timepoint, written by `chunk.exportReport`. |
-| `results/` | One `{readable_id}.json` per timepoint, its result: built, refused or failed, at which stage and why (see The result of each time point, below). |
+| `results/` | One `{readable_id}.json` per timepoint this folder's runs built or tried, its result: built, refused or failed, at which stage and why (see The result of each time point, below). |
 | the psx bundle | `{SITE}_{T#}_{first}_{last}.psx` plus its `{SITE}_{T#}_{first}_{last}.files` directory, at the top level of the folder. |
 
 Three hidden runtime files also appear; none of them is a product: `.venv/` (the Python 3.9 environment step 0 runs under, built once per folder), `.processing.lock` (the exclusive flock that stops two steps running against one folder), and `.pause_requested` while a pause is pending.
@@ -100,31 +100,39 @@ When the frames of a time point are drawn again (after a rewind, or a run with f
 
 ### The result of each time point
 
-When the outcome of a time point is final, the launcher (`src/run_phase1.py`) writes `results/<readable id>.json` in its processing folder, in one rename, so the driver can tell three built from four asked without reading a console. `src/time_point_result.py` holds the contract, the decision and the reader. The fields:
+Every time point a run is asked for gets one file, `results/<readable id>.json`, written in one rename, that says built, refused or failed, at which stage, why, and which run wrote it. `src/time_point_result.py` holds the contract, the decision and the reader.
+
+Where the file goes. A run writes results only into folders it owns: the processing folder it prepared and locked for the time point, or, for a time point skipped or refused before any folder was prepared (no local video folder, a manual edit Voyager 1 may not rebuild, a sibling held, step 1 already finished it, a lock another process holds), the run's own record folder, `inprocess/run_<YYYYMMDD_HHMMSS>/results/`. Nothing is written into an edit bench, an old staging folder or a folder another job has locked. A run started with no `--ids`, `--site` or `--transect` asks for no time point by name, so its skips are said on the console and get no file.
+
+When built is written. Step 1 writes the built result the moment its own check reopens the saved project and finds the time point's chunk with its model and texture, before it starts the next time point. The launcher writes the other outcomes when they are final. A built result is never replaced by a later result of the same run: when step 1 builds three time points in one call and then stops on the fourth, the files read three built and one failed. A time point the run did not reach is judged on the evidence first, and reads "not reached" only when its build never began.
+
+The fields (schema `voyager1_time_point_result`, version 2):
 
 | Field | What it holds |
 |---|---|
-| `schema`, `schema_version` | `voyager1_time_point_result`, `1` |
+| `schema`, `schema_version` | `voyager1_time_point_result`, `2` |
 | `short_id` | the time point, the same as the file name |
 | `outcome` | `built`, `refused` or `failed` |
 | `stage` | where it was decided: `preparation`, `extraction` or `build` |
 | `reason` | empty for built, otherwise one sentence |
+| `reason_code` | a stable code beside the sentence, such as `recording_in_parts`, or empty |
 | `written_at` | ISO 8601 with the -04:00 offset |
-| `run_id`, `run_folder` | the driver's run id, and the run record folder under `inprocess/` |
+| `run` | `id`: `VOYAGER1_RUN_ID` when the caller set it, otherwise the run folder's own id (the `id` in its `project.json`, else the folder's name); `started_at`: when the run started, ISO 8601 with its offset |
+| `setup_run_id`, `run_folder` | the `--run-id` of the Voyager 1 setup page, and the run record folder under `inprocess/` |
 | `code_commit`, `code_dirty` | the commit the run used, and whether the module folder had unsaved changes (null when unknown) |
-| `processing_folder` | the absolute path of the folder |
+| `processing_folder` | the absolute path of the time point's processing folder |
 | `extraction` | `status` (`ok`, `refused`, `failed`, `not_run`), `frames` (count in `frames/<readable id>/`), `frame_record` (its path or null) |
-| `build` | `status` (`ok`, `failed`, `not_run`), `exit_code`, `psx`, `chunk_in_project` (true, false or null), `step1_status` (the registry's word) |
+| `build` | `status` (`ok`, `failed`, `not_run`), `exit_code`, `psx`, `chunk_in_project` (true, false or null), `step1_status` (`complete` in a built result, otherwise the registry's word), `proven_by` (`step1`, `launcher` or null) |
 
-The evidence decides, never an exit code alone. A time point is built only when its registry row reads step 1 complete and a chunk with its label is in the saved project, read from the project's own zip files without Metashape. A row step 0 refused or failed carries step 0's own sentence as its reason. A time point the launcher declined (low disk, a lock held by another process, a selection skip) is refused at preparation, or at build when the disk ran low after extraction. A time point the selection skipped because step 1 finished it earlier is judged on the same evidence, so a rerun reports it built without rebuilding it.
+The evidence decides, never an exit code alone. A time point is built when step 1's own check found its saved chunk, or when its registry row reads step 1 complete and a chunk with its label is in the saved project, read from the project's own zip files without Metashape. A row step 0 refused or failed carries step 0's own sentence as its reason, and its code when step 0 gave one. A time point the launcher declined is refused at preparation, or at build when the disk ran low after extraction.
 
-A reader counts only a readable `built` result written no earlier than the run it started (`time_point_result.summarize`). A missing file is a gap: Voyager 1 stopped before the outcome was final (the ten-hour limit, a pause, a crash on an earlier time point). A result that cannot be written is said on the console and the run goes on.
+The reader, `time_point_result.summarize`, takes the time points asked for, the folders to look in, and the run id the caller passed (`run_id`) or the time it started the run (`not_before`), or both; with neither it refuses, because a result of an earlier run would count as this run's. A file of another run, or one written before the start (to the whole second), is stale; a file that does not read (a time with no offset, deep nesting, bytes that are not UTF-8) is unreadable. Both are named apart, with their reasons, and never counted. A missing file means the time point's outcome was never final (the ten-hour limit, a pause, a crash). A result that cannot be written is said on the console and the run goes on.
 
 ### The heartbeat of a build
 
-While step 1 builds a time point it keeps `console/<readable id>.heartbeat.json` up to date, so a watcher can tell a build that is working from one that is silent or not moving without reading Metashape's text. `src/heartbeat.py` writes it in one rename at every stage change and every new Metashape call, and otherwise at most once a minute. It holds the process id and the attempt (one more for each later process that builds the same time point), when the build began, the stage word the registry also gets, the Metashape call under way and how many times it has begun in this process, the gap fill round, the whole percent Metashape last reported, the aligned and total cameras, when any of these last moved, and when a time point was last saved and read back. A time point is saved only when it is finished, so everything since that checkpoint is lost if the build stops.
+While step 1 builds a time point it keeps `console/<readable id>.heartbeat.json` up to date (schema `voyager1_heartbeat`, version 2), so a slow build can be told from a hang without reading Metashape's text. `src/heartbeat.py` replaces it in one rename and never more than once a minute: a change inside the minute waits and is written by the first event after it. It is runtime state, not a product. It holds the process id and the attempt (`VOYAGER1_ATTEMPT` when the caller passes it, otherwise one more for each later process that builds the time point in the same folder), when the build began, the stage word the registry also gets, the Metashape call under way and how many times it has begun again in this process, the gap fill round, the whole percent Metashape last reported, the aligned and total cameras, when any of these last moved, when the time point was saved and read back, and the processor time the build process and its children have used, read from `/proc`, with whether it moved since the last write.
 
-`heartbeat.assess` is the reader: ended when the process is gone, silent when nothing was written for 10 minutes, stalled when the file is fresh but nothing has moved for 60 minutes, else working, with the elapsed time, the time since the last change and since the checkpoint, and whether a time limit the reader names is passed. A build over the limit whose verdict is working was still advancing. The limits are the reader's; nothing here stops a build. The gap fill also says its going-in count (aligned, unaligned, rounds allowed) before its first round.
+`heartbeat.assess` is the reader: finished when the time point was saved and verified, ended when the process is gone, working while progress moved within the stall limit (60 minutes unless the reader names another), and past it slow when processor time still advanced, stalled when neither progress nor processor time moved, and no_progress when processor time cannot be read. The reader also reads the live processor time from `/proc`, so a Metashape call that reports nothing for hours still reads slow while it computes. Each verdict carries the minutes since the last progress and since processor time last moved, the elapsed time, the time since the checkpoint, and whether a time limit the reader names is passed. The limits are the reader's; the heartbeat only measures and never stops, pauses or ends a build. A heartbeat file that does not read is set aside as `<name>.unreadable-<YYYYMMDD-HHMMSS>` and a fresh one starts. The gap fill also says its going-in count (aligned, unaligned, rounds allowed) before its first round.
 
 ### psx range naming and rename on append
 
