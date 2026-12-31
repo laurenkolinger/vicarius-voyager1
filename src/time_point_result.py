@@ -150,6 +150,20 @@ def as_ast_text(text) -> str:
     return when.astimezone(AST).strftime("%Y-%m-%d %H:%M AST") if when else str(text)
 
 
+def _two_times(first: datetime.datetime, second: datetime.datetime) -> tuple:
+    """Two times as a person reads them side by side: to the minute, or to the second when they share a minute.
+
+    Example:
+        05:00:12 and 05:00:30 read "2026-12-31 05:00:12 AST" and
+        "2026-12-31 05:00:30 AST"; 04:41:12 and 05:00:30 read
+        "2026-12-31 04:41 AST" and "2026-12-31 05:00 AST".
+    """
+    first, second = first.astimezone(AST), second.astimezone(AST)
+    shape = "%Y-%m-%d %H:%M:%S AST" if first.strftime("%Y%m%d%H%M") == second.strftime("%Y%m%d%H%M") \
+        else "%Y-%m-%d %H:%M AST"
+    return first.strftime(shape), second.strftime(shape)
+
+
 # --- the run a result belongs to ---------------------------------------------
 
 
@@ -614,8 +628,9 @@ def _stale_reason(result: Mapping, short_id: str, run_id: Optional[str],
             when = aware_time(stamp).replace(microsecond=0)
             if when < not_before:
                 what = "was written" if field == "written" else "comes from a run that started"
-                return _sentence(f"The only result for {short_id} {what} at {as_ast_text(stamp)}, before this "
-                                 f"run started at {not_before.astimezone(AST).strftime('%Y-%m-%d %H:%M:%S AST')}")
+                then, start = _two_times(when, not_before)
+                return _sentence(f"The only result for {short_id} {what} at {then}, before this "
+                                 f"run started at {start}")
     return ""
 
 

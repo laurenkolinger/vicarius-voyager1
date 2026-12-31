@@ -564,6 +564,22 @@ class ReaderTests(_Folder):
         self.assertEqual(tpr.as_ast_text("2026-12-31T09:15:42+00:00"), "2026-12-31 05:15 AST")
         self.assertEqual(tpr.as_ast_text("not a time"), "not a time")
 
+    def test_a_stale_reason_shows_minutes_and_seconds_only_inside_one_minute(self):
+        folder = self.folder
+        start = "2026-12-31T05:00:30-04:00"
+        run = {"id": "batch_20261231-044000_turn001", "started_at": "2026-12-31T04:40:00-04:00"}
+        tpr.write_result(folder, built_result("BTY_T1_2023ann", folder, run=run,
+                                              written_at="2026-12-31T05:00:12-04:00"))
+        tpr.write_result(folder, built_result("BTY_T1_2024ann", folder, run=run,
+                                              written_at="2026-12-31T04:41:12-04:00"))
+        stale = tpr.summarize(["BTY_T1_2023ann", "BTY_T1_2024ann"], {"BTY_T1_2023ann": folder,
+                                                                    "BTY_T1_2024ann": folder},
+                              not_before=start)["stale"]
+        self.assertIn("written at 2026-12-31 05:00:12 AST, before this run started at 2026-12-31 05:00:30 AST",
+                      stale["BTY_T1_2023ann"])
+        self.assertIn("written at 2026-12-31 04:41 AST, before this run started at 2026-12-31 05:00 AST",
+                      stale["BTY_T1_2024ann"])
+
 
 # --- through the launcher ----------------------------------------------------
 
