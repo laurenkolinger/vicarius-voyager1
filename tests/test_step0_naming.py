@@ -139,12 +139,22 @@ class IdentityForTests(unittest.TestCase):
         text = str(caught.exception)
         self.assertEqual(
             text,
-            "BTY_T2_2024_pbl was not extracted because its recording is still in 4 parts "
-            "(TCRMP20240417_demo_BTY_T2_1.MP4 to TCRMP20240417_demo_BTY_T2_4.MP4), and the driver's "
-            "intake joins the parts into one recording before frames are extracted.")
+            "BTY_T2_2024_pbl was not extracted because its recording is in 4 parts "
+            "(TCRMP20240417_demo_BTY_T2_1.MP4 to TCRMP20240417_demo_BTY_T2_4.MP4) that have not been "
+            "joined into one file, and Voyager 1 does not build from parts.")
         self.assertEqual(text.count(". "), 0)
-        for jargon in ("original_videos", "step0", "multi-part", "atlasprep", ";"):
+        # Only what Voyager 1 knows: nothing about what another part of VICARIUS does or will do.
+        for jargon in ("original_videos", "step0", "multi-part", "atlasprep", ";", "driver", "intake", "will"):
             self.assertNotIn(jargon, text)
+        self.assertEqual(caught.exception.code, "recording_in_parts")
+
+    def test_the_refusal_note_carries_a_stable_reason_code_beside_the_sentence(self):
+        row = {"original_videos": "A_1.MP4;A_2.MP4", "readable_id": "MRS_T1_2023ann"}
+        with self.assertRaises(ValueError) as caught:
+            step0_naming.identity_for(row=row, tcrmp=True)
+        note = step0_naming.refusal_reason(caught.exception)
+        self.assertTrue(note.startswith("[recording_in_parts] MRS_T1_2023ann was not extracted"), note)
+        self.assertEqual(step0_naming.refusal_reason(ValueError("plain")), "plain")
 
     def test_multi_part_refusal_ignores_empty_parts(self):
         row = {"original_videos": "A_1.MP4;;A_2.MP4; ", "readable_id": "MRS_T1_2023ann"}

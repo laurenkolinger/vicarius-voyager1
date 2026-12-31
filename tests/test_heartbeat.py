@@ -46,13 +46,30 @@ class Clock:
         self.seconds += seconds
 
 
+class Cpu:
+    """A stand-in processor clock: seconds of processor time a build has used, moved by the test."""
+
+    def __init__(self):
+        self.seconds = 100.0
+
+    def read(self, pid):
+        return self.seconds
+
+
 class _Beat(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.mkdtemp(prefix="beat_")
         self.addCleanup(shutil.rmtree, self.folder, True)
         self.clock = Clock()
+        self.cpu = Cpu()
         self.path = heartbeat.heartbeat_path(os.path.join(self.folder, "console"), ID)
-        self.beat = heartbeat.Heartbeat(self.path, ID, clock=self.clock.tick, now=self.clock.now)
+        self.beat = heartbeat.Heartbeat(self.path, ID, clock=self.clock.tick, now=self.clock.now,
+                                        cpu=self.cpu.read, environ={})
+
+    def assess(self, path=None, **kw):
+        kw.setdefault("now", self.clock.now())
+        kw.setdefault("cpu", self.cpu.read)
+        return heartbeat.assess(path or self.path, **kw)
 
     def read(self):
         with open(self.path, encoding="utf-8") as handle:
@@ -68,20 +85,39 @@ class HeartbeatFileTests(_Beat):
         self.assertEqual(state["pid"], os.getpid())
         self.assertEqual(os.listdir(os.path.dirname(self.path)), [os.path.basename(self.path)])
 
-    def test_writes_wait_a_minute_between_stage_changes(self):
+    def test_writes_wait_a_minute_even_for_stage_changes(self):
         self.beat.phase("aligning")
         self.beat.progress("Aligning cameras for BTY_T1_2023ann", 2.0)
-        self.assertEqual(self.read()["sub_step"], "Aligning cameras for BTY_T1_2023ann",
-                         "a new Metashape call is written at once")
+        self.assertEqual(self.read()["sub_step"], "", "a change inside the minute waits")
         self.clock.advance(30)
-        self.beat.progress("Aligning cameras for BTY_T1_2023ann", 3.2)
-        self.assertEqual(self.read()["percent"], 2, "a percent 30 s after the last write must wait")
-        self.clock.advance(31)
-        self.beat.progress("Aligning cameras for BTY_T1_2023ann", 3.9)
-        self.assertEqual(self.read()["percent"], 3)
-        self.clock.advance(1)
         self.beat.phase("filtering")
-        self.assertEqual(self.read()["phase"], "filtering", "a stage change is written at once")
+        self.assertEqual(self.read()["phase"], "aligning", "a stage change inside the minute waits too")
+        self.clock.advance(31)
+        self.beat.progress("Filtering", 3.9)
+        state = self.read()
+        self.assertEqual((state["phase"], state["sub_step"], state["percent"]), ("filtering", "Filtering", 3))
+
+    def test_at_most_one_write_in_any_minute(self):
+        """D8: the busiest minute of the 2026-12-29 replay held 4 writes; none may hold more than 1."""
+        writes = []
+        real_replace = os.replace
+
+        def counted(src, dst):
+            writes.append(self.clock.seconds)
+            return real_replace(src, dst)
+
+        with mock.patch.object(heartbeat.os, "replace", side_effect=counted):
+            for second in range(0, 600):
+                self.clock.seconds = float(second)
+                if second % 15 == 0:
+                    self.beat.phase(("report", "saving", "verifying", "matching")[(second // 15) % 4])
+                self.beat.sub_step(f"Call {second % 7}")
+                self.beat.progress(f"Call {second % 7}", second % 100)
+                if second == 300:
+                    self.beat.checkpoint()
+        self.assertGreater(len(writes), 5)
+        for first, second in zip(writes, writes[1:]):
+            self.assertGreaterEqual(second - first, heartbeat.MIN_WRITE_INTERVAL_S, writes)
 
     def test_a_crawl_keeps_writing_but_stops_changing(self):
         self.beat.phase("aligning")
@@ -91,15 +127,23 @@ class HeartbeatFileTests(_Beat):
         changed = self.read()["last_change_at"]
         for _ in range(270):               # 4.5 hours of callbacks at 4.x percent, one a minute
             self.clock.advance(60)
+            self.cpu.seconds += 900        # 15 cores busy: matching that has not yet moved the percent
             self.beat.progress("Gap fill round 1 for BTY_T1_2023ann", 4.6)
         state = self.read()
         self.assertEqual(state["last_change_at"], changed)
         self.assertEqual(state["written_at"], self.clock.now().isoformat())
         self.assertEqual((state["round"], state["percent"], state["cameras"]), (1, 4, {"aligned": 203, "total": 1000}))
-        verdict = heartbeat.assess(self.path, now=self.clock.now())
-        self.assertEqual(verdict["verdict"], "stalled")
-        self.assertIn("alive but has not moved for 270 min (aligning, Gap fill round 1 for BTY_T1_2023ann at 4%)",
-                      verdict["sentence"])
+        self.assertIs(state["cpu_advanced"], True)
+        verdict = self.assess()
+        self.assertEqual(verdict["verdict"], "slow")
+        self.assertIn("is slow: no progress for 270 min (since 2026-12-28 19:54 AST), but its processor time "
+                      "advanced", verdict["sentence"])
+        self.assertIn("(aligning, Gap fill round 1 for BTY_T1_2023ann at 4%)", verdict["sentence"])
+        later = self.clock.now() + datetime.timedelta(minutes=70)
+        hung = self.assess(now=later)
+        self.assertEqual(hung["verdict"], "stalled")
+        self.assertIn("has stalled: no progress for 340 min (since 2026-12-28 19:54 AST) and no processor time "
+                      "for 70 min (since 2026-12-29 00:24 AST)", hung["sentence"])
 
     def test_a_whole_percent_move_is_a_change(self):
         self.beat.phase("aligning")
@@ -140,7 +184,10 @@ class HeartbeatFileTests(_Beat):
             self.clock.advance(120)
             beat.progress("Building", 50)
         self.assertEqual(len(caught.records), 1)
-        self.assertIn("could not be kept", caught.records[0].getMessage())
+        message = caught.records[0].getMessage()
+        self.assertIn("could not be kept", message)
+        for claim in ("watcher", "driver", "atlas"):
+            self.assertNotIn(claim, message)
 
     def test_short_ids_that_would_leave_the_folder_are_refused(self):
         for bad in ("", "../x", "a/b", ".hidden", None):
@@ -150,15 +197,56 @@ class HeartbeatFileTests(_Beat):
 
 
 class AssessTests(_Beat):
-    def test_working_silent_and_stalled(self):
+    def test_a_quiet_file_is_working_slow_or_stalled_by_progress_and_processor_time(self):
+        """V07: a call that reports nothing for a while is not a verdict; progress and processor time are."""
         self.beat.phase("mesh")
+        self.clock.advance(60)
         self.beat.progress("Building mesh for X", 40)
-        self.assertEqual(heartbeat.assess(self.path, now=self.clock.now())["verdict"], "working")
         later = self.clock.now() + datetime.timedelta(minutes=11)
-        verdict = heartbeat.assess(self.path, now=later)
-        self.assertEqual(verdict["verdict"], "silent")
-        self.assertIn("has written nothing for 11 min (mesh, Building mesh for X at 40%)", verdict["sentence"])
-        self.assertEqual(heartbeat.assess(self.path, now=later, silent_after_s=3600)["verdict"], "working")
+        quiet = self.assess(now=later)
+        self.assertEqual((quiet["verdict"], quiet["since_write_s"]), ("working", 660))
+        self.cpu.seconds += 50
+        much_later = self.clock.now() + datetime.timedelta(minutes=125)
+        slow = self.assess(now=much_later)
+        self.assertEqual((slow["verdict"], slow["cpu_advanced"]), ("slow", True))
+        self.cpu.seconds += 0.2
+        flat = self.assess(now=much_later, cpu=lambda pid: self.cpu.seconds - 50.2)
+        self.assertEqual(flat["verdict"], "stalled")
+        unknown = self.assess(now=much_later, cpu=lambda pid: None)
+        self.assertEqual(unknown["verdict"], "no_progress")
+        self.assertIn("could not be read", unknown["sentence"])
+
+    def test_cpu_time_is_written_with_each_beat_and_whether_it_moved(self):
+        self.beat.phase("aligning")
+        self.assertEqual((self.read()["cpu_s"], self.read()["cpu_advanced"]), (100.0, None))
+        self.clock.advance(60)
+        self.cpu.seconds += 30
+        self.beat.progress("Aligning cameras for X", 1)
+        self.assertEqual((self.read()["cpu_s"], self.read()["cpu_advanced"]), (130.0, True))
+        self.assertEqual(self.read()["cpu_advanced_at"], self.clock.now().isoformat())
+        self.clock.advance(60)
+        self.beat.progress("Aligning cameras for X", 2)
+        self.assertEqual((self.read()["cpu_s"], self.read()["cpu_advanced"]), (130.0, False))
+
+    def test_processor_time_is_read_from_proc_for_the_process_and_its_children(self):
+        own = heartbeat.process_cpu_seconds(os.getpid())
+        self.assertIsInstance(own, float)
+        self.assertGreater(own, 0)
+        self.assertIsNone(heartbeat.process_cpu_seconds(2 ** 30))
+        for pid in (None, -1, True, "1"):
+            self.assertIsNone(heartbeat.process_cpu_seconds(pid))
+        stat = "4242 (metashape (x) y) S 1 4242 4242 0 -1 4194560 1 0 0 0 250 50 10 5 20 0 40 0 1 1 1"
+        self.assertEqual(heartbeat.parse_stat(stat), {"pid": 4242, "ppid": 1, "ticks": 315})
+        self.assertIsNone(heartbeat.parse_stat("garbage"))
+
+    def test_a_finished_time_point_reads_finished_while_its_sibling_builds(self):
+        self.beat.phase("verifying")
+        self.clock.advance(61)
+        self.beat.checkpoint()
+        later = self.clock.now() + datetime.timedelta(hours=3)
+        verdict = self.assess(now=later)
+        self.assertEqual(verdict["verdict"], "finished")
+        self.assertIn("saved and verified at 2026-12-28 19:55 AST", verdict["sentence"])
 
     def test_the_limits_are_the_reader_s_choice(self):
         self.beat.phase("aligning")
@@ -168,8 +256,8 @@ class AssessTests(_Beat):
         self.clock.advance(5 * 60)
         self.beat.progress("Aligning", 0.5)
         now = self.clock.now()
-        self.assertEqual(heartbeat.assess(self.path, now=now)["verdict"], "working")
-        self.assertEqual(heartbeat.assess(self.path, now=now, stalled_after_s=30 * 60)["verdict"], "stalled")
+        self.assertEqual(self.assess(now=now)["verdict"], "working")
+        self.assertEqual(self.assess(now=now, stalled_after_s=30 * 60)["verdict"], "stalled")
 
     def test_unreadable_files(self):
         missing = os.path.join(self.folder, "missing.heartbeat.json")
@@ -201,17 +289,17 @@ class AssessTests(_Beat):
         for minute in range(1, 601):
             self.clock.advance(60)
             self.beat.progress("Gap fill round 1 for X", 4 + minute // 30)
-        advancing = heartbeat.assess(self.path, now=self.clock.now(), limit_s=limit - 1)
+        advancing = self.assess(limit_s=limit - 1)
         self.assertEqual((advancing["verdict"], advancing["over_limit"]), ("working", True))
         self.assertEqual(advancing["elapsed_s"], 600 * 60)
         crawl = heartbeat.Heartbeat(os.path.join(self.folder, "crawl.heartbeat.json"), ID,
-                                    clock=self.clock.tick, now=self.clock.now)
+                                    clock=self.clock.tick, now=self.clock.now, cpu=self.cpu.read, environ={})
         crawl.phase("aligning")
         crawl.progress("Gap fill round 1 for X", 4)
         for _ in range(600):
             self.clock.advance(60)
             crawl.progress("Gap fill round 1 for X", 4.5)
-        stalled = heartbeat.assess(crawl.path, now=self.clock.now(), limit_s=limit - 1)
+        stalled = self.assess(crawl.path, limit_s=limit - 1)
         self.assertEqual((stalled["verdict"], stalled["over_limit"]), ("stalled", True))
         self.assertEqual(stalled["since_change_s"], 600 * 60)
 
@@ -221,19 +309,51 @@ class RepeatedWorkAndCheckpointTests(_Beat):
         self.beat.phase("matching")
         self.assertEqual(self.read()["attempt"], 1)
         with mock.patch.object(heartbeat.os, "getpid", return_value=os.getpid() + 1):
-            second = heartbeat.Heartbeat(self.path, ID, clock=self.clock.tick, now=self.clock.now)
-        self.assertEqual(second.state["attempt"], 2)
-        again = heartbeat.Heartbeat(self.path, ID, clock=self.clock.tick, now=self.clock.now)
+            second = heartbeat.Heartbeat(self.path, ID, clock=self.clock.tick, now=self.clock.now, environ={})
+        self.assertEqual((second.state["attempt"], second.state["attempt_source"]), (2, "folder"))
+        again = heartbeat.Heartbeat(self.path, ID, clock=self.clock.tick, now=self.clock.now, environ={})
         self.assertEqual(again.state["attempt"], 1, "the same process keeps its attempt")
 
-    def test_a_broken_earlier_file_starts_at_attempt_one(self):
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        for content in ("{", "[]", '{"attempt": "many"}', ""):
-            with self.subTest(content):
-                with open(self.path, "w") as handle:
+    def test_the_caller_s_attempt_survives_a_flush(self):
+        """After a flush the folder is new; the caller's count is the one that survives."""
+        beat = heartbeat.Heartbeat(self.path, ID, clock=self.clock.tick, now=self.clock.now,
+                                   environ={"VOYAGER1_ATTEMPT": "2"})
+        self.assertEqual((beat.state["attempt"], beat.state["attempt_source"]), (2, "caller"))
+        with self.assertLogs(level="WARNING") as caught:
+            bad = heartbeat.Heartbeat(self.path, ID, clock=self.clock.tick, now=self.clock.now,
+                                      environ={"VOYAGER1_ATTEMPT": "two"})
+        self.assertEqual((bad.state["attempt"], bad.state["attempt_source"]), (1, "folder"))
+        self.assertIn("VOYAGER1_ATTEMPT", caught.records[0].getMessage())
+
+    def test_a_broken_earlier_file_is_set_aside_and_a_fresh_one_starts(self):
+        """D5: the reviewer's inputs, an overflowing number and deep nesting, plus bytes that are not UTF-8."""
+        folder = os.path.dirname(self.path)
+        os.makedirs(folder, exist_ok=True)
+        for content in (b"{", b"[]", b'{"attempt": "many"}', b"", b'{"attempt": 1e999}', b"[" * 60000,
+                        b"\xff\xfe\x00\x01"):
+            with self.subTest(content[:12]):
+                with open(self.path, "wb") as handle:
                     handle.write(content)
-                beat = heartbeat.Heartbeat(self.path, ID, clock=self.clock.tick, now=self.clock.now)
+                with self.assertLogs(level="WARNING") as caught:
+                    beat = heartbeat.Heartbeat(self.path, ID, clock=self.clock.tick, now=self.clock.now, environ={})
                 self.assertEqual(beat.state["attempt"], 1)
+                self.assertEqual(len(caught.records), 1)
+                self.assertIn("set aside", caught.records[0].getMessage())
+                kept = [n for n in os.listdir(folder) if ".unreadable-" in n]
+                self.assertEqual(len(kept), 1, os.listdir(folder))
+                with open(os.path.join(folder, kept[0]), "rb") as handle:
+                    self.assertEqual(handle.read(), content)
+                os.unlink(os.path.join(folder, kept[0]))
+
+    def test_a_rematch_that_reports_progress_is_not_repeated_work(self):
+        """D6: the first gap fill round's rematch reports its own label, then the round's alignment resumes."""
+        self.beat.phase("aligning")
+        self.beat.sub_step("Gap fill round 1 for X", 1)
+        self.beat.progress("Matching unaligned photos again for X", 10)
+        self.beat.progress("Matching unaligned photos again for X", 100)
+        self.beat.progress("Gap fill round 1 for X", 0)
+        self.beat.progress("Gap fill round 1 for X", 4)
+        self.assertEqual((self.beat.state["sub_step"], self.beat.state["repeats"]), ("Gap fill round 1 for X", 0))
 
     def test_a_sub_step_begun_again_counts_as_a_repeat(self):
         self.beat.phase("aligning")
@@ -247,12 +367,21 @@ class RepeatedWorkAndCheckpointTests(_Beat):
     def test_the_checkpoint_is_written_at_once_and_measured(self):
         self.beat.phase("verifying")
         self.assertIsNone(self.read()["last_checkpoint_at"])
-        self.assertIsNone(heartbeat.assess(self.path, now=self.clock.now())["since_checkpoint_s"])
-        self.clock.advance(5)
+        self.assertIsNone(self.assess()["since_checkpoint_s"])
+        self.clock.advance(60)
         self.beat.checkpoint()
         self.assertEqual(self.read()["last_checkpoint_at"], self.clock.now().isoformat())
         later = self.clock.now() + datetime.timedelta(minutes=30)
-        self.assertEqual(heartbeat.assess(self.path, now=later)["since_checkpoint_s"], 1800)
+        self.assertEqual(self.assess(now=later)["since_checkpoint_s"], 1800)
+
+    def test_a_pending_checkpoint_is_written_by_a_sibling_s_next_beat(self):
+        self.beat.phase("verifying")
+        self.clock.advance(5)
+        self.beat.checkpoint()
+        self.assertIsNone(self.read()["last_checkpoint_at"], "inside the minute the checkpoint waits")
+        self.clock.advance(60)
+        heartbeat.flush_pending([self.beat, None])
+        self.assertIsNotNone(self.read()["last_checkpoint_at"])
 
 
 class _Camera:
@@ -353,12 +482,32 @@ class Step1WiringTests(unittest.TestCase):
         self.assertEqual(state["sub_step"], f"Gap fill round 1 for {ID}")
 
     def test_a_heartbeat_that_cannot_be_made_never_stops_the_stage(self):
-        with mock.patch.object(self.step1.registry_client, "stage") as stage, \
-                mock.patch.object(self.step1.heartbeat, "Heartbeat", side_effect=ValueError("bad")):
-            with self.assertLogs(level="WARNING"):
-                self.step1._set_stage(ID, "mesh")
-        stage.assert_called_once_with(ID, 1, "mesh")
-        self.assertIsNone(self.step1._CURRENT_HEARTBEAT["beat"])
+        for error in (ValueError("bad"), OverflowError("1e999"), RecursionError("deep"), UnicodeDecodeError(
+                "utf-8", b"\xff", 0, 1, "invalid start byte")):
+            with self.subTest(type(error).__name__):
+                self.step1._HEARTBEATS.clear()
+                with mock.patch.object(self.step1.registry_client, "stage") as stage, \
+                        mock.patch.object(self.step1.heartbeat, "Heartbeat", side_effect=error):
+                    with self.assertLogs(level="WARNING"):
+                        self.step1._set_stage(ID, "mesh")
+                stage.assert_called_once_with(ID, 1, "mesh")
+                self.assertIsNone(self.step1._CURRENT_HEARTBEAT["beat"])
+
+    def test_step1_writes_the_built_result_the_moment_its_check_finds_the_chunk(self):
+        """D1: the proof, not the launcher's loop, writes built."""
+        import time_point_result as tpr
+        context = {"run": {"id": "batch_X_turn001", "started_at": "2026-12-31T05:00:00-04:00"},
+                   "run_folder": "run_x", "setup_run_id": "", "code": {}}
+        psx = os.path.join(self.project, "BTY_T1.psx")
+        with mock.patch.dict(os.environ, {tpr.CONTEXT_ENV: tpr.context_to_env(context)}):
+            self.step1._record_proven_build(ID, psx)
+        result = tpr.read_result(os.path.join(self.project, "results", f"{ID}.json"))
+        self.assertEqual((result["outcome"], result["build"]["proven_by"], result["run"]["id"]),
+                         ("built", "step1", "batch_X_turn001"))
+        os.unlink(os.path.join(self.project, "results", f"{ID}.json"))
+        with mock.patch.dict(os.environ, {tpr.CONTEXT_ENV: "{"}):
+            self.step1._record_proven_build(ID, psx)
+        self.assertFalse(os.path.exists(os.path.join(self.project, "results", f"{ID}.json")))
 
 
 if __name__ == "__main__":

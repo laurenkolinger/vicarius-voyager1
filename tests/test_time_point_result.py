@@ -34,6 +34,9 @@ import step0_naming  # noqa: E402
 
 AST = datetime.timezone(datetime.timedelta(hours=-4))
 ID = "MRS_T1_2023ann"
+# The run every unit test's result belongs to, and one earlier run.
+RUN = {"id": "batch_20261231-050000_turn001", "started_at": "2026-12-31T05:00:00-04:00"}
+EARLIER_RUN = {"id": "batch_20261201-050000_turn001", "started_at": "2026-12-01T05:00:00-04:00"}
 
 
 def make_psx(folder, labels, name="MRS_T1.psx", chunk_paths=None):
@@ -131,12 +134,17 @@ class ChunkReadingTests(_Folder):
 class NoteTests(unittest.TestCase):
     def test_the_newest_step0_note_wins(self):
         notes = "step 0 failed: old decode error; resumed after interrupted run; step 0 could not start: in parts"
-        self.assertEqual(tpr.step0_note(notes), ("refused", "in parts"))
+        self.assertEqual(tpr.step0_note(notes), ("refused", "in parts", ""))
+
+    def test_the_reason_code_is_read_apart_from_the_sentence(self):
+        notes = "step 0 could not start: [recording_in_parts] X was not extracted because its recording is in 2 parts"
+        self.assertEqual(tpr.step0_note(notes), ("refused", "X was not extracted because its recording is in 2 parts",
+                                                 "recording_in_parts"))
 
     def test_no_step0_note(self):
         for notes in ("", None, "resumed after interrupted run", 7):
             with self.subTest(notes):
-                self.assertEqual(tpr.step0_note(notes), ("", ""))
+                self.assertEqual(tpr.step0_note(notes), ("", "", ""))
 
 
 class DecideTests(_Folder):
@@ -146,6 +154,7 @@ class DecideTests(_Folder):
         return row
 
     def _decide(self, row, exit_code=0, **kw):
+        kw.setdefault("run", RUN)
         return tpr.decide(ID, row, self.folder, tpr.extraction_facts(self.folder, ID), exit_code, **kw)
 
     def test_built_needs_the_chunk_in_the_saved_project(self):
@@ -168,9 +177,10 @@ class DecideTests(_Folder):
 
     def test_a_step0_refusal_is_refused_at_extraction_with_its_sentence(self):
         sentence = step0_naming.multi_part_refusal(ID, "A_1.MP4;A_2.MP4")
-        result = self._decide(self._row(step1_status="", stage="failed", notes=f"step 0 could not start: {sentence}"))
+        note = f"step 0 could not start: [{step0_naming.RECORDING_IN_PARTS}] {sentence}"
+        result = self._decide(self._row(step1_status="", stage="failed", notes=note))
         self.assertEqual((result["outcome"], result["stage"]), ("refused", "extraction"))
-        self.assertEqual(result["reason"], sentence)
+        self.assertEqual((result["reason"], result["reason_code"]), (sentence, "recording_in_parts"))
 
     def test_a_decoder_failure_with_partial_frames_is_failed_at_extraction(self):
         make_frames(self.folder, ID, count=2, record=False)
@@ -219,9 +229,10 @@ class DecideTests(_Folder):
 
     def test_run_facts_are_carried(self):
         result = self._decide(self._row(step1_status=""), exit_code=None, refusal="x",
-                              code={"commit": "e3ade38", "dirty": True}, run_id="R1", run_folder="run_1")
-        self.assertEqual((result["code_commit"], result["code_dirty"], result["run_id"], result["run_folder"]),
+                              code={"commit": "e3ade38", "dirty": True}, setup_run_id="R1", run_folder="run_1")
+        self.assertEqual((result["code_commit"], result["code_dirty"], result["setup_run_id"], result["run_folder"]),
                          ("e3ade38", True, "R1", "run_1"))
+        self.assertEqual((result["schema_version"], result["run"]), (2, RUN))
         result = self._decide(self._row(step1_status=""), exit_code=None, refusal="x", code={"dirty": "yes"})
         self.assertIsNone(result["code_dirty"])
 
@@ -229,7 +240,7 @@ class DecideTests(_Folder):
 class ContractTests(_Folder):
     def _good(self, **kw):
         result = tpr.decide(ID, {"step1_status": ""}, self.folder, {"frames": 0, "frame_record": None}, None,
-                            refusal="Low disk")
+                            refusal="Low disk", run=RUN)
         result.update(kw)
         return result
 
@@ -249,6 +260,10 @@ class ContractTests(_Folder):
             "failed without a reason": self._good(reason=""),
             "reason type": self._good(reason=None),
             "written_at": self._good(written_at="yesterday"),
+            "written_at without its offset": self._good(written_at="2026-12-31T03:00:00"),
+            "no run block": self._good(run=None),
+            "run id blank": self._good(run={"id": "", "started_at": RUN["started_at"]}),
+            "run start without its offset": self._good(run={"id": "R", "started_at": "2026-12-31T05:00:00"}),
             "extraction": self._good(extraction="ok"),
             "not a mapping": ["outcome", "built"],
         }
@@ -333,47 +348,221 @@ class ContractTests(_Folder):
 
 
 class SummarizeTests(_Folder):
-    def _built(self, short_id):
-        result = tpr.decide(short_id, {}, self.folder, {"frames": 0, "frame_record": None}, None, refusal="x")
+    def _built(self, short_id, run=RUN, folder=None):
+        result = tpr.decide(short_id, {}, self.folder, {"frames": 0, "frame_record": None}, None, refusal="x",
+                            run=run)
         result.update(outcome="built", reason="", stage="build",
                       extraction={"status": "ok", "frames": 1, "frame_record": None},
                       build={"status": "ok", "exit_code": 0, "psx": "p", "chunk_in_project": True,
-                             "step1_status": "complete"})
-        tpr.write_result(self.folder, result)
+                             "step1_status": "complete", "proven_by": "launcher"})
+        tpr.write_result(folder or self.folder, result)
 
     def test_three_successful_chunks_and_one_refusal_produce_a_partial_outcome(self):
         ids = ["MRS_T1_2023ann", "MRS_T1_2024ann", "MRS_T1_2025_pbl"]
         for short_id in ids:
             self._built(short_id)
         refused = tpr.decide("MRS_T1_2024_pbl", {"notes": "step 0 could not start: in parts", "step1_status": ""},
-                             self.folder, {"frames": 0, "frame_record": None}, 0)
+                             self.folder, {"frames": 0, "frame_record": None}, 0, run=RUN)
         tpr.write_result(self.folder, refused)
         asked = ["MRS_T1_2023ann", "MRS_T1_2024ann", "MRS_T1_2024_pbl", "MRS_T1_2025_pbl"]
-        summary = tpr.summarize(asked, {i: self.folder for i in asked})
+        summary = tpr.summarize(asked, {i: self.folder for i in asked}, run_id=RUN["id"])
         self.assertEqual((summary["outcome"], summary["built"]), ("partial", ids))
         self.assertEqual(summary["gaps"], {"MRS_T1_2024_pbl": "MRS_T1_2024_pbl refused at extraction: in parts."})
-        self.assertEqual(tpr.summarize([], {})["outcome"], "nothing_built")
+        self.assertEqual(tpr.summarize([], {}, run_id=RUN["id"])["outcome"], "nothing_built")
 
     def test_missing_folder_missing_file_and_stale_results_are_gaps(self):
-        old = tpr.decide(ID, {}, self.folder, {"frames": 0, "frame_record": None}, None, refusal="x")
+        old = tpr.decide(ID, {}, self.folder, {"frames": 0, "frame_record": None}, None, refusal="x",
+                         run=EARLIER_RUN)
         old.update(outcome="built", reason="", written_at="2026-12-01T00:00:00-04:00",
                    extraction={"status": "ok", "frames": 1, "frame_record": None},
-                   build={"status": "ok", "exit_code": 0, "psx": "p", "chunk_in_project": True, "step1_status": "complete"})
+                   build={"status": "ok", "exit_code": 0, "psx": "p", "chunk_in_project": True,
+                          "step1_status": "complete", "proven_by": "launcher"})
         tpr.write_result(self.folder, old)
         summary = tpr.summarize([ID, "MRS_T1_2024ann", "MRS_T1_2025_pbl"],
                                 {ID: self.folder, "MRS_T1_2024ann": self.folder},
                                 not_before="2026-12-31T00:00:00-04:00")
         self.assertEqual(summary["built"], [])
         self.assertIn("before this run started", summary["gaps"][ID])
-        self.assertIn("wrote no readable result", summary["gaps"]["MRS_T1_2024ann"])
-        self.assertIn("no processing folder", summary["gaps"]["MRS_T1_2025_pbl"])
-        self.assertEqual(tpr.summarize([ID], {ID: self.folder})["built"], [ID])
+        self.assertIn("2026-12-01 00:00 AST", summary["gaps"][ID])
+        self.assertEqual(list(summary["stale"]), [ID])
+        self.assertIn("wrote no result", summary["gaps"]["MRS_T1_2024ann"])
+        self.assertIn("no folder", summary["gaps"]["MRS_T1_2025_pbl"])
+        self.assertEqual(tpr.summarize([ID], {ID: self.folder}, run_id=EARLIER_RUN["id"])["built"], [ID])
 
     def test_a_start_time_without_its_offset_is_an_error(self):
         for bad in ("2026-12-31 03:00", "soon"):
             with self.subTest(bad):
-                with self.assertRaises(tpr.ResultError):
+                with self.assertRaises(ValueError):
                     tpr.summarize([ID], {ID: self.folder}, not_before=bad)
+
+
+def built_result(short_id, folder, run=RUN, written_at=None):
+    """A built result of `run` for short_id, as the launcher writes it."""
+    result = tpr.decide(short_id, {}, folder, {"frames": 0, "frame_record": None}, None, refusal="x", run=run)
+    result.update(outcome="built", reason="", stage="build",
+                  extraction={"status": "ok", "frames": 1, "frame_record": None},
+                  build={"status": "ok", "exit_code": 0, "psx": "p", "chunk_in_project": True,
+                         "step1_status": "complete", "proven_by": "launcher"})
+    if written_at:
+        result["written_at"] = written_at
+    return result
+
+
+class BuiltIsNeverUndoneTests(_Folder):
+    """D1: once a time point is proven built in a run, nothing later in that run writes it as failed."""
+
+    def test_a_later_failure_of_the_same_run_keeps_the_built_file(self):
+        tpr.write_result(self.folder, built_result(ID, self.folder))
+        failed = tpr.decide(ID, {"step1_status": ""}, self.folder, {"frames": 0, "frame_record": None}, None,
+                            not_reached="The run stopped on MRS_T1_2024_pbl before this time point began", run=RUN)
+        path = tpr.write_result(self.folder, failed)
+        self.assertEqual(tpr.read_result(path)["outcome"], "built")
+
+    def test_a_new_run_may_write_over_an_older_run_s_built_file(self):
+        tpr.write_result(self.folder, built_result(ID, self.folder, run=EARLIER_RUN))
+        failed = tpr.decide(ID, {"step1_status": ""}, self.folder, {"frames": 0, "frame_record": None}, None,
+                            refusal="Low disk", run=RUN)
+        self.assertEqual(tpr.read_result(tpr.write_result(self.folder, failed))["outcome"], "refused")
+
+    def test_a_step1_proof_is_a_built_result_with_its_own_evidence(self):
+        result = tpr.proven_build(ID, self.folder, str(self.folder / "MRS_T1.psx"), run=RUN, run_folder="run_x")
+        self.assertEqual((result["outcome"], result["build"]["proven_by"], result["build"]["chunk_in_project"]),
+                         ("built", "step1", True))
+        self.assertEqual(result["build"]["step1_status"], "complete")
+
+    def test_not_reached_is_judged_on_the_evidence_first(self):
+        make_frames(self.folder, ID)
+        psx = make_psx(self.folder, [ID])
+        result = tpr.decide(ID, {"step1_status": "complete", "psx_file": psx}, self.folder,
+                            tpr.extraction_facts(self.folder, ID), 1,
+                            not_reached="The run stopped on MRS_T1_2024_pbl before this time point began", run=RUN)
+        self.assertEqual(result["outcome"], "built")
+        never = tpr.decide(ID, {"step1_status": ""}, self.folder, tpr.extraction_facts(self.folder, ID), None,
+                           not_reached="The run stopped on MRS_T1_2024_pbl before this time point began", run=RUN)
+        self.assertEqual((never["outcome"], never["stage"]), ("failed", "preparation"))
+
+
+class RunIdentityTests(_Folder):
+    """D3: every result names its run; the id is the caller's, else the run folder's own."""
+
+    def test_the_caller_s_run_id_wins(self):
+        run = tpr.run_identity(self.folder, RUN["started_at"], environ={"VOYAGER1_RUN_ID": "batch_X_turn004"})
+        self.assertEqual(run, {"id": "batch_X_turn004", "started_at": RUN["started_at"]})
+
+    def test_otherwise_the_run_folder_s_own_id(self):
+        run_dir = self.folder / "run_20261231_050000"
+        run_dir.mkdir()
+        self.assertEqual(tpr.run_identity(run_dir, RUN["started_at"], environ={})["id"], "run_20261231_050000")
+        (run_dir / "project.json").write_text(json.dumps({"id": "run_minted_by_the_launcher"}))
+        self.assertEqual(tpr.run_identity(run_dir, RUN["started_at"], environ={})["id"], "run_minted_by_the_launcher")
+
+    def test_a_bad_caller_id_falls_back_with_one_line(self):
+        run_dir = self.folder / "run_20261231_050000"
+        run_dir.mkdir()
+        lines = []
+        run = tpr.run_identity(run_dir, RUN["started_at"], environ={"VOYAGER1_RUN_ID": "../../x\n"}, say=lines.append)
+        self.assertEqual(run["id"], "run_20261231_050000")
+        self.assertEqual(len(lines), 1)
+        self.assertIn("VOYAGER1_RUN_ID", lines[0])
+
+    def test_a_damaged_project_json_is_set_aside_and_never_stops_the_run(self):
+        run_dir = self.folder / "run_20261231_050000"
+        run_dir.mkdir()
+        for content in (b"\xff\xfe\x00", b"[" * 60000, b'{"id": 5}'):
+            with self.subTest(content[:8]):
+                (run_dir / "project.json").write_bytes(content)
+                lines = []
+                run = tpr.run_identity(run_dir, RUN["started_at"], environ={}, say=lines.append)
+                self.assertEqual(run["id"], "run_20261231_050000")
+                self.assertEqual(len(lines), 1)
+                kept = [n for n in os.listdir(run_dir) if n.startswith("project.json.unreadable-")]
+                self.assertTrue(kept, os.listdir(run_dir))
+                for name in kept:
+                    os.unlink(run_dir / name)
+
+    def test_with_no_folder_and_no_caller_id_the_run_mints_one(self):
+        run = tpr.run_identity(None, RUN["started_at"], environ={})
+        self.assertTrue(run["id"].startswith("voyager1_20261231-050000_"), run)
+
+    def test_the_context_crosses_to_step1_through_one_variable(self):
+        context = {"run": RUN, "run_folder": "run_x", "setup_run_id": "", "code": {"commit": "abc", "dirty": False}}
+        env = {tpr.CONTEXT_ENV: tpr.context_to_env(context)}
+        self.assertEqual(tpr.context_from_env(env)["run"], RUN)
+        for bad in ("", "{", "[]", json.dumps({"run": {"id": ""}}), "[" * 60000):
+            with self.subTest(bad[:8]):
+                self.assertIsNone(tpr.context_from_env({tpr.CONTEXT_ENV: bad}))
+
+
+class ReaderTests(_Folder):
+    """D3 and D4: the reader needs the run it started, sets stale files apart, and never raises on a file."""
+
+    FIVE = ["MRS_T1_2023ann", "MRS_T1_2024ann", "MRS_T1_2025_pbl", "MRS_T1_2024_pbl", "MRS_T1_2026ann"]
+
+    def test_the_reader_needs_a_run_id_or_a_start_time(self):
+        with self.assertRaises(ValueError) as caught:
+            tpr.summarize([ID], {ID: self.folder})
+        self.assertIn("run id", str(caught.exception))
+
+    def test_three_built_a_stale_built_and_a_killed_time_point_read_partial(self):
+        for short_id in self.FIVE[:3]:
+            tpr.write_result(self.folder, built_result(short_id, self.folder))
+        tpr.write_result(self.folder, built_result(self.FIVE[3], self.folder, run=EARLIER_RUN,
+                                                   written_at="2026-12-01T06:00:00-04:00"))
+        folders = {i: self.folder for i in self.FIVE}
+        for how in ({"run_id": RUN["id"]}, {"not_before": RUN["started_at"]},
+                    {"run_id": RUN["id"], "not_before": RUN["started_at"]}):
+            with self.subTest(how):
+                summary = tpr.summarize(self.FIVE, folders, **how)
+                self.assertEqual((summary["outcome"], summary["built"]), ("partial", self.FIVE[:3]))
+                self.assertEqual(list(summary["stale"]), [self.FIVE[3]])
+                self.assertEqual(list(summary["gaps"]), self.FIVE[3:])
+                self.assertIn("wrote no result", summary["gaps"][self.FIVE[4]])
+
+    def test_another_run_s_file_written_after_the_start_is_stale_by_its_run_id(self):
+        other = {"id": "run_20261231_051500", "started_at": "2026-12-31T05:15:00-04:00"}
+        tpr.write_result(self.folder, built_result(ID, self.folder, run=other))
+        summary = tpr.summarize([ID], {ID: self.folder}, run_id=RUN["id"], not_before=RUN["started_at"])
+        self.assertEqual((summary["outcome"], list(summary["stale"])), ("nothing_built", [ID]))
+        self.assertIn("run_20261231_051500", summary["stale"][ID])
+
+    def test_a_fraction_of_a_second_does_not_make_this_run_s_file_old(self):
+        tpr.write_result(self.folder, built_result(ID, self.folder, written_at="2026-12-31T05:00:00-04:00"))
+        summary = tpr.summarize([ID], {ID: self.folder}, not_before="2026-12-31T05:00:00.700000-04:00")
+        self.assertEqual(summary["built"], [ID])
+
+    def test_hostile_files_read_as_unreadable_with_their_reason(self):
+        path = self.folder / "results" / f"{ID}.json"
+        path.parent.mkdir()
+        good = built_result(ID, self.folder)
+        no_offset = dict(good, written_at="2026-12-31T03:00:00")
+        cases = {"no offset": json.dumps(no_offset).encode(), "nested": b"[" * 60000,
+                 "nested object": b'{"a":' * 20000, "not utf-8": b"\xff\xfe{"}
+        for name, content in cases.items():
+            with self.subTest(name):
+                path.write_bytes(content)
+                summary = tpr.summarize([ID], {ID: self.folder}, run_id=RUN["id"],
+                                        not_before="2026-12-31T00:00:00-04:00")
+                self.assertEqual(summary["outcome"], "nothing_built")
+                self.assertIn(ID, summary["unreadable"])
+                self.assertIn(str(path), summary["unreadable"][ID])
+
+    def test_asked_as_one_string_is_refused_and_a_repeat_counts_once(self):
+        with self.assertRaises(ValueError):
+            tpr.summarize(ID, {ID: self.folder}, run_id=RUN["id"])
+        tpr.write_result(self.folder, built_result(ID, self.folder))
+        summary = tpr.summarize([ID, ID], {ID: self.folder}, run_id=RUN["id"])
+        self.assertEqual((summary["built"], summary["outcome"]), ([ID], "complete"))
+
+    def test_a_time_point_may_be_looked_for_in_more_than_one_folder(self):
+        run_dir = self.folder / "run_x"
+        run_dir.mkdir()
+        tpr.write_result(run_dir, built_result(ID, run_dir))
+        summary = tpr.summarize([ID], {ID: [self.folder / "missing", run_dir]}, run_id=RUN["id"])
+        self.assertEqual(summary["built"], [ID])
+
+    def test_times_a_person_reads_are_minutes_in_atlantic_standard_time(self):
+        self.assertEqual(tpr.as_ast_text("2026-12-31T09:15:42+00:00"), "2026-12-31 05:15 AST")
+        self.assertEqual(tpr.as_ast_text("not a time"), "not a time")
 
 
 # --- through the launcher ----------------------------------------------------
@@ -392,6 +581,10 @@ class LauncherWritesOneResultPerTimePoint(_TcrmpLoopHarness):
 
     def setUp(self):
         super().setUp()
+        self.runs_root = Path(tempfile.mkdtemp(prefix="tpr_runs_"))
+        self.addCleanup(shutil.rmtree, self.runs_root, True)
+        self.run_dirs = []
+        self.mock_create_vicarius_run.side_effect = self._make_run_dir
         for short_id, (year, token, folder) in SEASONS.items():
             video_dir = os.path.join(self.corpus_root, folder)
             os.makedirs(video_dir)
@@ -422,15 +615,25 @@ class LauncherWritesOneResultPerTimePoint(_TcrmpLoopHarness):
         self.mock_run_step0.side_effect = step0
         self.mock_run_step1.side_effect = step1
 
+    def _make_run_dir(self, purpose, study, record=None):
+        """A run folder like create_vicarius_run's, with a run record carrying a code block."""
+        run_dir = self.runs_root / f"run_20261231_05{len(self.run_dirs):04d}"
+        run_dir.mkdir()
+        content = record if record is not None else (
+            "run:\n  name: x\ncode:\n  commit: e3ade3849126bef48a93d1d04ec12e3451d0786d\n  dirty: false\n").encode()
+        (run_dir / "analysis_params.yaml").write_bytes(content)
+        self.run_dirs.append(run_dir)
+        return run_dir
+
     def _summary(self, started):
-        folder = str(self._project_dir())
-        return tpr.summarize(FOUR, {i: folder for i in FOUR}, not_before=started)
+        folders = [str(self._project_dir()), str(self.run_dirs[-1])]
+        return tpr.summarize(FOUR, {i: folders for i in FOUR}, not_before=started)
 
     def test_three_built_and_one_named_gap_for_each_failure(self):
         cases = {
             "step 0 refusal": ({"refused": ["MRS_T1_2024_pbl"]}, "MRS_T1_2024_pbl",
                                "refused at extraction: MRS_T1_2024_pbl was not extracted because its recording "
-                               "is still in 2 parts"),
+                               "is in 2 parts"),
             "decoder failure": ({"decoder": ["MRS_T1_2024ann"]}, "MRS_T1_2024ann",
                                 "failed at extraction: ffmpeg exited 183"),
             "missing chunk after a clean exit": ({"no_chunk": ["MRS_T1_2025_pbl"]}, "MRS_T1_2025_pbl",
@@ -452,7 +655,8 @@ class LauncherWritesOneResultPerTimePoint(_TcrmpLoopHarness):
                 self.assertIn(words, summary["gaps"][gap])
                 self.assertEqual(out.count("RESULT "), 4, out)
                 result = tpr.read_result(self._project_dir() / "results" / f"{gap}.json")
-                self.assertEqual(result["run_id"], "RUN_F02")
+                self.assertEqual(result["setup_run_id"], "RUN_F02")
+                self.assertEqual(result["run"]["id"], self.run_dirs[-1].name)
                 self.assertNotEqual(result["outcome"], "built")
 
     def test_a_step1_crash_records_the_time_point_it_stopped_on_and_nothing_after(self):
@@ -487,6 +691,91 @@ class LauncherWritesOneResultPerTimePoint(_TcrmpLoopHarness):
         self.assertEqual(self.mock_run_step1.call_count, 0, out)
         summary = self._summary(started)
         self.assertEqual((summary["outcome"], summary["built"]), ("complete", FOUR))
+
+    def test_three_built_in_one_call_and_the_fourth_failing_on_its_turn_read_three_built_one_failed(self):
+        """D1, the reviewer's case: step 1 builds three in its first call and fails the fourth twice."""
+        failing = "MRS_T1_2024_pbl"
+        self._stand_in_steps()
+        calls = []
+
+        def step1(project_dir, metashape):
+            calls.append(project_dir)
+            environ = dict(os.environ, **run_phase1._RESULT_ENV)
+            if len(calls) > 1:
+                raise run_phase1.StepFailed("Step 1 failed with return code 1", 1)
+            psx = make_psx(project_dir, [i for i in FOUR if i != failing])
+            for short_id in FOUR:
+                if short_id == failing:
+                    registry_client.update(short_id, step1_status="failed", stage="failed")
+                    continue
+                registry_client.update(short_id, step1_status="complete", stage="done", psx_file=psx)
+                # What step 1 does the moment its own check finds the saved chunk.
+                tpr.record_proven_build(project_dir, short_id, psx, environ=environ, say=lambda line: None)
+
+        self.mock_run_step1.side_effect = step1
+        started = datetime.datetime.now(AST).replace(microsecond=0).isoformat()
+        with self.assertRaises(SystemExit):
+            out = self._run(_args())
+        summary = self._summary(started)
+        self.assertEqual(summary["built"], [i for i in FOUR if i != failing], summary)
+        self.assertEqual(list(summary["gaps"]), [failing])
+        self.assertIn("failed at build", summary["gaps"][failing])
+        outcomes = sorted(tpr.read_result(self._project_dir() / "results" / f"{i}.json")["outcome"] for i in FOUR)
+        self.assertEqual(outcomes, ["built", "built", "built", "failed"])
+
+    def test_a_run_writes_results_only_in_folders_it_owns(self):
+        """D2: a skipped row's result goes to the run's own results folder, never to its processing folder."""
+        self._stand_in_steps()
+        bench = Path(self.corpus_root) / "editbench" / "BID_T2_3D"
+        staging = Path(self.corpus_root) / "voyager1_stage" / "turn006" / "LBH_T3_3D"
+        for folder in (bench, staging):
+            folder.mkdir(parents=True)
+            (folder / "keep.txt").write_text("another job's work")
+        video = Path(self.corpus_root) / "BID_videos"
+        video.mkdir()
+        registry_client.update("BID_T2_2023ann", site="BID", transect="T2", year="2023", season_token="ann",
+                               process="true", video_location=str(video), original_videos="TCRMP20231015_3D_BID_T2.MOV",
+                               step1_status="complete", processing_location=str(bench))
+        registry_client.update("LBH_T3_2023ann", site="LBH", transect="T3", year="2023", season_token="ann",
+                               process="true", video_location=str(Path(self.corpus_root) / "nowhere"),
+                               original_videos="TCRMP20231015_3D_LBH_T3.MOV", processing_location=str(staging))
+        watched = [bench.parent, staging.parent.parent, video]
+
+        def listing():
+            found = {}
+            for root in watched:
+                for path in sorted(root.rglob("*")):
+                    stat = path.lstat()
+                    found[str(path)] = (stat.st_size, stat.st_mtime_ns)
+            return found
+
+        before = listing()
+        out = self._run(_args())
+        self.assertEqual(listing(), before, out)
+        run_results = self.run_dirs[-1] / "results"
+        self.assertEqual(sorted(os.listdir(run_results)), ["BID_T2_2023ann.json", "LBH_T3_2023ann.json"], out)
+        skipped = tpr.read_result(run_results / "LBH_T3_2023ann.json")
+        self.assertEqual((skipped["outcome"], skipped["stage"]), ("refused", "preparation"))
+        self.assertEqual(tpr.read_result(run_results / "BID_T2_2023ann.json")["run"]["id"], self.run_dirs[-1].name)
+
+    def test_a_damaged_run_record_is_set_aside_and_never_stops_the_run(self):
+        """D5: a run record that is not UTF-8 or is deeply nested is kept aside, a fresh one written, the run goes on."""
+        for name, record in (("not utf-8", b"\xff\xfe\x00code: x"), ("nested", b"[" * 60000)):
+            with self.subTest(name):
+                for short_id in FOUR:
+                    registry_client.update(short_id, step1_status="", stage="", notes="", psx_file="")
+                self._stand_in_steps()
+                self.mock_create_vicarius_run.side_effect = lambda purpose, study: self._make_run_dir(
+                    purpose, study, record=record)
+                out = self._run(_args())
+                run_dir = self.run_dirs[-1]
+                kept = [n for n in os.listdir(run_dir) if n.startswith("analysis_params.yaml.unreadable-")]
+                self.assertEqual(len(kept), 1, os.listdir(run_dir))
+                self.assertEqual((run_dir / kept[0]).read_bytes(), record)
+                fresh = (run_dir / "analysis_params.yaml").read_text(encoding="utf-8")
+                self.assertIn("code:", fresh)
+                self.assertEqual(out.count("was set aside"), 1, out)
+                self.assertEqual(out.count("RESULT "), 4, out)
 
     def test_a_result_that_cannot_be_written_is_said_and_the_run_goes_on(self):
         self._stand_in_steps()
