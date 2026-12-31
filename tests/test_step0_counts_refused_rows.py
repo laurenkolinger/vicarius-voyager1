@@ -263,21 +263,48 @@ class AMissingRecordingIsRefusedWithWhatToDo(RefusedRowTestCase):
         self.assertTrue(notes[0].endswith("so copy that recording into the folder and run this time point again."))
         self.assertIn((("MRS_T1_2023ann", {"stage": "failed"})), self.updates)
 
-    def test_a_folder_that_cannot_be_reached_is_said_as_such(self):
+    def _refuse(self, path):
+        """process_timepoint on one recording whose probe fails; returns (success, registry notes)."""
         row = self._row("MRS_T1_2023ann", MERGED)
         self._stub_registry([row])
         notes = []
-        gone = os.path.join(self.project_dir, "unmounted_share", "MRS_T1_2023ann")
         with mock.patch.object(self.step0, "registry_note", side_effect=lambda rid, text: notes.append(text)), \
                 mock.patch.object(self.step0.registry_client, "stage", return_value=None), \
                 mock.patch.object(self.step0.videos, "probe", side_effect=RuntimeError("ffprobe exited 1")):
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                _, success = self.step0.process_timepoint("MRS_T1_2023ann", [os.path.join(gone, MERGED)], row=row)
+                _, success = self.step0.process_timepoint("MRS_T1_2023ann", [path], row=row)
+        return success, notes
+
+    def test_a_folder_that_cannot_be_reached_is_said_as_such(self):
+        """A storage link that is gone: a link in the path that points nowhere, or a folder that errors."""
+        share = os.path.join(self.project_dir, "unmounted_share")
+        os.symlink(os.path.join(self.project_dir, "share_that_is_gone"), share)
+        gone = os.path.join(share, "MRS_T1_2023ann")
+        success, notes = self._refuse(os.path.join(gone, MERGED))
         self.assertFalse(success)
         self.assertEqual(notes, [f"step 0 could not start: [recording_folder_unreachable] MRS_T1_2023ann was not "
                                  f"extracted because the folder {gone}, which should hold its recording {MERGED}, "
                                  "cannot be reached, so reconnect the storage that holds it and run this time point "
                                  "again."])
+        real_stat = os.stat
+
+        def stale(path, *args, **kwargs):
+            if str(path).startswith(os.path.join(self.project_dir, "nfs")):
+                raise OSError(107, "Transport endpoint is not connected", str(path))
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.object(self.step0.os, "stat", side_effect=stale):
+            success, notes = self._refuse(os.path.join(self.project_dir, "nfs", "MRS_T1_2023ann", MERGED))
+        self.assertIn("[recording_folder_unreachable]", notes[0])
+
+    def test_a_folder_that_was_never_made_is_said_as_such(self):
+        never = os.path.join(self.project_dir, "no_such_folder", "MRS_T1_2023ann")
+        success, notes = self._refuse(os.path.join(never, MERGED))
+        self.assertFalse(success)
+        self.assertEqual(notes, [f"step 0 could not start: [recording_folder_missing] MRS_T1_2023ann was not "
+                                 f"extracted because the folder {never}, which should hold its recording {MERGED}, "
+                                 "does not exist, so put the recording in that folder or correct the time point's "
+                                 "video folder, and run this time point again."])
 
     def test_a_probe_that_fails_on_a_recording_that_is_there_keeps_its_own_error(self):
         row = self._row("MRS_T1_2023ann", MERGED)

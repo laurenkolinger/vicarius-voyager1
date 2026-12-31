@@ -530,22 +530,92 @@ class TimerAndProgressTests(_Beat):
                 self.assertEqual((beat.state["percent"], beat.state["progress_value"]), (100, 100.0))
 
     def test_a_value_that_repeats_or_goes_down_is_not_progress(self):
-        """F1: a repeat and a drop are not progress; a drop is the call beginning again, so its next rise is."""
+        """H1: only a rise above the call's highest value is progress; a fall never lowers that mark."""
         label = "Building depth maps for X"
         self.beat.progress(label, 50.0)
         start = self.clock.now().isoformat()
-        self.clock.advance(60)
-        self.beat.progress(label, 50.0)
-        self.clock.advance(60)
-        self.beat.progress(label, 49.99)
-        self.clock.advance(60)
-        self.beat.progress(label, 12.5)
+        for value in (50.0, 49.99, 12.5, 12.51, 49.0, 50.0):
+            self.clock.advance(60)
+            self.beat.progress(label, value)
         self.assertEqual((self.beat.state["last_progress_at"], self.beat.state["last_change_at"]), (start, start))
-        self.assertEqual((self.beat.state["progress_value"], self.beat.state["percent"]), (12.5, 12))
+        self.assertEqual((self.beat.state["progress_value"], self.beat.state["percent"]), (50.0, 50))
         self.clock.advance(60)
-        self.beat.progress(label, 12.51)
+        self.beat.progress(label, 50.01)
         self.assertEqual(self.beat.state["last_progress_at"], self.clock.now().isoformat())
         self.assertEqual(self.beat.state["last_change_at"], start)
+
+    def test_a_value_that_loops_reads_stalled_within_the_limit(self):
+        """H1: a call that goes round in a loop, with a busy core, reads stalled once its peak is an hour old."""
+        def alternate(low, high):
+            return lambda minute: [("Gap fill round 1 for X", low if minute % 2 else high)]
+
+        def restart_from_zero(minute):
+            return [("Gap fill round 1 for X", round((minute % 10) * 0.46, 2))]
+
+        def two_calls_taking_turns(minute):
+            return [("Aligning cameras for X" if (minute // 5) % 2 else "Matching photos for X", 4.6)]
+
+        for name, feed, peak_minute in (("4.59 and 4.60", alternate(4.59, 4.60), 0),
+                                        ("4.99 and 5.00", alternate(4.99, 5.00), 0),
+                                        ("0 to 4.6 again and again", restart_from_zero, 9),
+                                        ("two calls taking turns", two_calls_taking_turns, 5)):
+            with self.subTest(name):
+                clock, cpu = Clock(), Cpu()
+                beat = heartbeat.Heartbeat(os.path.join(self.folder, f"loop{len(name)}.json"), ID, clock=clock.tick,
+                                           now=clock.now, cpu=cpu.read, environ={})
+                beat.phase("aligning")
+                beat.sub_step("Gap fill round 1 for X", 1)
+                for minute in range(0, 600):
+                    for label, value in feed(minute):
+                        beat.progress(label, value)
+                    clock.advance(60)
+                    cpu.seconds += 900
+                    beat.tick()
+                    word = heartbeat.assess(beat.path, now=clock.now(), alive=lambda pid: True, cpu=cpu.read)["verdict"]
+                    if minute >= peak_minute + 61:
+                        self.assertEqual(word, "stalled", (name, minute))
+
+    def test_the_real_falls_of_a_mesh_build_never_read_stalled(self):
+        """H1: the 13 falls in the job logs (Building mesh, 1 to 3 percent, regained within 2 minutes) are no stall."""
+        label = "Building mesh for X"
+        self.beat.phase("mesh")
+        falls = {20 + 12 * n: (1, 2, 3)[n % 3] for n in range(13)}
+        value, peak, words = 0.0, 0.0, set()
+        for minute in range(1, 240):
+            if minute in falls:
+                value = peak - falls[minute]
+            elif minute - 1 in falls:
+                value = peak - falls[minute - 1] + 0.5
+            else:
+                value = peak + 0.2
+            peak = max(peak, value)
+            self.beat.progress(label, value)
+            self.clock.advance(60)
+            self.cpu.seconds += 900
+            self.beat.tick()
+            verdict = self.assess(alive=lambda pid: True)
+            self.assertNotEqual(verdict["verdict"], "stalled", (minute, value, verdict["sentence"]))
+            words.add(verdict["verdict"])
+        self.assertEqual(words, {"running"})
+
+    def test_returning_to_a_call_begun_in_the_same_round_is_not_a_change(self):
+        """H1: going back to a label begun before in this round is neither a change nor progress."""
+        self.beat.phase("aligning")
+        self.beat.progress("Matching photos for X", 4.6)
+        self.clock.advance(60)
+        self.beat.progress("Aligning cameras for X", 4.6)
+        moved = self.clock.now().isoformat()
+        self.clock.advance(60)
+        self.beat.progress("Matching photos for X", 4.6)
+        self.assertEqual((self.beat.state["last_change_at"], self.beat.state["last_progress_at"]), (moved, moved))
+        self.assertEqual(self.beat.state["sub_step"], "Matching photos for X")
+        self.clock.advance(60)
+        self.beat.progress("Matching photos for X", 4.61)
+        self.assertEqual(self.beat.state["last_progress_at"], self.clock.now().isoformat())
+        self.beat.sub_step("Gap fill round 1 for X", 1)
+        self.clock.advance(60)
+        self.beat.progress("Matching photos for X", 0.5)
+        self.assertEqual(self.beat.state["last_change_at"], self.clock.now().isoformat(), "a new round starts again")
 
     def test_the_ticker_thread_writes_on_its_own_and_stops(self):
         beat = heartbeat.Heartbeat(os.path.join(self.folder, "t.heartbeat.json"), ID, min_interval_s=0,
