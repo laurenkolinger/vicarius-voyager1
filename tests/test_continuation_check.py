@@ -54,6 +54,19 @@ BUILT = ("BTY_T2_2023ann", "BTY_T2_2024ann", "BTY_T2_2025_pbl")
 GAP = "BTY_T2_2024_pbl"
 STEM = "BTY_T2_2023_2025"
 HOLD = "batch_20261231-090000/turn001"
+# A continuation is sent only by the driver, which marks the runs it starts with VOYAGER1_STARTED_BY=driver; every
+# test here stands in for such a run (tests/test_cli_contract.py proves the refusal of any other).
+DRIVER_RUN = mock.patch.dict(os.environ, {"VOYAGER1_STARTED_BY": "driver"})
+
+
+def setUpModule():
+    """Every test of this file runs as a run the driver started."""
+    DRIVER_RUN.start()
+
+
+def tearDownModule():
+    """The environment as it was."""
+    DRIVER_RUN.stop()
 OTHER_HOLD = "batch_20261231-080000/turn002"
 COPY = "C20261229-203909-1"
 STAMP_FOLDER = "continuation_20261231-090000"
