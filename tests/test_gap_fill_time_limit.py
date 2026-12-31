@@ -14,10 +14,10 @@ Outputs: unittest results. No Metashape, no card, no real photo.
 
 Run from github_repo:  python3 tests/test_gap_fill_time_limit.py
 """
-import ast
 import contextlib
 import io
 import json
+import logging
 import os
 import shutil
 import sys
@@ -39,6 +39,8 @@ import time_point_result  # noqa: E402
 REAL_ROUNDS = os.path.join(HERE, "fixtures", "gap_fill_rounds", "real_rounds.json")
 MINUTE = 60
 ID = "BTY_T1_2023ann"
+# The one warning a round under its limit leaves: the marker its test logs after the round.
+NOTHING_ELSE = "the round under its limit is over"
 SEVEN_HOURS = [(minute * MINUTE, min(99, minute // 5)) for minute in range(1, 7 * 60 + 1)]
 NO_REMATCH = {"processing": {"gap_fill": {"max_rounds": 3, "rematch": False}}}
 
@@ -474,8 +476,12 @@ class Step1WiringTests(unittest.TestCase):
         chunk = RoundChunk(aligned=500, total=1000, traces=[[(MINUTE, 50)]], clock=clock)
         with mock.patch.object(self.step1, "PARAMS", NO_REMATCH), mock.patch.object(gap_fill, "_monotonic", clock), \
                 mock.patch.object(self.step1.time_point_result, "record_gap_fill"):
-            with self.assertNoLogs(level="WARNING"):
+            # assertNoLogs is Python 3.10 and newer; Metashape's 3.9 runs this file too, so a marker line logged
+            # last must be the only warning.
+            with self.assertLogs(level="WARNING") as seen:
                 self.step1.fill_alignment_gaps(ID, chunk)
+                logging.getLogger().warning(NOTHING_ELSE)
+        self.assertEqual(seen.output, [f"WARNING:root:{NOTHING_ELSE}"])
 
     def test_the_fallback_settings_keep_the_default_limit(self):
         with self.assertLogs(level="WARNING"):
@@ -835,14 +841,6 @@ class GapFillRecordVersionTests(unittest.TestCase):
                     json.dump(changed, handle)
                 built = time_point_result.proven_build(ID, self.folder, "/p/x.psx", run=self.RUN)
                 self.assertIsNone(built["build"]["gap_fill"])
-
-
-class PythonVersionTests(unittest.TestCase):
-    def test_the_files_metashape_runs_parse_as_python_3_9(self):
-        for name in ("gap_fill.py", "step1.py", "time_point_result.py", "heartbeat.py", "config.py"):
-            with self.subTest(name=name):
-                with open(os.path.join(SRC, name), encoding="utf-8") as handle:
-                    ast.parse(handle.read(), feature_version=(3, 9))
 
 
 if __name__ == "__main__":

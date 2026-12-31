@@ -2376,9 +2376,11 @@ def _check_hold(cont, transect_id):
     try:
         rows, facts = registry_client.all_rows(), registry_client.all_fact_sections_by_id()
     except Exception as exc:  # silent-ok: the refusal names the error; a hold that cannot be read is not proven
+        # Built apart: an expression inside an f-string's braces stays on one line for Metashape's Python 3.9.
+        hold = cont.hold_id or "of this turn"
         raise continuation.ContinuationRefused(
-            f"The registry could not be read ({type(exc).__name__}: {exc}), so the hold {cont.hold_id or 'of this '
-            f'turn'} on the rows of {transect_id}'s transect cannot be proven and nothing was built.") from exc
+            f"The registry could not be read ({type(exc).__name__}: {exc}), so the hold {hold} on the rows of "
+            f"{transect_id}'s transect cannot be proven and nothing was built.") from exc
     sentence = continuation.transect_hold_refusal(cont, rows, facts)
     if sentence:
         raise continuation.ContinuationRefused(sentence)

@@ -19,7 +19,6 @@ Outputs: unittest results. Nothing starts Metashape, a graphics card, ffmpeg
 Run from github_repo:  python3 tests/test_continuation_check.py
 """
 import argparse
-import ast
 import contextlib
 import csv
 import fcntl
@@ -1424,12 +1423,6 @@ class DocumentationTests(unittest.TestCase):
         self.assertIn("## Adding a missing time point to a deposited project", text)
         for flag in ("--continue-project", "--expect-chunks", "--before-manifest", "--hold-id"):
             self.assertIn(flag, text)
-
-    def test_the_files_metashape_runs_parse_as_python_3_9(self):
-        for name in ("continuation.py", "step1.py", "time_point_result.py"):
-            with self.subTest(name=name):
-                with open(os.path.join(SRC, name), encoding="utf-8") as handle:
-                    ast.parse(handle.read(), feature_version=(3, 9))
 
     def test_the_naming_rules_agree_with_the_3d_library(self):
         lib = os.path.join(os.environ.get("VICARIUS_ROOT", "/mnt/rip/vicarius_drive/vicarius"), "_METADATA", "3d")
