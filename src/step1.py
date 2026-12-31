@@ -61,6 +61,7 @@ import rebuild_stages
 import manifest
 import gap_fill
 import heartbeat
+import time_point_result
 
 # Minimum free space on the temp volume (TMPDIR or /tmp) before we start.
 # Metashape spills depth_maps_pyramids here; running out mid-build is the
@@ -478,10 +479,16 @@ def _heartbeat_for(transect_id):
         try:
             path = heartbeat.heartbeat_path(DIRECTORIES["console"], transect_id)
             _HEARTBEATS[transect_id] = heartbeat.Heartbeat(path, transect_id)
-        except (ValueError, KeyError) as exc:
-            logging.warning(f"No heartbeat file for {transect_id} ({exc}); the build goes on without one.")
+        except Exception as exc:  # whatever the cause, a heartbeat never stops the build it reports on
+            logging.warning(f"No heartbeat file for {transect_id} ({type(exc).__name__}: {exc}); "
+                            "the build goes on without one.")
             _HEARTBEATS[transect_id] = None
     return _HEARTBEATS[transect_id]
+
+
+def _flush_heartbeats():
+    """Let every heartbeat of this process write a change that waited for its minute (a finished sibling's last state)."""
+    heartbeat.flush_pending(list(_HEARTBEATS.values()))
 
 
 def _set_stage(transect_id, stage):
@@ -491,6 +498,17 @@ def _set_stage(transect_id, stage):
     _CURRENT_HEARTBEAT["beat"] = beat
     if beat is not None:
         beat.phase(stage)
+    _flush_heartbeats()
+
+
+def _record_proven_build(transect_id, psx_path):
+    """Write the time point's built result the moment step 1's own check has found its saved chunk.
+
+    The run's facts come from the launcher (time_point_result.CONTEXT_ENV);
+    a step 1 started by hand writes none. Never raises: the record of a
+    build never stops the build.
+    """
+    time_point_result.record_proven_build(DIRECTORIES["base"], transect_id, psx_path, say=logging.warning)
 
 
 def _progress_logger(label, min_interval_s=30):
@@ -513,6 +531,7 @@ def _progress_logger(label, min_interval_s=30):
         try:
             if beat is not None:
                 beat.progress(label, pct)
+                _flush_heartbeats()
             if pct >= 100:
                 if state["logged_done"]:
                     return
@@ -595,6 +614,7 @@ def fill_alignment_gaps(transect_id, chunk):
     chunk_label = str(getattr(chunk, "label", "") or "chunk")
 
     def on_round(number, aligned, total):
+        """Tell the heartbeat a gap fill round began, with the aligned count going in."""
         if beat is not None:
             beat.sub_step(f"Gap fill round {number} for {chunk_label}", number)
             beat.cameras(aligned, total)
@@ -1960,6 +1980,7 @@ def process_model(transect_ids, psx_path):
                 })
                 results[transect_id] = facts
                 logging.info(f"Step 1 verified for {transect_id} in {psx_path}")
+                _record_proven_build(transect_id, psx_path)
                 beat = _heartbeat_for(transect_id)
                 if beat is not None:
                     beat.checkpoint()

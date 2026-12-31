@@ -360,9 +360,9 @@ class RepeatedWorkAndCheckpointTests(_Beat):
         self.beat.progress("Aligning cameras for X", 10)
         self.beat.sub_step("Gap fill round 1 for X", 1)
         self.beat.progress("Aligning cameras for X", 0)
-        self.assertEqual(self.read()["repeats"], 1)
+        self.assertEqual(self.beat.state["repeats"], 1)
         self.beat.sub_step("Gap fill round 2 for X", 2)
-        self.assertEqual(self.read()["repeats"], 0)
+        self.assertEqual(self.beat.state["repeats"], 0)
 
     def test_the_checkpoint_is_written_at_once_and_measured(self):
         self.beat.phase("verifying")

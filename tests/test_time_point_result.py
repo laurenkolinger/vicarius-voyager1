@@ -687,7 +687,7 @@ class LauncherWritesOneResultPerTimePoint(_TcrmpLoopHarness):
         self._run(_args())
         self.mock_run_step1.reset_mock()
         started = datetime.datetime.now(AST).replace(microsecond=0).isoformat()
-        out = self._run(_args())
+        out = self._run(_args(ids=",".join(FOUR)))
         self.assertEqual(self.mock_run_step1.call_count, 0, out)
         summary = self._summary(started)
         self.assertEqual((summary["outcome"], summary["built"]), ("complete", FOUR))
@@ -751,6 +751,12 @@ class LauncherWritesOneResultPerTimePoint(_TcrmpLoopHarness):
 
         before = listing()
         out = self._run(_args())
+        self.assertEqual(listing(), before, out)
+        self.assertFalse((self.run_dirs[-1] / "results" / "LBH_T3_2023ann.json").exists(),
+                         "a run that names nothing records no skip")
+        for short_id in FOUR:
+            registry_client.update(short_id, step1_status="", stage="", notes="", psx_file="")
+        out = self._run(_args(ids=",".join(FOUR + ["BID_T2_2023ann", "LBH_T3_2023ann"])))
         self.assertEqual(listing(), before, out)
         run_results = self.run_dirs[-1] / "results"
         self.assertEqual(sorted(os.listdir(run_results)), ["BID_T2_2023ann.json", "LBH_T3_2023ann.json"], out)

@@ -68,7 +68,8 @@ import frame_record
 import manifest
 import registry_client
 import videos
-from step0_naming import effective_frame_count, frame_output_pattern, identity_for, lone_part_note, names_a_single_part
+from step0_naming import (effective_frame_count, frame_output_pattern, identity_for, lone_part_note,
+                         names_a_single_part, refusal_reason)
 
 # Configure logging
 logging.basicConfig(
@@ -738,7 +739,7 @@ def _tcrmp_work_items():
         except ValueError as e:
             logging.error(str(e))
             print(f"ERROR: {e}")
-            refused.append((row.get("readable_id") or "", str(e)))
+            refused.append((row.get("readable_id") or "", refusal_reason(e)))
             continue
         if names_a_single_part(original_videos):
             note = lone_part_note(original_videos, readable_id)

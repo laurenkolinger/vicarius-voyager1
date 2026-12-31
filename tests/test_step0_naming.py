@@ -160,7 +160,7 @@ class IdentityForTests(unittest.TestCase):
         row = {"original_videos": "A_1.MP4;;A_2.MP4; ", "readable_id": "MRS_T1_2023ann"}
         with self.assertRaises(ValueError) as caught:
             step0_naming.identity_for(row=row, tcrmp=True)
-        self.assertIn("still in 2 parts (A_1.MP4 to A_2.MP4)", str(caught.exception))
+        self.assertIn("in 2 parts (A_1.MP4 to A_2.MP4) that have not been joined", str(caught.exception))
 
     def test_tcrmp_requires_row(self):
         with self.assertRaises(ValueError):

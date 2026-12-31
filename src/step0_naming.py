@@ -118,27 +118,51 @@ def lone_part_note(original_videos, readable_id):
             f"{part_number(original_videos)}, taken as the whole recording ({LONE_PART_RULING})")
 
 
+# The stable code beside the refusal sentence, for a reader that matches on a word rather than a sentence.
+RECORDING_IN_PARTS = "recording_in_parts"
+
+
+class RecordingInParts(ValueError):
+    """Step 0 refuses a time point whose recording is still in parts; `code` is RECORDING_IN_PARTS."""
+
+    code = RECORDING_IN_PARTS
+
+
 def multi_part_refusal(readable_id, original_videos):
     """The one sentence step 0 gives for a time point whose recording is still in parts.
+
+    It says only what Voyager 1 knows: the recording is in several parts that
+    have not been joined into one file, and Voyager 1 does not build from parts.
 
     Parameters:
         readable_id: the time point, such as BTY_T2_2024_pbl.
         original_videos: its registry cell, the part names joined by ";".
 
     Returns:
-        A sentence naming the time point, how many parts its recording is
-        still in (first to last), and that the driver's intake joins them.
+        A sentence naming the time point, how many parts its recording is in
+        (first to last), and that Voyager 1 does not build from parts.
 
     Example:
         multi_part_refusal("BTY_T2_2024_pbl", "A_1.MP4;A_2.MP4") gives
-        "BTY_T2_2024_pbl was not extracted because its recording is still in
-        2 parts (A_1.MP4 to A_2.MP4), and the driver's intake joins the parts
-        into one recording before frames are extracted."
+        "BTY_T2_2024_pbl was not extracted because its recording is in 2 parts
+        (A_1.MP4 to A_2.MP4) that have not been joined into one file, and
+        Voyager 1 does not build from parts."
     """
     parts = [name.strip() for name in str(original_videos).split(";") if name.strip()]
     span = f" ({parts[0]} to {parts[-1]})" if parts else ""
-    return (f"{readable_id} was not extracted because its recording is still in {len(parts)} parts{span}, "
-            "and the driver's intake joins the parts into one recording before frames are extracted.")
+    return (f"{readable_id} was not extracted because its recording is in {len(parts)} parts{span} "
+            "that have not been joined into one file, and Voyager 1 does not build from parts.")
+
+
+def refusal_reason(exc):
+    """The reason step 0 writes after "step 0 could not start:": "[<code>] <sentence>", or the sentence alone.
+
+    Example:
+        refusal_reason(RecordingInParts("X was not extracted ...")) gives
+        "[recording_in_parts] X was not extracted ...".
+    """
+    code = getattr(exc, "code", "")
+    return f"[{code}] {exc}" if isinstance(code, str) and code else str(exc)
 
 
 def identity_for(row=None, video_path=None, tcrmp=True):
@@ -172,7 +196,7 @@ def identity_for(row=None, video_path=None, tcrmp=True):
         original_videos = row["original_videos"]
         readable_id = row["readable_id"]
         if ";" in original_videos:
-            raise ValueError(multi_part_refusal(readable_id, original_videos))
+            raise RecordingInParts(multi_part_refusal(readable_id, original_videos))
         return original_videos, readable_id
 
     if video_path is None:
