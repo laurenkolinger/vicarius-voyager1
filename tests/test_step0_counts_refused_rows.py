@@ -46,6 +46,8 @@ processing:
   chunk_size: 1000
   use_gpu: false
   max_chunks_per_psx: 4
+  # The room floor is off: a test disk is far smaller than a real one (tests/test_step0_room_pause.py sets it).
+  min_free_disk_gb: 0
   metashape:
     defaults:
       downscale: 1

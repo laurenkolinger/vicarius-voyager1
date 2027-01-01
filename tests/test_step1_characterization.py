@@ -49,6 +49,9 @@ PROJECT_FOLDER_NAME = "VOY1_PIN_3D"
 FRAME_FILES = ("frame_000001.jpg", "frame_000002.jpg", "frame_000003.jpg")
 IDS_ONE = ("TST_T1_2023ann",)
 IDS_THREE = ("TST_T1_2023ann", "TST_T1_2024ann", "TST_T1_2025ann")
+# processing.min_free_disk_gb of a test project: off, because a test disk is far smaller than the 200 GiB floor of
+# a real one (tests/test_step1_room_pause.py sets the floor and the room it reads).
+TEST_FLOOR_GIB = 0
 
 
 def newest_voyager1_version():
@@ -87,11 +90,26 @@ def load_step1(project_dir):
         sys.argv = saved_argv
 
 
-def make_project(parent, params, ids):
-    """A throwaway processing folder with the parameter file and three files per timepoint under frames/."""
+def make_project(parent, params, ids, floor=TEST_FLOOR_GIB):
+    """A throwaway processing folder with the parameter file and three files per timepoint under frames/.
+
+    Parameters:
+        parent: the folder the project is made in.
+        params: a mapping or the text of analysis_params.yaml.
+        ids: the timepoint ids that get a frames/ folder.
+        floor: processing.min_free_disk_gb written into parameters that hold a processing mapping; a text
+            without one (malformed, empty or oversized on purpose) is written as it is.
+    """
     project = os.path.join(parent, PROJECT_FOLDER_NAME)
     os.makedirs(project)
-    text = params if isinstance(params, str) else yaml.safe_dump(params, sort_keys=False)
+    text = params if isinstance(params, str) else yaml.safe_dump(dict(params), sort_keys=False)
+    try:
+        made = yaml.safe_load(text)
+    except yaml.YAMLError:
+        made = None
+    if isinstance(made, dict) and isinstance(made.get("processing"), dict):
+        made["processing"]["min_free_disk_gb"] = floor
+        text = yaml.safe_dump(made, sort_keys=False)
     with open(os.path.join(project, "analysis_params.yaml"), "w", encoding="utf-8") as fh:
         fh.write(text)
     for readable_id in ids:

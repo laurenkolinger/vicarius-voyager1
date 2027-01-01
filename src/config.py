@@ -17,6 +17,7 @@ import math
 from pathlib import Path
 
 import gap_fill
+import room
 
 
 def load_yaml(yaml_path):
@@ -557,15 +558,44 @@ def update_tracking(model_id, data):
         try:
             # Ensure parent directory exists (redundant check, but safe)
             ensure_parent_directory(tracking_file)
-            
-            with open(tracking_file, 'w', newline='') as csvfile:
-                writer = csv.writer(csvfile)
-                writer.writerows(rows)
-            # print(f"Updated tracking data for model '{model_id}'.") # Reduce verbosity
+            write_rows_whole(tracking_file, rows)
         except Exception as e:
+            # A full disk is raised, so the step that asked pauses for room instead of going on with a
+            # tracking file that no longer says what it did; the file itself is as it was.
+            if room.is_room_failure(e):
+                raise
             print(f"Error writing updates to tracking file {tracking_file}: {e}")
     
     return tracking_file
+
+
+def write_rows_whole(path, rows):
+    """Write `rows` to the CSV at `path` whole or not at all.
+
+    The rows go to a file beside it that is flushed to the disk and then renamed over it, so a write that
+    fails (a full disk above all) leaves the old file as it was and removes its own partial file. Opening
+    the file itself for writing emptied it first, and a full disk then cut it short: the finished time
+    points it no longer listed were built again on the next run.
+
+    Parameters:
+        path: the CSV file (status.csv of the project).
+        rows: the rows, header first.
+    Raises:
+        OSError: the write or the rename failed; the message names the file.
+    """
+    partial = os.path.join(os.path.dirname(path) or ".", f".{os.path.basename(path)}.{os.getpid()}.partial")
+    try:
+        with open(partial, "w", newline="") as fh:
+            csv.writer(fh).writerows(rows)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(partial, path)
+    except Exception:
+        try:
+            os.remove(partial)
+        except OSError:  # silent-ok: the partial file was never made, or is removed by the next good write's rename
+            pass
+        raise
 
 
 def get_transect_status(model_id):
