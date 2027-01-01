@@ -188,7 +188,13 @@ class FullDiskAtTheRegistryWriteTests(unittest.TestCase):
             raise OSError(errno.ENOSPC, "No space left on device", os.path.join(run.project, "results"))
         code, calls, said = run.main(patches=(lambda s: mock.patch.object(s, "registry_success", full),))
         self.assertEqual(code, PAUSED, said[-2000:])
+        built = built_labels(calls)
+        self.assertTrue(built)
         for readable_id in IDS:
+            if readable_id not in built:
+                # A time point of a later project: never started.
+                self.assertEqual(registry_updates(calls, readable_id), [], readable_id)
+                continue
             for kw in registry_updates(calls, readable_id):
                 self.assertNotEqual(kw.get("step1_status"), "failed", (readable_id, kw))
                 self.assertNotEqual(kw.get("stage"), "failed", (readable_id, kw))
