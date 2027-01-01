@@ -573,6 +573,19 @@ class DesktopNotAnsweringTests(_Launcher):
         self.go()
         self.assertEqual(self.slept.count(self.both_cards.WAIT_POLL_S), 2)
 
+    def test_a_claim_shown_late_on_an_ancestor_is_this_run_s_own_and_never_waited_for(self):
+        """A "Run in terminal" start claims on the terminal, an ancestor, and that claim can show after the limit."""
+        editor = entry(EDITOR, "editor", "me_BTY_T2", [UUID1])
+        self.window()
+        self.write_claims(editor)
+        self.answers = [DEAD]
+        limit, poll = self.both_cards.CONSISTENT_LIMIT_S, self.both_cards.WAIT_POLL_S
+        self.at(limit + 5, lambda: self.write_claims(self.own(), editor))
+        self.at(limit + 2 * poll, lambda: self.close_window(self.own()))
+        self.go()
+        self.assertEqual(self.slept.count(poll), 2)
+        self.assertFalse(any("another VOYAGER run" in line for line in self.said), self.said)
+
     def test_a_card_list_that_cannot_be_read_beside_a_window_keeps_the_wait(self):
         self.window()
         self.card_list_fails = True
