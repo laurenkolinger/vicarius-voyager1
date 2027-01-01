@@ -309,12 +309,15 @@ class _View:
                 found.append((pid, tuple(sorted(proc["held"]))))
         return found
 
-    def holders(self, reading: Reading, own_pid: int) -> list:
-        """Every Holder this run waits for: live claims of WAITED_FOR tiers and each Metashape with no claim."""
+    def holders(self, reading: Reading, own_pids: set) -> list:
+        """Every Holder this run waits for: live claims of WAITED_FOR tiers and each Metashape with no claim.
+
+        own_pids are the pids of this run's own claims, never waited for.
+        """
         tiers = self.tiers_for(reading.claims)
         found = []
         for pid, claim in sorted(reading.claims.items()):
-            if pid == own_pid or claim.get("tier") not in WAITED_FOR or not self.tool.claim_usable(claim, tiers):
+            if pid in own_pids or claim.get("tier") not in WAITED_FOR or not self.tool.claim_usable(claim, tiers):
                 continue
             if not _alive(self.tool, self.read_proc, claim):
                 continue
@@ -412,8 +415,12 @@ def _held(holder: Holder, shown: Optional[set], why: str) -> str:
     return f"{text} while {why}" if why else text
 
 
-def _verdict(view: _View, answer: dict, own_pid: int) -> Optional[tuple]:
+def _verdict(view: _View, answer: dict, pid: int, own_pid: int) -> Optional[tuple]:
     """((mode, what it waits for), the reason in words) while this run must wait, or None when it may start.
+
+    This run's own claim is never waited for: the one fixed at the start (own_pid) and, at every look, the claim
+    held by this process or one of its ancestors, which a "Run in terminal" start places on the terminal and the
+    desktop can write after the launcher stopped looking for it.
 
     With VICARIUS answering granted or wait, its answer decides for the claims it knows: a "wait", or a grant that
     leaves a card missing which another VOYAGER run or a manual edit window holds. A Metashape with no claim, which
@@ -422,7 +429,8 @@ def _verdict(view: _View, answer: dict, own_pid: int) -> Optional[tuple]:
     """
     reading = view.read()
     decision = answer.get("decision")
-    holders = view.holders(reading, own_pid)
+    found, _stale = view.own_claim(reading, pid)
+    holders = view.holders(reading, {own_pid} if found is None else {own_pid, found["pid"]})
     if reading.cards is None or decision not in ANSWERED:
         mode = MODE_NO_CARD_LIST if reading.cards is None else MODE_NO_ANSWER
         lead = (f"the card list cannot be read ({reading.problem})" if reading.cards is None
@@ -622,7 +630,7 @@ def _settle(pid: int, facts: dict, environ, ask: Optional[Callable], release: Ca
         asker = _every_card_granted
     else:
         asker = ask or (lambda: gpu_claim.check(module=MODULE, by=DEFAULT_BY, waiting=True, pid=own_pid))
-    answer = wait_for_every_card(asker, lambda given: _verdict(view, given, own_pid), sleep, clock, say)
+    answer = wait_for_every_card(asker, lambda given: _verdict(view, given, pid, own_pid), sleep, clock, say)
     if claim is None:
         claim, stale = view.own_claim(view.last, pid)
     _finish(claim, stale, view.last, answer, promised, facts, release, claim_fn, say)
