@@ -84,7 +84,9 @@ DEFAULT_BY = "LO"
 INITIALS = re.compile(r"^[A-Z]{2,4}\Z")
 GRANTED = "granted"
 WAIT = "wait"
-# The two answers that mean VICARIUS answered; anything else is a desktop that does not answer.
+UNREGISTERED = "unregistered"
+# The two answers VICARIUS judges by for this run; any other answer ("unregistered" when port 5090 does not answer,
+# "refused", "needs_pin") grants nothing, so the cards decide.
 ANSWERED = (GRANTED, WAIT)
 # The state of a wait, for telling a change from the same state again.
 MODE_ANSWERED, MODE_NO_ANSWER, MODE_NO_CARD_LIST = "answered", "no answer", "no card list"
@@ -391,6 +393,15 @@ def _message(answer: dict) -> str:
     return text[:MESSAGE_LIMIT].rstrip(".")
 
 
+def _not_answered(answer: dict) -> str:
+    """What VICARIUS said when it granted nothing: 'VICARIUS does not answer (...)', 'VICARIUS answered refused'."""
+    decision = answer.get("decision")
+    message = _message(answer)
+    if decision in (None, UNREGISTERED):
+        return f"VICARIUS does not answer ({message or 'no answer'})"
+    return f"VICARIUS answered {decision} ({message})" if message else f"VICARIUS answered {decision}"
+
+
 def _held(holder: Holder, shown: Optional[set], why: str) -> str:
     """'card 1 is held by a manual edit window (run me_BTY_T2)', with what is missing beside it."""
     if shown is None:
@@ -404,10 +415,10 @@ def _held(holder: Holder, shown: Optional[set], why: str) -> str:
 def _verdict(view: _View, answer: dict, own_pid: int) -> Optional[tuple]:
     """((mode, what it waits for), the reason in words) while this run must wait, or None when it may start.
 
-    With VICARIUS answering, its answer decides for the claims it knows: a "wait", or a grant that leaves a card
-    missing which another VOYAGER run or a manual edit window holds. A Metashape with no claim, which VICARIUS does
-    not know of, is judged here by the ladder's figures whatever VICARIUS answered. With VICARIUS not answering, or
-    the card list unreadable, every holder is judged here.
+    With VICARIUS answering granted or wait, its answer decides for the claims it knows: a "wait", or a grant that
+    leaves a card missing which another VOYAGER run or a manual edit window holds. A Metashape with no claim, which
+    VICARIUS does not know of, is judged here by the ladder's figures whatever VICARIUS answered. With any other
+    answer (port 5090 not answering, a refusal), or the card list unreadable, every holder is judged here.
     """
     reading = view.read()
     decision = answer.get("decision")
@@ -415,12 +426,13 @@ def _verdict(view: _View, answer: dict, own_pid: int) -> Optional[tuple]:
     if reading.cards is None or decision not in ANSWERED:
         mode = MODE_NO_CARD_LIST if reading.cards is None else MODE_NO_ANSWER
         lead = (f"the card list cannot be read ({reading.problem})" if reading.cards is None
-                else f"VICARIUS does not answer ({_message(answer) or 'no answer'})")
+                else _not_answered(answer))
         blocking = [(holder, holder.cards, view.beside(holder, reading)) for holder in holders]
         blocking = [(holder, shown, why) for holder, shown, why in blocking if why is not None]
         if not blocking:
             return None
-        held = " and ".join(_held(holder, None if shown is None else set(shown), why) for holder, shown, why in blocking)
+        held = " and ".join(_held(holder, None if shown is None else set(shown), why)
+                            for holder, shown, why in blocking)
         return (mode, frozenset(holder[:2] for holder, _s, _w in blocking)), \
             f"{lead}, so Voyager 1 reads the cards itself: {held}"
     every = set(reading.cards.values())
@@ -586,8 +598,8 @@ def _finish(claim: Optional[dict], stale: str, reading: Reading, answer: dict, p
         return
     decision = answer.get("decision")
     if decision not in ANSWERED:
-        say(f"{PREFIX}VICARIUS does not answer ({_message(answer) or 'no answer'}), so the claim of run {run_id} "
-            f"stays on {card_check.phrase(named)}. Voyager 1 runs on {card_check.phrase(every)}.")
+        say(f"{PREFIX}{_not_answered(answer)}, so the claim of run {run_id} stays on {card_check.phrase(named)}. "
+            f"Voyager 1 runs on {card_check.phrase(every)}.")
         return
     granted = _granted_cards(answer, reading.cards) if decision == GRANTED else set()
     if not set(every) <= granted:

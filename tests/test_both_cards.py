@@ -448,7 +448,7 @@ class ClaimNotWrittenYetTests(_Launcher):
 class DesktopNotAnsweringTests(_Launcher):
     """A desktop that does not answer never ends the wait for a manual edit window short of memory."""
 
-    def test_dead_for_the_whole_wait_it_still_waits_after_ten_polls_and_starts_on_the_poll_after_the_window_closes(self):
+    def test_dead_for_the_whole_wait_it_still_waits_after_ten_polls_and_starts_after_the_window_closes(self):
         self.window()
         self.answers = [DEAD]
         self.at(10 * self.both_cards.WAIT_POLL_S, lambda: self.close_window(self.own()))
