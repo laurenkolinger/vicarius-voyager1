@@ -16,6 +16,8 @@ import glob
 import math
 from pathlib import Path
 
+import gap_fill
+
 
 def load_yaml(yaml_path):
     """Load and validate YAML file."""
@@ -220,6 +222,13 @@ OWN_PROJECT_PER_JOB = PARAMS['processing'].get('own_project_per_job', False)
 if not isinstance(OWN_PROJECT_PER_JOB, bool):
     raise ValueError(
         f"processing.own_project_per_job in {YAML_PATH} must be true or false, got {OWN_PROJECT_PER_JOB!r}")
+# processing.gap_fill.round_time_limit_minutes: how long one gap fill round may
+# run before it is stopped (src/gap_fill.py; 0 is no limit). Checked here so a
+# bad value stops the run before step 0 extracts a frame.
+try:
+    GAP_FILL_ROUND_TIME_LIMIT_MINUTES = gap_fill.round_time_limit_minutes(PARAMS)
+except ValueError as exc:
+    raise ValueError(f"{YAML_PATH}: {exc}") from exc
 
 # --- Runtime Variables ---
 TIMESTAMP = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")

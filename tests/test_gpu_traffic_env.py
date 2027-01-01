@@ -315,8 +315,11 @@ class Step1TestCase(unittest.TestCase):
 
     def setUp(self):
         self.app = types.SimpleNamespace(gpu_mask=0, cpu_enable=True, enumGPUDevices=lambda: list(DEVICES))
+        # The card check reads no live claim file here (tests/test_card_check.py covers it).
+        no_claims = os.path.join(self.project, "no_gpu_claims.json")
         for patcher in (mock.patch.object(self.step1.Metashape, "app", self.app, create=True),
                         mock.patch.object(self.step1, "USE_GPU", True),
+                        mock.patch.object(self.step1.card_check, "CLAIMS_PATH", no_claims),
                         mock.patch.dict(os.environ)):
             patcher.start()
             self.addCleanup(patcher.stop)

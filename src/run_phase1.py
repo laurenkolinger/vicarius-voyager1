@@ -47,10 +47,16 @@ from pathlib import Path
 
 import yaml
 
+import both_cards
+import continuation
+import step0_naming
+import damaged_files
+import gap_fill
 import gpu_claim
 import reference_seasons
 import registry_client
 import status_rows
+import time_point_result
 import videos as videos_mod
 
 # ---------------------------------------------------------------------------
@@ -151,7 +157,32 @@ class PipelinePaused(Exception):
     """Raised when a step exits because a pause was requested."""
 
 
+class StepFailed(RuntimeError):
+    """A step ended with a non-zero exit code other than the pause code; returncode carries it."""
+
+    def __init__(self, message: str, returncode: int):
+        super().__init__(message)
+        self.returncode = returncode
+
+
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".tiff", ".tif", ".png"}
+
+# The selection's reason for a row step 1 already finished; its result is judged on the evidence.
+ALREADY_BUILT = "Step 1 already finished it in an earlier run"
+# What step 1's process receives beside the launcher's own environment: the run's facts for the
+# result files it writes (time_point_result.CONTEXT_ENV). Set once per run by _result_context.
+_RESULT_ENV = {}
+# A continuation (src/continuation.py) adds one missing time point to a project whose other time points
+# are built. A refused one exits with this code, one sentence said, before Metashape starts; the hold is
+# the registry facts section CONTINUATION_SECTION; step 1 gets the continuation through _CONTINUATION_ENV.
+CONTINUATION_SECTION = continuation.HOLD_SECTION
+CONTINUATION_REFUSED_EXIT = 2
+# The parser's group of the flags a continuation takes; module.yaml declares each of them for the runner as a
+# hidden parameter (tests/test_cli_contract.py), and only a run the driver started may use them.
+CONTINUATION_GROUP = "continuation (sent only by the driver)"
+DEFAULT_MAX_CHUNKS_PER_PSX = 4
+_CONTINUATION_ENV = {}
+RUN_RECORD = "analysis_params.yaml"
 
 # ---------------------------------------------------------------------------
 # Small helpers
@@ -538,8 +569,9 @@ def validate_params_file(value):
 
     The file must exist, be a regular UTF-8 file under PARAMS_FILE_MAX_BYTES,
     parse as YAML, and hold a top-level mapping whose `processing` key is a
-    mapping (the block config.py reads). Raises TypeError for a value that
-    is not a path and ValueError naming --params-file for everything else.
+    mapping (the block config.py reads), with a gap fill time limit that
+    reads (gap_fill.round_time_limit_minutes). Raises TypeError for a value
+    that is not a path and ValueError naming --params-file for everything else.
     """
     if value is None:
         return None
@@ -560,6 +592,10 @@ def validate_params_file(value):
             f"--params-file {path} has no processing mapping "
             "(the block analysis_params.yaml keeps every reconstruction setting in)"
         )
+    try:
+        gap_fill.round_time_limit_minutes(data)
+    except ValueError as exc:
+        raise ValueError(f"--params-file {path}: {exc}") from exc
     return path
 
 
@@ -782,11 +818,11 @@ def read_min_free_disk_gb(project_dir: Path) -> float:
     except Exception as exc:
         # Say which floor is actually in force. A params file that cannot be
         # read silently reverted to the default before, so a run configured to
-        # stop at 500 GB would happily fill the disk to the built-in figure
+        # stop at 500 GiB would happily fill the disk to the built-in figure
         # instead. Same shape as the 2026-09-06 registry failure: a caught
         # error became a wrong answer with nobody told.
         logging.warning("The disk floor could not be read from %s (%s: %s), so this run uses the "
-                        "built-in default of %s GB.", params_path, type(exc).__name__, exc,
+                        "built-in default of %s GiB.", params_path, type(exc).__name__, exc,
                         DEFAULT_MIN_FREE_DISK_GB)
         return float(DEFAULT_MIN_FREE_DISK_GB)
 
@@ -813,8 +849,8 @@ def check_free_disk(project_dir: Path):
     if free_gb >= min_gb:
         return None
     return (
-        f"not enough free disk space for {project_dir}: {free_gb:.1f} GB "
-        f"free, at least {min_gb:g} GB required (processing.min_free_disk_gb)"
+        f"not enough free disk space for {project_dir}: {free_gb:.1f} GiB "
+        f"free, at least {min_gb:g} GiB required (processing.min_free_disk_gb)"
     )
 
 
@@ -841,6 +877,163 @@ def _reconcile_stage_after_step1(readable_id: str) -> None:
     stage = (row.get("stage") or "").strip()
     if stage not in ("", "done", "failed") and row.get("step1_status") == "complete":
         registry_client.stage(readable_id, 1, "done")
+
+
+def _run_code_block(vicarius_run_dir) -> dict:
+    """The code block (commit, dirty) of this run's record, or {} when the run has no record.
+
+    A record that does not read (not UTF-8, deeply nested, broken YAML) is
+    set aside under a name that keeps it, a fresh record carrying the code
+    block is written in its place, one line says so, and the run goes on.
+    """
+    if not vicarius_run_dir:
+        return {}
+    params_file = Path(vicarius_run_dir) / RUN_RECORD
+    try:
+        params = yaml.safe_load(params_file.read_text(encoding="utf-8")) or {}
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:  # silent-ok: _replace_damaged_run_record says it in one line
+        return _replace_damaged_run_record(params_file, exc)
+    code = params.get("code") if isinstance(params, dict) else None
+    return code if isinstance(code, dict) else {}
+
+
+def _replace_damaged_run_record(params_file: Path, error: Exception) -> dict:
+    """Set a run record that does not read aside, write a fresh one with the code block, and say it in one line.
+
+    Returns:
+        the fresh record's code block, or {} when none could be made.
+    """
+    try:
+        kept = damaged_files.set_aside(str(params_file))
+    except OSError as exc:
+        print(f"  Warning: the run record {params_file} could not be read ({type(error).__name__}) and could "
+              f"not be set aside ({exc}); the results of this run carry no commit, and the run goes on.")
+        return {}
+    code = {}
+    try:
+        from init_run import code_record, get_git_info
+        code = code_record(GITHUB_REPO_DIR, get_git_info(GITHUB_REPO_DIR))
+        fresh = {"run": {"name": params_file.parent.name, "status": "active",
+                         "note": f"Written afresh; the record that did not read is {Path(kept).name}"},
+                 "code": code}
+        params_file.write_text(yaml.safe_dump(fresh, sort_keys=False), encoding="utf-8")
+        written = "a fresh one was written"
+    except Exception as exc:  # silent-ok: the cause goes into the one warning line printed below
+        written = f"no fresh one could be written ({type(exc).__name__}: {exc})"
+    print(f"  Warning: the run record {params_file} could not be read ({type(error).__name__}) and was set "
+          f"aside as {kept}; {written}, and the run goes on.")
+    return code
+
+
+def _result_context(args, vicarius_run_dir, started_at: str) -> dict:
+    """The run facts every result of this run carries, and the folders it may write results into.
+
+    Returns:
+        {"run": {id, started_at}, "run_folder", "setup_run_id", "code",
+         "home": the run's record folder (where a skipped time point's
+         result goes) or None, "owned": the processing folders this run
+         prepared and locked, "recorded": time points with a result,
+         "step1_exit": {folder: step 1's exit code in this run}}.
+        Also sets _RESULT_ENV, so step 1's process writes its built results
+        with the same run block.
+    """
+    code = _run_code_block(vicarius_run_dir)
+    try:
+        run = time_point_result.run_identity(vicarius_run_dir, started_at)
+    except Exception as exc:  # the run id is never a reason for a run to stop
+        print(f"  Warning: this run's id could not be read from {vicarius_run_dir} ({exc}); one is made from "
+              "its start time.")
+        run = time_point_result.run_identity(None, started_at, environ={})
+    context = {"run": run, "run_folder": vicarius_run_dir.name if vicarius_run_dir else "",
+               "setup_run_id": getattr(args, "run_id", None) or "", "code": code,
+               "home": Path(vicarius_run_dir) if vicarius_run_dir else None,
+               "owned": set(), "recorded": set(), "step1_exit": {}}
+    continuing = getattr(args, "continuation", None)
+    if continuing is not None:
+        context["continuation"] = time_point_result.continuation_block(
+            continuing.psx, continuing.manifest, continuation.saved_copies(continuing))
+    _RESULT_ENV.clear()
+    _RESULT_ENV[time_point_result.CONTEXT_ENV] = time_point_result.context_to_env(context)
+    home = f"{context['home']}/results/" if context["home"] else "nowhere (this run has no run folder)"
+    print(f"  Results of run {run['id']}: each time point's file goes to results/ in the processing folder "
+          f"this run prepared; a skipped one's goes to {home}")
+    return context
+
+
+def _record_result(readable_id: str, context: dict, folder=None, step1_exit=None, refusal: str = "",
+                   refusal_stage: str = "preparation", failure: str = "", not_reached: str = ""):
+    """Write results/<short id>.json for a time point whose outcome is now final, and say it.
+
+    The outcome is decided from the registry row and the files on disk by
+    time_point_result.decide(). The file is written only into a folder this
+    run owns: `folder` when it is a processing folder this run prepared and
+    locked, otherwise the run's own record folder; never into a folder of
+    another job (an edit bench, an old staging folder, a folder whose lock
+    another process holds). A built result this run already wrote stays
+    built. A result that cannot be written is said and the run goes on.
+
+    Returns:
+        the result as recorded on disk, or None when none could be written.
+    """
+    try:
+        row = registry_client.row(readable_id) or {}
+        evidence = folder or row.get("processing_location") or ""
+        extraction = time_point_result.extraction_facts(evidence, readable_id)
+        result = time_point_result.decide(
+            readable_id, row, evidence, extraction, step1_exit, refusal=refusal, refusal_stage=refusal_stage,
+            failure=failure, not_reached=not_reached, run=context["run"], setup_run_id=context["setup_run_id"],
+            run_folder=context["run_folder"], code=context.get("code"), continuation=context.get("continuation"))
+        target = folder if folder and str(folder) in context["owned"] else context.get("home")
+        if target is None:
+            print(f"  RESULT {readable_id}: {result['outcome']} at {result['stage']}"
+                  + (f": {result['reason']}" if result["reason"] else "")
+                  + " (no file: this run has no folder of its own to write it in)")
+            return None
+        path = time_point_result.write_result(target, result)
+        recorded = time_point_result.read_result(path)
+        context["recorded"].add(readable_id)
+    except Exception as exc:
+        # Broad on purpose: a record of the outcome must never become the
+        # reason a build stops. Said, so the missing file is visible.
+        print(f"  Warning: the result of {readable_id} could not be written "
+              f"({type(exc).__name__}: {exc}); its file is missing, which reads as no result.")
+        return None
+    said = f"  RESULT {readable_id}: {recorded['outcome']} at {recorded['stage']}"
+    if recorded["outcome"] != result["outcome"]:
+        said += (f", proven at {time_point_result.as_ast_text(recorded['written_at'])} and kept; this run's "
+                 f"later {result['outcome']} at {result['stage']} is not written over it ({result['reason']})")
+    elif recorded["reason"]:
+        said += f": {recorded['reason']}"
+    print(said + f" ({path})")
+    return recorded
+
+
+def _record_not_reached(rows: list, context: dict, folders: dict, stopped_on: str, error) -> None:
+    """Give every selected time point without a result its own before the run exits.
+
+    Parameters:
+        rows: the selected registry rows.
+        context: the run's result context.
+        folders: {(site, transect): processing folder} of the folders this run
+            prepared; a row whose transect has none gets its result in the
+            run's own record folder.
+        stopped_on: the time point the run stopped on.
+        error: what stopped it.
+
+    A row in a folder where step 1 ran in this run is judged on the evidence
+    first, so a time point step 1 already built reads built.
+    """
+    for row in rows:
+        readable_id = row["readable_id"]
+        if readable_id in context["recorded"]:
+            continue
+        folder = folders.get((row.get("site"), row.get("transect")))
+        why = (f"The run stopped on {readable_id} with an error ({error})" if readable_id == stopped_on
+               else f"The run stopped on {stopped_on} ({error}) before {readable_id} began")
+        _record_result(readable_id, context, folder=folder,
+                       step1_exit=context["step1_exit"].get(str(folder)) if folder else None, not_reached=why)
 
 
 def _skip_for_low_disk(readable_id: str, message: str) -> None:
@@ -997,7 +1190,7 @@ def run_step0(project_dir: Path) -> None:
     if process.returncode == PAUSE_EXIT_CODE:
         raise PipelinePaused("Step 0 paused at a transect boundary")
     if process.returncode != 0:
-        raise RuntimeError(f"Step 0 failed with return code {process.returncode}")
+        raise StepFailed(f"Step 0 failed with return code {process.returncode}", process.returncode)
 
     print("\n  Step 0 complete.")
 
@@ -1012,6 +1205,8 @@ def run_step1(project_dir: Path, metashape_path: str) -> None:
 
     env = os.environ.copy()
     env["PYTHONPATH"] = str(venv_packages)
+    env.update(_RESULT_ENV)
+    env.update(_CONTINUATION_ENV)
 
     cmd = [metashape_path, "-r", str(step1_script), str(project_dir)]
     print(f"  Running: {' '.join(cmd)}")
@@ -1022,7 +1217,7 @@ def run_step1(project_dir: Path, metashape_path: str) -> None:
     if process.returncode == PAUSE_EXIT_CODE:
         raise PipelinePaused("Step 1 paused at a model boundary")
     if process.returncode != 0:
-        raise RuntimeError(f"Step 1 failed with return code {process.returncode}")
+        raise StepFailed(f"Step 1 failed with return code {process.returncode}", process.returncode)
 
     print("\n  Step 1 complete.")
 
@@ -1195,7 +1390,7 @@ def _set_own_project_flag(params_path: Path, own: bool) -> None:
 
 
 def prepare_tcrmp_folder(row: dict, run_id=None, params_version=None, params_file=None,
-                         job_ids=None) -> Path:
+                         job_ids=None, project_dir=None) -> Path:
     """Ensure the processing folder for a TCRMP registry row exists as a
     SIBLING of its video's folder, has a ready .venv, and has its location
     recorded back into the registry - all before step 0 runs. Returns the
@@ -1231,6 +1426,14 @@ def prepare_tcrmp_folder(row: dict, run_id=None, params_version=None, params_fil
     reused, and processing.own_project_per_job is written true into the
     folder's parameters. Without it the rule above holds, and the parameter
     file is left as it was (a folder made for a job of its own reads false).
+
+    `project_dir` is given only by a continuation: the folder of the project
+    it continues, which must be an absolute folder on this machine; the
+    siblings' locations are not read then. In every other case a sibling's
+    processing_location that is not an absolute path (a server form such as
+    host:/volume1/..., or a relative path) is refused with one sentence
+    before any folder is made, never made as a folder beside the working
+    directory.
     """
     registry_client.configure({"processing": {"tcrmp": True}})
     readable_id = row["readable_id"]
@@ -1242,12 +1445,21 @@ def prepare_tcrmp_folder(row: dict, run_id=None, params_version=None, params_fil
         )
 
     sibling_rows = registry_client.rows_for(site=site, transect=transect) or []
-    if job_ids is None:
+    if project_dir is not None:
+        existing = str(project_dir)
+        if not os.path.isabs(existing) or not os.path.isdir(existing):
+            raise RuntimeError(f"{readable_id}: the project folder {existing!r} it continues is not a folder on "
+                               "this machine")
+    elif job_ids is None:
         existing = next((r["processing_location"] for r in sibling_rows if r.get("processing_location")), None)
     else:
         existing = next((r["processing_location"] for r in sibling_rows if r.get("readable_id") in job_ids
                          and r.get("processing_location") and os.path.isdir(r["processing_location"])), None)
 
+    if existing and not os.path.isabs(str(existing)):
+        raise RuntimeError(f"{readable_id}: its transect's registry row names the processing folder "
+                           f"{existing!r}, which is not a folder on this machine, so Voyager 1 does not make "
+                           "one under that name here")
     if existing:
         project_dir = Path(existing)
     else:
@@ -1302,7 +1514,7 @@ def prepare_tcrmp_folder(row: dict, run_id=None, params_version=None, params_fil
     return project_dir
 
 
-def select_rows(args) -> list:
+def select_rows(args, skipped=None) -> list:
     """Select the TCRMP registry rows this run should process, in
     chronological order grouped by site/transect (the order the shared psx
     needs, per naming3d.sort_key).
@@ -1319,6 +1531,8 @@ def select_rows(args) -> list:
     (_sibling_hold), because a new timepoint is appended into a sibling's
     processing folder; or when its step1_status is already "complete" and
     --force was not passed. Every skip happens before any folder is prepared.
+    When `skipped` is a list, each skipped row is appended to it as
+    (row, reason sentence), so the caller can write that time point's result.
     """
     registry_client.configure({"processing": {"tcrmp": True}})
     if not registry_client.enabled():
@@ -1340,30 +1554,119 @@ def select_rows(args) -> list:
 
     force = bool(getattr(args, "force", False))
     siblings = _rows_by_transect(registry_client.all_rows() or [])
-    facts_by_id = registry_client.fact_sections_by_id(VOYAGER2_SECTION) or {}
+    facts_by_id = _hold_facts()
+    hold_id = getattr(args, "hold_id", None)
     bench_check = edit_bench_check()
     selected = []
     for r in rows:
         video_location = r.get("video_location") or ""
         if not os.path.isdir(video_location):
             print(f"    Skipping {r['readable_id']}: video_location is not a local directory ({video_location!r})")
+            _note_skip(skipped, r, f"Its video folder {video_location!r} is not a folder on this machine")
             continue
         refusal = registry_client.manual_edit_rebuild_refusal(r.get("manual_edit_status"), force)
         if refusal:
             print(f"    Skipping {r['readable_id']}: {refusal}.")
+            _note_skip(skipped, r, refusal)
             continue
-        hold = _sibling_hold(r, siblings.get((r.get("site"), r.get("transect")), []), facts_by_id, bench_check)
+        hold = _sibling_hold(r, siblings.get((r.get("site"), r.get("transect")), []), facts_by_id, bench_check,
+                             hold_id=hold_id)
         if hold:
             print(f"    Skipping {r['readable_id']}: {hold}.")
+            _note_skip(skipped, r, hold)
             continue
         if (r.get("manual_edit_status") or "").strip() == "done":
             print(f"    {r['readable_id']}: rebuilding a finished manual edit because --force was passed; "
                   f"the hand edits in its chunk will be lost.")
         if r.get("step1_status") == "complete" and not force:
             print(f"    Skipping {r['readable_id']}: step1_status already complete (pass --force to reprocess)")
+            _note_skip(skipped, r, ALREADY_BUILT)
             continue
         selected.append(r)
     return selected
+
+
+def _note_skip(skipped, row: dict, reason: str) -> None:
+    """Append (row, reason) to `skipped` when the caller passed a list."""
+    if skipped is not None:
+        skipped.append((row, reason))
+
+
+def _asked_by_name(args) -> bool:
+    """True when the caller named its time points (--ids) or narrowed to a site or transect."""
+    return any(getattr(args, flag, None) for flag in ("ids", "site", "transect"))
+
+
+def _record_skipped_results(skipped: list, context: dict, args) -> None:
+    """Write the result of every time point the caller asked for that the selection skipped.
+
+    The record goes to the run's own record folder, never to the skipped
+    row's processing folder, which may be an edit bench or another job's
+    folder. A row skipped because step 1 already finished it is judged on
+    the evidence (built when its chunk is in the saved project), and a copy
+    of its record also goes to its processing folder's results/, where a
+    reader that follows the registry looks, when that folder is free
+    (_copy_built_skip). Every other skip is a refusal at preparation with
+    the selection's reason. A run that named nothing (every pending row
+    eligible) records no skip: it never asked for those rows, and they are
+    said on the console.
+    """
+    if not _asked_by_name(args):
+        return
+    for row, reason in skipped:
+        if reason == ALREADY_BUILT:
+            recorded = _record_result(row["readable_id"], context, step1_exit=0)
+            if recorded is not None:
+                _copy_built_skip(row, recorded)
+        else:
+            _record_result(row["readable_id"], context, refusal=reason)
+
+
+def _copy_refusal(folder: str) -> str:
+    """Why a skipped time point's record may not be copied into folder, or "" when it may."""
+    if not folder or not os.path.isdir(folder):
+        return "it is not a folder on this machine"
+    try:
+        bench = edit_bench_check()(folder)
+    except RuntimeError as exc:
+        return f"the edit bench places could not be read ({_one_line(exc)})"
+    return f"it {bench}" if bench else ""
+
+
+def _copy_built_skip(row: dict, recorded: dict) -> None:
+    """Copy an already-built skip's record into its processing folder's results/, said in one line.
+
+    The copy is written only into a folder on this machine that is not an
+    edit bench and whose processing lock no process holds; the lock is
+    tried without waiting and without writing to it, and released at once.
+    The record in the run's own folder stands whatever happens here.
+    """
+    readable_id, folder = row["readable_id"], str(row.get("processing_location") or "")
+    reason = _copy_refusal(folder)
+    lock_fp = None
+    try:
+        if not reason:
+            lock_path = os.path.join(folder, ".processing.lock")
+            if os.path.exists(lock_path):
+                lock_fp = open(lock_path, "r")
+                try:
+                    fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    reason = "another process holds its lock"
+        if reason:
+            print(f"  RESULT {readable_id}: no copy in its processing folder ({reason}); the record is in "
+                  f"this run's folder")
+            return
+        path = time_point_result.write_result(folder, recorded)
+        print(f"  RESULT {readable_id}: copied to {path}")
+    except Exception as exc:
+        # Broad on purpose: the copy is for a reader's convenience, and the
+        # record in the run's folder already stands. Said, never fatal.
+        print(f"  RESULT {readable_id}: no copy in its processing folder ({type(exc).__name__}: {exc}); the "
+              "record is in this run's folder")
+    finally:
+        if lock_fp is not None:
+            lock_fp.close()
 
 
 def edit_bench_root() -> str:
@@ -1515,7 +1818,27 @@ def _under(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip("/") + "/")
 
 
-def _sibling_hold(row, siblings, facts_by_id, edit_bench_root):
+def _hold_facts() -> dict:
+    """Every row's registry facts, every section, as {readable_id: {section: {key: {"value": ...}}}}; {} outside
+    TCRMP mode. The voyager2 reservation and the continuation hold are both read from it."""
+    return registry_client.all_fact_sections_by_id() or {}
+
+
+def _continuation_hold(row, siblings, facts_by_id, hold_id):
+    """The hold sentence when a row of the transect, this row included, carries a continuation hold that is not
+    `hold_id`, else None."""
+    label = f"{row.get('site')}_{row.get('transect')}"
+    ids = [sib.get("readable_id") for sib in siblings]
+    if row.get("readable_id") not in ids:
+        ids.append(row.get("readable_id"))
+    for short_id in ids:
+        held_by, copy = continuation.hold_of(facts_by_id, short_id)
+        if held_by and held_by != hold_id:
+            return continuation.held_sentence(label, held_by, copy)
+    return None
+
+
+def _sibling_hold(row, siblings, facts_by_id, edit_bench_root, hold_id=None):
     """Why a sibling holds this row's transect, or None when none does.
 
     A copy of the Voyager setup window's sibling rule (spec D section 5.4;
@@ -1531,18 +1854,28 @@ def _sibling_hold(row, siblings, facts_by_id, edit_bench_root):
     selection passes edit_bench_check() instead, which also knows the job
     benches of the new places and names the bench in the sentence.
 
+    First, a continuation hold (registry facts section CONTINUATION_SECTION,
+    key held_by) on any row of the transect, this row included, holds it
+    unless it is `hold_id`, the hold of the caller's own turn; a matching
+    hold never lets anything else through.
+
     Parameters:
         row: the registry row being selected.
         siblings: the rows of its transect (the row itself is ignored).
-        facts_by_id: {readable_id: {"voyager2": {"reserved_by": {"value": ...}}}}.
+        facts_by_id: {readable_id: {"voyager2": {"reserved_by": {"value": ...}},
+            "continuation": {"held_by": ..., "copy": ...}}}.
         edit_bench_root: one edit bench folder as text (the shared sentence
             "sits on the edit bench"), or the function edit_bench_check()
             returns (the sentence names the bench folder).
+        hold_id: the --hold-id of this run, or None.
 
     Returns:
         "MRS_T1 is held: MRS_T1_2024ann is in manual edit (editing)", or a
         sentence naming the reservation or the edit bench, or None.
     """
+    held = _continuation_hold(row, siblings, facts_by_id, hold_id)
+    if held:
+        return held
     label = f"{row.get('site')}_{row.get('transect')}"
     for sib in siblings:
         sid = sib.get("readable_id")
@@ -1739,15 +2072,108 @@ def append_reference_seasons(project_dirs, job_ids, references: list, metashape_
         record_reference_seasons(run_dir, [dict(paths[sid], appended_into=psx) for sid in used])
 
 
+def read_max_chunks_per_psx(project_dir) -> int:
+    """processing.max_chunks_per_psx of a processing folder's analysis_params.yaml; the default when the file or
+    the key is missing, said in one line when the file cannot be read."""
+    params_path = Path(project_dir) / "analysis_params.yaml"
+    if not params_path.is_file():
+        return DEFAULT_MAX_CHUNKS_PER_PSX
+    try:
+        params = yaml.safe_load(params_path.read_text()) or {}
+        return int((params.get("processing") or {}).get("max_chunks_per_psx", DEFAULT_MAX_CHUNKS_PER_PSX))
+    except Exception as exc:  # silent-ok: said below; the cap only bounds the chunk count the check allows
+        print(f"  Warning: the chunk limit could not be read from {params_path} ({type(exc).__name__}: {exc}); "
+              f"the continuation check uses {DEFAULT_MAX_CHUNKS_PER_PSX}.")
+        return DEFAULT_MAX_CHUNKS_PER_PSX
+
+
+def continuation_refusal(c, rows: list, skipped: list, hold_id: str) -> str:
+    """The one sentence refusing a continuation before anything is touched, or "" when it may build.
+
+    In order: a time point the selection skipped (held by another turn,
+    already built, no video folder, in manual edit) gives its reason; an
+    asked time point missing from the registry is named; every row of the
+    transect must carry this turn's hold (continuation.hold_refusal); then
+    continuation.check_continuation reads the project and its before record.
+    Nothing is written by any of them.
+    """
+    for row, reason in skipped:
+        return f"{row['readable_id']} cannot be added: {reason}."
+    selected = [r["readable_id"] for r in rows]
+    missing = [short_id for short_id in c.new_ids if short_id not in selected]
+    if missing:
+        return f"{', '.join(missing)} is not a row of the registry, so nothing was built."
+    first = rows[0]
+    transect_rows = _rows_by_transect(registry_client.all_rows() or []).get(
+        (first.get("site"), first.get("transect")), [])
+    sentence = continuation.hold_refusal(f"{first.get('site')}_{first.get('transect')}", transect_rows,
+                                         _hold_facts(), hold_id)
+    if sentence:
+        return sentence
+    try:
+        psx = continuation.checked_path(c.psx, "The project")
+        folder = os.path.dirname(psx)
+        continuation.check_continuation(c, cap=read_max_chunks_per_psx(folder),
+                                        frames_dir=os.path.join(folder, "frames"),
+                                        say=lambda line: print(f"  {line}", flush=True))
+    except continuation.ContinuationRefused as exc:
+        return str(exc)
+    except (OSError, ValueError) as exc:
+        # A file that vanished or could not be read while the folder was read: nothing was touched, so it is a
+        # refusal like any other difference, with its result, never a crash without one.
+        return (f"The continuation check could not finish ({type(exc).__name__}: {exc}), so nothing was "
+                "built.")
+    return ""
+
+
+def _refuse_continuation(args, c, sentence: str, run_dir, started_at: str) -> None:
+    """Write a refused result for every time point the continuation asked for, in the run's own folder
+    `run_dir` (None: said on the console only), say the sentence, and exit with CONTINUATION_REFUSED_EXIT; the
+    project folder is never written."""
+    context = _result_context(args, run_dir, started_at)
+    for short_id in c.new_ids:
+        _record_result(short_id, context, refusal=sentence)
+    print(f"\nREFUSED: the continuation of {c.psx} was refused before anything was touched: {sentence}")
+    sys.exit(CONTINUATION_REFUSED_EXIT)
+
+
 def run_tcrmp_mode(args, metashape_path: str) -> None:
     start_time = time.time()
 
     print("\nSelecting TCRMP timepoints from the registry...")
-    rows = select_rows(args)
+    skipped = []
+    rows = select_rows(args, skipped=skipped)
+    _CONTINUATION_ENV.clear()
+    continuing = getattr(args, "continuation", None)
+    if continuing is not None:
+        print(f"  Checking the continuation of {continuing.psx} against its before record {continuing.manifest}...")
+        sentence = continuation_refusal(continuing, rows, skipped, getattr(args, "hold_id", None))
+        if sentence:
+            refused_run_dir = None
+            try:
+                refused_run_dir = create_vicarius_run(resolve_purpose(args), "")
+                print(f"\n  VICARIUS run created: {refused_run_dir.name}")
+            except Exception as e:  # silent-ok: said; without a run folder the refusal is said on the console only
+                print(f"\n  Warning: Could not create VICARIUS run: {e}")
+            _refuse_continuation(args, continuing, sentence, refused_run_dir, time_point_result.now_ast())
+        print(f"  The continuation may build: the project's chunks are {', '.join(continuing.expect)} as "
+              "expected, and every file matches its before record.")
+        _CONTINUATION_ENV[continuation.ENV_NAME] = continuation.to_env(continuing)
     own_project = bool(getattr(args, "own_project_per_job", False))
     references = getattr(args, "reference_list", None) or []
+    started_at = time_point_result.now_ast()
     if not rows:
         print("  No TCRMP timepoints selected (nothing pending, or the filters matched nothing).")
+        if skipped and _asked_by_name(args):
+            # The time points the caller named were all skipped: their results
+            # need a folder this run owns, so the run makes its record folder.
+            skip_run_dir = None
+            try:
+                skip_run_dir = create_vicarius_run(resolve_purpose(args), "")
+                print(f"\n  VICARIUS run created: {skip_run_dir.name}")
+            except Exception as e:
+                print(f"\n  Warning: Could not create VICARIUS run: {e}")
+            _record_skipped_results(skipped, _result_context(args, skip_run_dir, started_at), args)
         if own_project and references:
             _reference_step_alone(args, references, metashape_path)
         return
@@ -1791,6 +2217,10 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
     opened_params_for = set()
     processed_dirs = []
     disk_failed = []
+    result_context = _result_context(args, vicarius_run_dir, started_at)
+    _record_skipped_results(skipped, result_context, args)
+    prepared_folders = {}
+    readable_id = ""
     job_ids = _job_ids(args, rows) if own_project else None
     try:
         for row in rows:
@@ -1811,6 +2241,9 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
                         "lock is held). This run will not wait for it; run "
                         "again later if the timepoint still needs processing."
                     )
+                    _record_result(readable_id, result_context,
+                                   refusal=f"Another process was working on {readable_id} "
+                                           "(its processing folder's lock was held)")
                     continue
                 stage = row.get("stage") or "unknown stage"
                 stage_started = row.get("stage_started") or "unknown time"
@@ -1833,7 +2266,9 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
                 params_version=getattr(args, "params_version", None),
                 params_file=getattr(args, "params_file", None),
                 job_ids=job_ids,
+                project_dir=Path(os.path.dirname(continuing.psx)) if continuing is not None else None,
             )
+            prepared_folders[(row.get("site"), row.get("transect"))] = project_dir
 
             # Hold the processing lock from here until step 1 launches, so
             # the whole prepare-and-extract window reads as RUNNING to the
@@ -1846,7 +2281,11 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
                     "on this timepoint right now (its processing folder's "
                     "lock is held)."
                 )
+                _record_result(readable_id, result_context,
+                               refusal=f"Another process was working on {readable_id} "
+                                       "(its processing folder's lock was held)")
                 continue
+            result_context["owned"].add(str(project_dir))
             try:
                 apply_param_overrides(project_dir, getattr(args, "param_pairs", None))
                 print(f"  Processing folder: {project_dir}")
@@ -1867,12 +2306,17 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
                 if free_message:
                     _skip_for_low_disk(readable_id, free_message)
                     disk_failed.append(readable_id)
+                    _record_result(readable_id, result_context, folder=project_dir, refusal=free_message)
                     continue
 
                 if pending_resume_note:
                     registry_note(readable_id, pending_resume_note)
 
-                run_step0(project_dir)
+                try:
+                    run_step0(project_dir)
+                except StepFailed as exc:
+                    _record_result(readable_id, result_context, folder=project_dir, failure=str(exc))
+                    raise
                 if getattr(args, "force", False):
                     # select_rows let this row through on step1_status alone;
                     # step1.py skips on its own status.csv cell, so clear that
@@ -1884,6 +2328,8 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
                 if free_message:
                     _skip_for_low_disk(readable_id, free_message)
                     disk_failed.append(readable_id)
+                    _record_result(readable_id, result_context, folder=project_dir, refusal=free_message,
+                                   refusal_stage="build")
                     continue
 
                 _set_force_rerun(project_dir, bool(getattr(args, "force", False)))
@@ -1892,9 +2338,16 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
 
             try:
                 run_step1(project_dir, metashape_path)
+            except StepFailed as exc:
+                result_context["step1_exit"][str(project_dir)] = exc.returncode
+                _record_result(readable_id, result_context, folder=project_dir, step1_exit=exc.returncode,
+                               failure=str(exc))
+                raise
             finally:
                 _set_force_rerun(project_dir, False)
+            result_context["step1_exit"][str(project_dir)] = 0
             _reconcile_stage_after_step1(readable_id)
+            _record_result(readable_id, result_context, folder=project_dir, step1_exit=0)
             print_manual_instructions(project_dir)
             processed_dirs.append(project_dir)
 
@@ -1928,6 +2381,7 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
     except RuntimeError as e:
         elapsed = time.time() - start_time
         print(f"\nERROR: {e}")
+        _record_not_reached(rows, result_context, prepared_folders, readable_id or "the first time point", e)
 
         if VICARIUS_LOGGING and start_event:
             try:
@@ -2379,6 +2833,31 @@ def build_parser() -> argparse.ArgumentParser:
         "timepoints in a processing folder and psx of their own, never in another season set's, and count "
         "only their own chunks against processing.max_chunks_per_psx. Off by default.",
     )
+    continuing = parser.add_argument_group(CONTINUATION_GROUP)
+    continuing.add_argument(
+        "--continue-project", dest="continue_project", type=str, default=None, metavar="PSX",
+        help="TCRMP mode, sent only by the driver: add the one time point named by --ids to this built "
+        "project (an absolute .psx path) as a new chunk, never rebuilding, renaming or removing a chunk "
+        "already in it. Needs --expect-chunks, --before-manifest and --hold-id; refused (exit 2) before "
+        "Metashape starts when the project is not exactly as recorded.",
+    )
+    continuing.add_argument(
+        "--expect-chunks", dest="expect_chunks", type=str, default=None, metavar="IDS",
+        help="With --continue-project: the comma-separated labels the project's chunks must carry, in key "
+        "order, e.g. BTY_T2_2023ann,BTY_T2_2024ann,BTY_T2_2025_pbl.",
+    )
+    continuing.add_argument(
+        "--before-manifest", dest="before_manifest", type=str, default=None, metavar="PATH",
+        help="With --continue-project: the driver's before record of the project folder, an absolute path "
+        "<transect folder>/record/continuation_<YYYYMMDD-HHMMSS>/before_manifest.json; every file must "
+        "still match it apart from what a build may change or add.",
+    )
+    continuing.add_argument(
+        "--hold-id", dest="hold_id", type=str, default=None, metavar="ID",
+        help="The hold this turn wrote on the transect's registry rows (<batch id>/turn<NNN>): a hold "
+        "carrying it lets this run through, any other hold refuses. Required with --continue-project, "
+        "whose every row of the transect must carry it.",
+    )
     parser.add_argument(
         "--reference-projects", dest="reference_projects", type=str, default=None, metavar="JSON",
         help="TCRMP mode, sent only by the driver with --own-project-per-job: a JSON list of "
@@ -2397,8 +2876,46 @@ def finalize_args(parser: argparse.ArgumentParser, args) -> None:
         args.params_version = validate_params_version(args.params_version)
         args.params_file = validate_params_file(args.params_file)
         args.reference_list = validate_reference_projects(args.reference_projects, args.own_project_per_job)
+        args.hold_id = validate_hold_id(getattr(args, "hold_id", None))
+        args.continuation = validate_continuation(args)
     except ValueError as exc:
         parser.error(str(exc))
+
+
+def validate_hold_id(text):
+    """The --hold-id text when it is a hold id, None when the flag is absent; ValueError otherwise."""
+    return None if text is None else continuation.check_hold_id(text)
+
+
+def validate_continuation(args):
+    """The continuation the flags ask for (continuation.Continuation), or None without --continue-project.
+
+    Raises:
+        ValueError: one sentence, for a companion flag without
+            --continue-project, a continuation in a run the driver did not
+            start (step0_naming.started_by_driver), a missing companion, a
+            flag a continuation never runs with, or a path that is not
+            absolute.
+    """
+    psx = getattr(args, "continue_project", None)
+    companions = (("--expect-chunks", getattr(args, "expect_chunks", None)),
+                  ("--before-manifest", getattr(args, "before_manifest", None)))
+    if psx is None:
+        for flag, value in companions + (("--hold-id", getattr(args, "hold_id", None)),):
+            if value is not None:
+                raise ValueError(f"{flag} is used only with --continue-project")
+        return None
+    if not step0_naming.started_by_driver():
+        raise ValueError(f"--continue-project is sent only by the driver's recovery of a missing time point, and "
+                         f"this run was not started by the driver ({step0_naming.STARTED_BY_ENV} does not say "
+                         f"{step0_naming.DRIVER}), so nothing was touched")
+    for flag, value in companions + (("--hold-id", args.hold_id), ("--ids", getattr(args, "ids", None))):
+        if not value:
+            raise ValueError(f"--continue-project needs {flag}")
+    if getattr(args, "force", False) or getattr(args, "own_project_per_job", False) or not args.tcrmp:
+        raise ValueError("A continuation adds one missing time point to a built project in registry mode, so "
+                         "it never runs with --force, --own-project-per-job or --no-tcrmp")
+    return continuation.from_flags(psx, args.expect_chunks, args.before_manifest, args.ids, hold_id=args.hold_id)
 
 
 def validate_reference_projects(text, own_project_per_job: bool) -> list:
@@ -2709,6 +3226,33 @@ def _check_gpu_right_of_way() -> None:
     sys.exit(1)
 
 
+def _see_every_card() -> None:
+    """Let Voyager 1 see every graphics card, whatever a launcher pinned.
+
+    Lauren's rule of 29 Dec 2026: Voyager 1 always runs on both RTX 5090s.
+    The GPU ladder grants only the cards that read as free when a run
+    starts, and a launcher then pins CUDA_VISIBLE_DEVICES to those cards,
+    so one busy card at launch left a multi-day reconstruction on the other
+    card alone. Dropping the pin here, after the right-of-way check, leaves
+    Metashape's own gpu_mask (both cards) in charge for every step.
+
+    Then both_cards.run_on_both_cards makes this run's GPU claim name every
+    card (Lauren, 2026-12-31: "it must run on both cards"), so the right of
+    way protects the run on each card it uses. It waits, and never fails,
+    only while another VOYAGER run or a manual edit window holds a card the
+    claim lacks, and says every outcome in one line. That wait is never
+    skipped: the claim the runner writes just after the start is looked
+    for again, and a desktop that does not answer leaves the judgement to
+    the cards and the ladder file.
+    """
+    pinned = os.environ.pop(CUDA_VISIBLE_DEVICES_ENV, None)
+    if pinned is not None:
+        print(f"GPU: dropped the one-card pin ({pinned}); Voyager 1 sees every card.")
+    # The runner sends this output into the job's log file, where Python holds printed lines back, so each wait
+    # line is flushed as it is said: a wait of a day shows in the log as it happens.
+    both_cards.run_on_both_cards(os.getpid(), say=lambda line: print(line, flush=True))
+
+
 def main():
     """Parse and validate the command line, find Metashape, then run the
     TCRMP (registry) mode or the plain --input/--project mode."""
@@ -2717,6 +3261,7 @@ def main():
     finalize_args(parser, args)
 
     _check_gpu_right_of_way()
+    _see_every_card()
 
     print("\nDetecting Metashape installation...")
     metashape_path = detect_metashape(args.yes)

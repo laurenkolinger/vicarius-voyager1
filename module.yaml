@@ -147,7 +147,7 @@ parameters:
     analysis_path: "processing.min_free_disk_gb"
     description: >-
       Last-line disk guard. Before a timepoint's frame extraction and again
-      before its Metashape build, the run checks how many GB are free on the
+      before its Metashape build, the run checks how many GiB are free on the
       drive that holds the processing folder; below this number the timepoint
       is skipped (marked failed with the reason) and the run continues with
       the rest. The sync driver is expected to manage space; this failsafe
@@ -252,6 +252,54 @@ parameters:
       cameras, tie points, markers and scale bars only. Sent as
       --reference-projects, and only with own_project_per_job on.
 
+  # The continuation: adding one missing time point to a built project
+  # (README, "Adding a missing time point to a deposited project"). The
+  # driver's recovery sets all four; the ordinary form never does. Each is
+  # blank by default and carries no analysis_path, so a launch that leaves
+  # them blank sends nothing, and run_phase1.py refuses (exit 2) any of
+  # them in a run the driver did not start.
+  - name: "continue_project"
+    type: "string"
+    default: ""
+    hidden: true
+    description: >-
+      Leave this blank; the driver fills it with the absolute path of a built
+      project's .psx when it recovers a missing time point. Voyager 1 then
+      adds the one time point named in ids to that project as a new chunk,
+      never rebuilding, renaming or removing a chunk already there. Sent as
+      --continue-project.
+
+  - name: "expect_chunks"
+    type: "string"
+    default: ""
+    hidden: true
+    description: >-
+      Leave this blank; the driver fills it with the labels the project's
+      chunks must carry, in key order and separated by commas. Voyager 1
+      refuses the continuation before Metashape starts when the saved
+      project reads otherwise. Sent as --expect-chunks.
+
+  - name: "before_manifest"
+    type: "string"
+    default: ""
+    hidden: true
+    description: >-
+      Leave this blank; the driver fills it with the absolute path of its
+      before record, record/continuation_<YYYYMMDD-HHMMSS>/before_manifest.json
+      in the transect folder, whose saved/ folder holds the copies Voyager 1
+      checks before it saves. Sent as --before-manifest.
+
+  - name: "hold_id"
+    type: "string"
+    default: ""
+    hidden: true
+    description: >-
+      Leave this blank; the driver fills it with the hold its turn wrote on
+      every registry row of the transect (<batch id>/turn<NNN>). Voyager 1
+      refuses the continuation unless every row carries it, when the run
+      starts and again right before the project is opened. Sent as
+      --hold-id.
+
 # ------------------------------------------------------------------------------
 # RUNTIME REQUIREMENTS
 # ------------------------------------------------------------------------------
@@ -339,6 +387,12 @@ cli:
     # flag (no off flag is declared) and a blank string sends none.
     own_project_per_job_flag: "--own-project-per-job"
     reference_projects_flag: "--reference-projects"
+    # The continuation's four hidden parameters above, sent by the driver's
+    # recovery only: a blank string sends no flag.
+    continue_project_flag: "--continue-project"
+    expect_chunks_flag: "--expect-chunks"
+    before_manifest_flag: "--before-manifest"
+    hold_id_flag: "--hold-id"
 
 # ------------------------------------------------------------------------------
 # UI FIELD LABELS
