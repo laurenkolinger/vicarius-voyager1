@@ -40,6 +40,8 @@ Starting a new Voyager 1 run and resuming one are different things, and the Voya
 
 When a batch that still holds transects is paused, stopped or in error, Start does not make a second batch beside it. The window names the batch and why it stopped, and offers "Resume that batch", "Add these transects to that batch" (a batch on the new places checks the added transects as Start does) or "Scrap it and start this batch", which gives the old batch up before the new one starts. Resume, Add and Scrap need admin mode too.
 
+A paused batch can also be set aside, which keeps all of its work and frees the Voyager 1 line for another batch. In admin mode the window shows "Set aside" under the paused batch; it asks for the batch's id typed in full, the initials and a reason. A set-aside batch runs nothing and loses nothing: every folder and record stays where it is, and the transects it has not finished stay held, so no other batch can take them. "Bring back" returns the batch to paused. It does not resume it: Resume stays a separate press. Neither control deletes anything or starts a build.
+
 Resume never builds a finished time point a second time, and the Voyager 1 window never sends force: a finished time point is built again only after it is rewound in the Atlas control panel.
 
 ## Inputs
