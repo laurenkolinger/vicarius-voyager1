@@ -15,6 +15,7 @@ Run from github_repo:  python3 tests/test_step1_room_pause.py
 import contextlib
 import csv
 import errno
+import gc
 import io
 import json
 import os
@@ -43,25 +44,21 @@ BIG_VOLUME = "64m"
 PRODUCT_BYTES = 4 * 1024 * 1024   # more than the small volume holds, far less than the big one
 
 
-def params(floor=0):
-    """The template parameters with the floor set; 0 keeps the floor off on this small test disk."""
-    made = pin.template_params()
-    made["processing"]["min_free_disk_gb"] = floor
-    return made
-
-
 class Run(object):
     """One stand-in kept across runs of step1.main() on one project, as the disk keeps a project between runs."""
 
     def __init__(self, parent, floor=0):
         self.log = []
-        self.project = pin.make_project(parent, params(floor), IDS)
+        self.project = pin.make_project(parent, pin.template_params(), IDS, floor=floor)
         self.meta = standin.install(self.log)
 
     def main(self, scripts=None, patches=()):
         """Run step1.main() once; returns (exit code or None, the calls this run recorded, console text)."""
         start = len(self.log)
         self.meta.scripts.clear()
+        # A real exit releases the project lock; here the ended run's frames (held by the error a script raised)
+        # hold it until they are collected.
+        gc.collect()
         self.meta.scripts.update(scripts or {})
         out = io.StringIO()
         saved_env = {k: os.environ.get(k) for k in ("CUDA_VISIBLE_DEVICES", "STEP1_MIN_TEMP_FREE_GB")}
@@ -129,8 +126,8 @@ class PausedForRoomMixin(object):
         self.assertEqual(registry_updates(calls, third), [])
         rows = run.tracking()
         self.assertEqual(rows[IDS[0]]["Step 1 complete"], "True")
-        self.assertNotEqual(rows[second]["Step 1 complete"], "True")
-        self.assertNotIn("Error", rows[second]["Status"])
+        self.assertNotEqual(rows.get(second, {}).get("Step 1 complete"), "True")
+        self.assertNotIn("Error", rows.get(second, {}).get("Status", ""))
 
 
 class WriteFailsForRoomTests(PausedForRoomMixin, unittest.TestCase):
@@ -221,8 +218,10 @@ class FloorBeforeEachTimePointTests(unittest.TestCase):
         self.assertEqual(run.tracking()[IDS[0]]["Step 1 complete"], "True")
         self.assertIn("Voyager 1 paused for room before the build of " + IDS[1], said)
         self.assertIn("under its floor of 200 GiB", said)
-        self.assertTrue(any(built for _, _, built in readings))
-        self.assertTrue(all(floor == 200 for _, floor, _ in readings))
+        # The reading that stopped the run is the floor's, taken once the first time point was built; the
+        # readings before each save ask for the save headroom instead (step1.SAVE_HEADROOM_GIB).
+        self.assertIn((200, True), [(floor, built) for _, floor, built in readings])
+        self.assertEqual({floor for _, floor, _ in readings}, {200, 20})
 
     def test_a_short_temp_disk_pauses_before_anything_is_built(self):
         parent = tempfile.mkdtemp(prefix="step1_room_temp_")
@@ -247,7 +246,7 @@ def child_on_small_volume(volume):
     write = {IDS[1]: standin.ChunkScript(write_at="depth_maps", write_bytes=PRODUCT_BYTES)}
     first_code, first_calls, first_said = run.main(write)
     first_rows = run.tracking()
-    subprocess.run(["mount", "-o", "remount,size=" + BIG_VOLUME, volume], check=True)
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "remount,size=" + BIG_VOLUME, "tmpfs", volume], check=True)
     second_code, second_calls, _ = run.main(write)
     print(json.dumps({
         "first": {"code": first_code, "labels": built_labels(first_calls),

@@ -64,11 +64,16 @@ import heartbeat
 import time_point_result
 import card_check
 import continuation
+import room
 
 # Minimum free space on the temp volume (TMPDIR or /tmp) before we start.
 # Metashape spills depth_maps_pyramids here; running out mid-build is the
 # original FLC T6 failure mode (see _DOCS/archive/incidents/INCIDENT_2026-05_parallel_step1_flc_t6.md).
 MIN_TEMP_FREE_GB = int(os.environ.get("STEP1_MIN_TEMP_FREE_GB", "50"))
+# Room a save must find on the processing disk. Metashape's save rewrites the project in place and is not atomic
+# (continue_model), so a save that runs out of room could cut short the project holding every chunk already
+# proven; below this the built chunk is left unsaved and step 1 pauses for room instead.
+SAVE_HEADROOM_GIB = 20
 
 # The project directory is the processing folder (flat layout); config
 # created these on import.
@@ -1020,6 +1025,67 @@ def checkpoint_pause(where, save_fn=None):
         "(completed models are skipped)."
     )
     sys.exit(PAUSE_EXIT_CODE)
+
+
+def room_floor_gib():
+    """processing.min_free_disk_gb, the floor the launcher reads before each step and step 1 before each time point."""
+    return room.floor_gib(PARAMS, say=logging.warning)
+
+
+def pause_for_room(where, failure=None, transect_id=None, folder=None, floor=None):
+    """Stop step 1 as paused for room: one sentence on the console, in the log and in the time point's notes; exit 42.
+
+    Nothing is saved on the way out: the project on disk holds every chunk proven before, and a save on a full
+    disk could cut it short. The time point is not marked failed: its registry row keeps step1_status
+    "running", which the launcher reads on the next run as a run to resume, and status.csv keeps it unbuilt.
+
+    Parameters:
+        where: where step 1 stopped, such as "in the build of MRS_T1_2024ann".
+        failure: the write's error when a write failed for want of room, else None (a pause at the floor).
+        transect_id: the time point the note goes to, or None.
+        folder: the folder whose room is read; default the failed write's folder, else the processing folder.
+        floor: the floor in GiB the reading is compared with; default processing.min_free_disk_gb.
+    """
+    base = DIRECTORIES["base"]
+    where_read = folder or (room.failed_folder(failure, base) if failure is not None else base)
+    reading = room.read_room(where_read, room_floor_gib() if floor is None else floor)
+    sentence = room.pause_sentence(reading, where, cause=failure if failure is not None else "")
+    logging.error(sentence)
+    if transect_id:
+        try:
+            registry_note(transect_id, sentence)
+        except Exception as exc:  # silent-ok: said; the pause never waits on the registry, on another disk
+            logging.error(f"The note of {transect_id} could not be written ({type(exc).__name__}: {exc})")
+    print(sentence, flush=True)
+    sys.exit(PAUSE_EXIT_CODE)
+
+
+def failed_for_room(failure):
+    """True when `failure` is a write that failed for want of room, or came while the processing folder's disk
+    was under its floor (a failure there is paused like the floor itself and never counted against the time
+    point; the next run meets it again once there is room)."""
+    if room.is_room_failure(failure):
+        return True
+    return room.read_room(DIRECTORIES["base"], room_floor_gib()).short
+
+
+def pause_if_short(where, transect_id=None):
+    """At a boundary (before a time point or a save), pause for room when the processing folder is under its floor."""
+    if room.read_room(DIRECTORIES["base"], room_floor_gib()).short:
+        pause_for_room(where, transect_id=transect_id)
+
+
+def save_or_pause(doc, psx_path, transect_id):
+    """doc.save(psx_path) when the project's disk has room for a save, else pause for room with the chunk unsaved.
+
+    The room asked for is SAVE_HEADROOM_GIB, or the floor when that is lower; a floor of 0 turns this off too.
+    """
+    headroom = min(SAVE_HEADROOM_GIB, room_floor_gib())
+    folder = os.path.dirname(psx_path) or "."
+    if room.read_room(folder, headroom).short:
+        pause_for_room(f"before saving {os.path.basename(psx_path)} with {transect_id}",
+                       transect_id=transect_id, folder=folder, floor=headroom)
+    doc.save(psx_path)
 
 
 def acquire_project_lock(step_name):
@@ -2041,6 +2107,8 @@ def process_transect(transect_id, chunk, doc, psx_path):
         return run_post_alignment_stages(transect_id, chunk, psx_path, start_time, products_cfg, model_cfg)
 
     except Exception as e:
+        if failed_for_room(e):
+            pause_for_room(f"in the build of {transect_id}", e, transect_id)
         error_time = now_stamp()
         error_msg = f"Error processing model {transect_id}: {str(e)}"
         logging.error(error_msg)
@@ -2113,7 +2181,7 @@ def _save_built_chunk(doc, chunk, transect_id, facts, psx_path, results):
     logging.info(f"Saving document to {psx_path} after processing {transect_id}")
     _set_stage(transect_id, "saving")
     Metashape.app.update()
-    doc.save(psx_path)
+    save_or_pause(doc, psx_path, transect_id)
 
     logging.info(f"Verifying saved chunk {transect_id} in {os.path.basename(psx_path)}")
     _set_stage(transect_id, "verifying")
@@ -2234,6 +2302,7 @@ def process_model(transect_ids, psx_path, continuation=None):
             f"before model {transect_id} in {os.path.basename(psx_path)}",
             save_fn=(lambda: doc.save(psx_path)) if results else None,
         )
+        pause_if_short(f"before the build of {transect_id}", transect_id)
 
         # Skip if already processed
         status = get_transect_status(transect_id)
@@ -2289,7 +2358,7 @@ def process_model(transect_ids, psx_path, continuation=None):
             # persisted for forensic inspection.
             logging.info(f"Saving document to {psx_path} after FAILED processing of {transect_id}")
             Metashape.app.update()
-            doc.save(psx_path)
+            save_or_pause(doc, psx_path, transect_id)
 
     # Final save, then read the labels the bundle now holds before the
     # document is released: the range rename below needs them, and so do the
@@ -2432,6 +2501,7 @@ def continue_model(transect_ids, psx_path, cont):
             f"{', '.join(cont.new_ids)} in {cont.psx}, so nothing was built.")
     transect_id = transect_ids[0]
     checkpoint_pause(f"before model {transect_id} in {os.path.basename(psx_path)}")
+    pause_if_short(f"before the build of {transect_id}", transect_id)
     if get_transect_status(transect_id).get("Step 1 complete", "False") == "True":
         raise continuation.ContinuationRefused(f"status.csv already reads {transect_id} as built, so nothing was "
                                                "built.")
@@ -2628,7 +2698,12 @@ def main():
     # race against this one (the 2026-05 FLC T6 incident root cause).
     # The lock_fp must stay open for the lifetime of main(); we bind it
     # to a local so it is released on return / exception.
-    check_temp_free_space()
+    try:
+        check_temp_free_space()
+    except RuntimeError as exc:
+        # A temp disk short of room is a pause for room like any other: the build waits for room, never fails.
+        logging.error(str(exc))
+        pause_for_room("before step 1 started", folder=os.environ.get("TMPDIR", "/tmp"), floor=MIN_TEMP_FREE_GB)
     lock_fp = acquire_project_lock("step1")  # noqa: F841 -- holds the flock
     # A card the launcher pinned must be one Metashape can be held to, or
     # nothing starts (TODO T20260930-132925).
@@ -2676,6 +2751,7 @@ def main():
         naming = naming3d()
         for transect_id in unprocessed_transects:
             checkpoint_pause(f"before timepoint {transect_id}")
+            pause_if_short(f"before the build of {transect_id}", transect_id)
             try:
                 parts = naming.id_parts(transect_id)
             except ValueError as e:
@@ -2700,14 +2776,26 @@ def main():
                 final_psx_path, results = _build([transect_id], psx_path, continuation=cont)
             except continuation.ContinuationRefused as exc:
                 _refuse_continuation(str(exc))
+            except Exception as exc:
+                # A save or a finishing write out of room stops the run as paused, never as a crash that the
+                # launcher would read as a failed time point.
+                if failed_for_room(exc):
+                    pause_for_room(f"in the build of {transect_id}", exc, transect_id)
+                raise
             for done_id, facts in results.items():
                 processed.append((done_id, final_psx_path, facts))
     else:
         timestamp = datetime.datetime.now().strftime("%Y%m%d")
         for psx_path, batch in non_tcrmp_batches(unprocessed_transects, timestamp):
             checkpoint_pause(f"before {os.path.basename(psx_path)}")
+            pause_if_short(f"before {os.path.basename(psx_path)}")
             logging.info(f"Starting {os.path.basename(psx_path)} with {len(batch)} model(s)")
-            final_psx_path, results = _build(batch, psx_path)
+            try:
+                final_psx_path, results = _build(batch, psx_path)
+            except Exception as exc:
+                if failed_for_room(exc):
+                    pause_for_room(f"in {os.path.basename(psx_path)}", exc)
+                raise
             for done_id, facts in results.items():
                 processed.append((done_id, final_psx_path, facts))
 
