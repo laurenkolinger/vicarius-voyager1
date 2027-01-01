@@ -3248,7 +3248,9 @@ def _see_every_card() -> None:
     pinned = os.environ.pop(CUDA_VISIBLE_DEVICES_ENV, None)
     if pinned is not None:
         print(f"GPU: dropped the one-card pin ({pinned}); Voyager 1 sees every card.")
-    both_cards.run_on_both_cards(os.getpid())
+    # The runner sends this output into the job's log file, where Python holds printed lines back, so each wait
+    # line is flushed as it is said: a wait of a day shows in the log as it happens.
+    both_cards.run_on_both_cards(os.getpid(), say=lambda line: print(line, flush=True))
 
 
 def main():
