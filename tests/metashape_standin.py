@@ -45,6 +45,7 @@ STAGE_FIRST_CALL = {
     "scaling": "detectMarkers", "dem": "buildDem", "delete_depth_maps": "remove:depth_maps",
     "decimating": "decimateModel", "texturing": "buildTexture"}
 # "remove:<item>" fails only the call that removes that item (a clear before the stages also calls remove).
+WRITE_BLOCK_BYTES = 64 * 1024   # a product written by write_at goes to the disk in blocks of this size
 
 
 class Const(str):
@@ -65,7 +66,7 @@ class ChunkScript(object):
 
     def __init__(self, cameras=6, aligned=5, tie_points=200, model_faces=10000, textures=1,
                  elevation_resolution=0.0012, markers=DEFAULT_MARKERS, fail_at=None, no_model=False,
-                 area=4.0):
+                 area=4.0, fail_with=None, write_at=None, write_bytes=0):
         """Describe one chunk's build.
 
         Parameters:
@@ -79,12 +80,18 @@ class ChunkScript(object):
             fail_at: a Metashape method name or a stage name; the call raises RuntimeError.
             no_model: buildModel leaves chunk.model None.
             area: square metres the model reports.
+            fail_with: the exception the call named by fail_at raises, in place of the stand-in RuntimeError.
+            write_at: a Metashape method name or a stage name; the call writes write_bytes real bytes into the
+                project's .files folder first, as a build writes its products there (a full disk then fails it).
+            write_bytes: how many bytes that call writes.
         """
         self.cameras, self.aligned, self.tie_points = cameras, aligned, tie_points
         self.model_faces, self.textures = model_faces, textures
         self.elevation_resolution, self.markers = elevation_resolution, tuple(markers)
         self.fail_at = STAGE_FIRST_CALL.get(fail_at, fail_at)
         self.no_model, self.area = no_model, area
+        self.fail_with = fail_with
+        self.write_at, self.write_bytes = STAGE_FIRST_CALL.get(write_at, write_at), write_bytes
 
 
 class Vector(object):
@@ -315,8 +322,24 @@ class Chunk(object):
     def _call(self, name, args=(), kwargs=None):
         """Record the call; raise when the script says this call fails."""
         self._standin.rec.add("chunk." + name, args, kwargs)
+        if self._script.write_at == name and self._script.write_bytes:
+            self._write_products(name, self._script.write_bytes)
         if self._script.fail_at == name:
+            if self._script.fail_with is not None:
+                raise self._script.fail_with
             raise RuntimeError("stand-in failure at " + name)
+
+    def _write_products(self, name, count):
+        """Write `count` real bytes into <project>.files/<label>_<call>.bin, in blocks, as a build writes its products."""
+        folder = self._doc.path[:-len(".psx")] + ".files"
+        os.makedirs(folder, exist_ok=True)
+        block = b"\0" * WRITE_BLOCK_BYTES
+        with open(os.path.join(folder, "%s_%s.bin" % (self.label, name)), "wb") as fh:
+            written = 0
+            while written < count:
+                fh.write(block[:count - written])
+                fh.flush()
+                written += min(WRITE_BLOCK_BYTES, count - written)
 
     def addPhotos(self, paths, **kw):
         self._call("addPhotos", [sorted(paths)], kw)
