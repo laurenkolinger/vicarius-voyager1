@@ -3240,7 +3240,10 @@ def _see_every_card() -> None:
     card (Lauren, 2026-12-31: "it must run on both cards"), so the right of
     way protects the run on each card it uses. It waits, and never fails,
     only while another VOYAGER run or a manual edit window holds a card the
-    claim lacks, and says every outcome in one line.
+    claim lacks, and says every outcome in one line. That wait is never
+    skipped: the claim the runner writes just after the start is looked
+    for again, and a desktop that does not answer leaves the judgement to
+    the cards and the ladder file.
     """
     pinned = os.environ.pop(CUDA_VISIBLE_DEVICES_ENV, None)
     if pinned is not None:
