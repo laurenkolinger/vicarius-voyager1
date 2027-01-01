@@ -209,9 +209,9 @@ class EntryGuardTests(unittest.TestCase):
     def _entry(self, failure):
         parent = tempfile.mkdtemp(prefix="room_entry_")
         self.addCleanup(shutil.rmtree, parent, True)
-        project = pin.make_project(parent, pin.template_params(), IDS)
+        run = Run(parent)
         with contextlib.redirect_stdout(io.StringIO()):
-            step1 = pin.load_step1(project)
+            step1 = pin.load_step1(run.project)
         with mock.patch.object(step1, "main", side_effect=failure), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(BaseException) as caught:
                 step1.run_main()

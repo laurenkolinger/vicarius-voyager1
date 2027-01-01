@@ -2868,5 +2868,20 @@ def main():
         )
 
 
+def run_main():
+    """main(), with a write out of room anywhere in step 1 paused for room (exit 42), never a failed exit.
+
+    The extraction and the build pause for room themselves; this catches a room error raised anywhere else,
+    such as a status.csv write, so the driver reads a pause and Resume carries on. Any other failure is
+    raised as it was.
+    """
+    try:
+        main()
+    except Exception as exc:
+        if room.is_room_failure(exc):
+            pause_for_room("in step 1", exc)
+        raise
+
+
 if __name__ == "__main__":
-    main()
+    run_main()
