@@ -573,6 +573,21 @@ class DesktopNotAnsweringTests(_Launcher):
         self.go()
         self.assertEqual(self.slept.count(self.both_cards.WAIT_POLL_S), 2)
 
+    def test_an_ask_that_raises_beside_a_window_short_of_memory_keeps_the_wait(self):
+        self.window()
+        self.ask = mock.Mock(side_effect=OSError("connection reset"))
+        self.at(2 * self.both_cards.WAIT_POLL_S, lambda: self.close_window(self.own()))
+        self.go()
+        self.assertEqual(self.slept, [self.both_cards.WAIT_POLL_S] * 2)
+        self.assertIn("OSError: connection reset", self.waits()[0])
+
+    def test_a_wait_answer_is_waited_for_when_nothing_the_launcher_sees_holds_a_card(self):
+        self.write_claims(self.own())
+        self.answers = [{"decision": "wait", "holders": [], "message": "the machine has 92 GB available."},
+                        granted(UUID0, UUID1)]
+        self.assertTrue(self.go()["claim_corrected"])
+        self.assertEqual(self.slept, [self.both_cards.WAIT_POLL_S])
+
     def test_a_claim_shown_late_on_an_ancestor_is_this_run_s_own_and_never_waited_for(self):
         """A "Run in terminal" start claims on the terminal, an ancestor, and that claim can show after the limit."""
         editor = entry(EDITOR, "editor", "me_BTY_T2", [UUID1])
