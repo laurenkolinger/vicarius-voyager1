@@ -1060,6 +1060,18 @@ def pause_for_room(where, failure=None, transect_id=None, folder=None, floor=Non
     sys.exit(PAUSE_EXIT_CODE)
 
 
+def _pause_finish_for_room(results, psx_path, failure):
+    """Pause for room when the write-back after a build failed for want of room; return otherwise.
+
+    Every time point in `results` is built and proven on disk, and status.csv says so. Nothing is marked
+    failed: each result already names its registry write as pending, the state a process ended between the
+    two writes leaves, and the registry keeps step1_status "running".
+    """
+    if failed_for_room(failure):
+        first = next(iter(results), None)
+        pause_for_room(f"in the registry write-back of {os.path.basename(psx_path)}", failure, first)
+
+
 def failed_for_room(failure):
     """True when `failure` is a write that failed for want of room, or came while the processing folder's disk
     was under its floor (a failure there is paused like the floor itself and never counted against the time
@@ -2416,6 +2428,7 @@ def process_model(transect_ids, psx_path, continuation=None):
         logging.error(
             f"Step 1 finalization failed for {os.path.basename(psx_path)}: {exc}")
         traceback.print_exc()
+        _pause_finish_for_room(results, psx_path, exc)
         _fail_registry(results, exc)
 
     return final_psx_path, results
@@ -2536,6 +2549,7 @@ def continue_model(transect_ids, psx_path, cont):
         except Exception as exc:  # silent-ok: recorded against the time point; the build is already proven on disk
             logging.error(f"Step 1 finalization failed for {os.path.basename(psx_path)}: {exc}")
             traceback.print_exc()
+            _pause_finish_for_room(results, psx_path, exc)
             _fail_registry(results, exc)
     return psx_path, results
 

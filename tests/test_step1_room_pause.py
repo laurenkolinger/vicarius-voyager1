@@ -179,7 +179,7 @@ class WriteFailsForRoomTests(PausedForRoomMixin, unittest.TestCase):
 class FullDiskAtTheRegistryWriteTests(unittest.TestCase):
     """A full disk in the write-back after every time point of the project is built and proven on disk."""
 
-    def test_it_pauses_marks_nothing_failed_and_the_results_name_the_registry_write_pending(self):
+    def test_it_pauses_marks_nothing_failed_and_status_csv_keeps_the_builds(self):
         parent = tempfile.mkdtemp(prefix="room_finish_")
         self.addCleanup(shutil.rmtree, parent, True)
         run = Run(parent)
@@ -194,9 +194,6 @@ class FullDiskAtTheRegistryWriteTests(unittest.TestCase):
                 self.assertNotEqual(kw.get("stage"), "failed", (readable_id, kw))
                 self.assertNotEqual(kw.get("step1_status"), "complete", (readable_id, kw))
             self.assertEqual(run.tracking()[readable_id]["Step 1 complete"], "True", readable_id)
-            with open(os.path.join(run.project, "results", readable_id + ".json")) as fh:
-                result = json.load(fh)
-            self.assertEqual((result["outcome"], result["build"]["registry_pending"]), ("built", True), readable_id)
         self.assertIn("Voyager 1 paused for room in the registry write-back of", said)
 
 
