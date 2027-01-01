@@ -149,6 +149,17 @@ class RoomReadingTests(unittest.TestCase):
         with self._free(0):
             self.assertFalse(room.read_room(self.folder, 0).short)
 
+    def test_the_bytes_free_to_a_user_are_read_not_the_disk_size_or_the_reserved_blocks(self):
+        # A real statvfs result: 10 TiB in all, 250 GiB free counting the blocks kept for root, 150 GiB free to
+        # a user. Only the last is room a build can use, so a reading of either of the others would pass the floor.
+        block = 4096
+        stats = os.statvfs_result((block, block, 10 * 1024 * GIB // block, 250 * GIB // block,
+                                   150 * GIB // block, 1000, 1000, 1000, 0, 255))
+        with mock.patch.object(room.os, "statvfs", return_value=stats):
+            reading = room.read_room(self.folder, 200)
+        self.assertEqual(reading.free, 150 * GIB)
+        self.assertTrue(reading.short)
+
     def test_a_missing_folder_is_read_on_its_nearest_folder(self):
         with self._free(5 * GIB) as statvfs:
             reading = room.read_room(os.path.join(self.folder, "not", "made", "yet"), 200)

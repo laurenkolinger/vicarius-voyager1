@@ -176,6 +176,30 @@ class WriteFailsForRoomTests(PausedForRoomMixin, unittest.TestCase):
         self.assertEqual(self.run.tracking()[IDS[2]]["Step 1 complete"], "True")
 
 
+class FullDiskAtTheRegistryWriteTests(unittest.TestCase):
+    """A full disk in the write-back after every time point of the project is built and proven on disk."""
+
+    def test_it_pauses_marks_nothing_failed_and_the_results_name_the_registry_write_pending(self):
+        parent = tempfile.mkdtemp(prefix="room_finish_")
+        self.addCleanup(shutil.rmtree, parent, True)
+        run = Run(parent)
+
+        def full(*args, **kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device", os.path.join(run.project, "results"))
+        code, calls, said = run.main(patches=(lambda s: mock.patch.object(s, "registry_success", full),))
+        self.assertEqual(code, PAUSED, said[-2000:])
+        for readable_id in IDS:
+            for kw in registry_updates(calls, readable_id):
+                self.assertNotEqual(kw.get("step1_status"), "failed", (readable_id, kw))
+                self.assertNotEqual(kw.get("stage"), "failed", (readable_id, kw))
+                self.assertNotEqual(kw.get("step1_status"), "complete", (readable_id, kw))
+            self.assertEqual(run.tracking()[readable_id]["Step 1 complete"], "True", readable_id)
+            with open(os.path.join(run.project, "results", readable_id + ".json")) as fh:
+                result = json.load(fh)
+            self.assertEqual((result["outcome"], result["build"]["registry_pending"]), ("built", True), readable_id)
+        self.assertIn("Voyager 1 paused for room in the registry write-back of", said)
+
+
 class ResumeAfterRoomTests(unittest.TestCase):
     """The next run, once room is made, carries on from the time point that paused; finished work is kept."""
 
