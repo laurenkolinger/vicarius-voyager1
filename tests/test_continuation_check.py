@@ -811,10 +811,14 @@ import run_phase1  # noqa: E402
 
 
 def continuation_facts_allowed():
-    """Let the made-up registry store the continuation section, as the driver's library does once merged."""
+    """Let the made-up registry store the continuation section, as the driver's library does once merged.
+
+    Always a patch the caller can start and stop: a patch that changes nothing once the library names the
+    section (it does since the merge of 2026-12-31 22:48 AST), so setUp works before the merge and after it.
+    """
     sections = tuple(registry_client._registry.FACT_SECTIONS)
     if run_phase1.CONTINUATION_SECTION in sections:
-        return contextlib.nullcontext()
+        return mock.patch.object(registry_client._registry, "FACT_SECTIONS", sections)
     return mock.patch.object(registry_client._registry, "FACT_SECTIONS",
                              sections + (run_phase1.CONTINUATION_SECTION,))
 

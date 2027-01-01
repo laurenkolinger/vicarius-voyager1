@@ -330,7 +330,7 @@ class Chunk(object):
             raise RuntimeError("stand-in failure at " + name)
 
     def _write_products(self, name, count):
-        """Write `count` real bytes into <project>.files/<label>_<call>.bin, in blocks, as a build writes its products."""
+        """Write `count` real bytes into <project>.files/<label>_<call>.bin, in blocks, as a build writes."""
         folder = self._doc.path[:-len(".psx")] + ".files"
         os.makedirs(folder, exist_ok=True)
         block = b"\0" * WRITE_BLOCK_BYTES

@@ -97,13 +97,19 @@ def make_project(parent, params, ids, floor=TEST_FLOOR_GIB):
         parent: the folder the project is made in.
         params: a mapping or the text of analysis_params.yaml.
         ids: the timepoint ids that get a frames/ folder.
-        floor: processing.min_free_disk_gb written into the parameters.
+        floor: processing.min_free_disk_gb written into parameters that hold a processing mapping; a text
+            without one (malformed, empty or oversized on purpose) is written as it is.
     """
     project = os.path.join(parent, PROJECT_FOLDER_NAME)
     os.makedirs(project)
-    made = yaml.safe_load(params) if isinstance(params, str) else dict(params)
-    made["processing"] = dict(made.get("processing") or {}, min_free_disk_gb=floor)
-    text = yaml.safe_dump(made, sort_keys=False)
+    text = params if isinstance(params, str) else yaml.safe_dump(dict(params), sort_keys=False)
+    try:
+        made = yaml.safe_load(text)
+    except yaml.YAMLError:
+        made = None
+    if isinstance(made, dict) and isinstance(made.get("processing"), dict):
+        made["processing"]["min_free_disk_gb"] = floor
+        text = yaml.safe_dump(made, sort_keys=False)
     with open(os.path.join(project, "analysis_params.yaml"), "w", encoding="utf-8") as fh:
         fh.write(text)
     for readable_id in ids:

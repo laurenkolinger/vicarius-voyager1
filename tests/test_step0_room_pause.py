@@ -135,8 +135,9 @@ class FakeFfmpeg(object):
 
 def patched(fake, hardware=False):
     """The patches a unit case runs step 0 under: the probe, the decode choice and ffmpeg."""
+    decode = ["-hwaccel", "cuda"] if hardware else []
     return (lambda s: mock.patch.object(s, "_probe_recording", lambda rid, path: dict(PROBE)),
-            lambda s: mock.patch.object(s.videos, "hwaccel_args", lambda codec: ["-hwaccel", "cuda"] if hardware else []),
+            lambda s: mock.patch.object(s.videos, "hwaccel_args", lambda codec: list(decode)),
             lambda s: mock.patch.object(s, "_run_ffmpeg", fake))
 
 
