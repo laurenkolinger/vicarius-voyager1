@@ -47,6 +47,7 @@ with stage="failed" and a note, so the atlas stops counting it as live.
 import errno
 import os
 import pwd
+import re
 import sys
 import math
 import logging
@@ -69,6 +70,7 @@ from config import (
 import frame_record
 import manifest
 import registry_client
+import room
 import videos
 from step0_naming import (RecordingFolderLinkLoop, RecordingFolderMissing, RecordingFolderNotReadable,
                          RecordingFolderUnreachable, RecordingMissing, RecordingNotReadable, disk_not_connected_refusal,
@@ -112,6 +114,57 @@ def checkpoint_pause(where):
         "(already-extracted timepoints are skipped)."
     )
     sys.exit(PAUSE_EXIT_CODE)
+
+
+class FramesOutOfRoom(OSError):
+    """ffmpeg ran out of room writing a time point's frames (errno ENOSPC, the frames folder as its filename)."""
+
+    def __init__(self, video_path, output_dir, ffmpeg_output):
+        last = [line for line in ffmpeg_output.splitlines() if room.is_room_failure(line)][-1:]
+        super().__init__(errno.ENOSPC, f"ffmpeg ran out of room writing the frames of {os.path.basename(video_path)}: "
+                         f"{(last or [ffmpeg_output[-300:]])[0].strip()}", output_dir)
+
+
+def pause_for_room(where, failure=None, readable_id=None):
+    """Stop step 0 as paused for room: one sentence on the console, in the log and in the notes; exit 42.
+
+    The time point is not marked failed or extracted, and the frames it wrote stay: the next run extracts it
+    again from its first frame, writing over them.
+
+    Parameters:
+        where: where step 0 stopped, such as "in the extraction of MRS_T1_2024ann".
+        failure: the write's error when a write failed for want of room, else None (a pause at the floor).
+        readable_id: the time point the note goes to, or None.
+    """
+    base = DIRECTORIES["base"]
+    folder = room.failed_folder(failure, base) if failure is not None else base
+    reading = room.read_room(folder, room.floor_gib(PARAMS, say=logging.warning))
+    sentence = room.pause_sentence(reading, where, cause=failure if failure is not None else "")
+    logging.error(sentence)
+    if readable_id:
+        try:
+            registry_note(readable_id, sentence)
+        except Exception as exc:  # silent-ok: said; the pause never waits on the registry, on another disk
+            logging.error(f"The note of {readable_id} could not be written ({type(exc).__name__}: {exc})")
+    print(sentence, flush=True)
+    sys.exit(PAUSE_EXIT_CODE)
+
+
+def pause_if_short(where, readable_id=None):
+    """Before a time point, pause for room when the processing folder is under its floor."""
+    if room.read_room(DIRECTORIES["base"], room.floor_gib(PARAMS, say=logging.warning)).short:
+        pause_for_room(where, readable_id=readable_id)
+
+
+def frames_of_part(video_path, output_dir):
+    """The frames in `output_dir` named after `video_path` (frame_output_pattern), sorted.
+
+    Counted by name, not as the files that are new: a run after a pause for room writes over the frames the
+    paused run left, and those are this part's frames too.
+    """
+    stem = re.escape(os.path.splitext(os.path.basename(video_path))[0])
+    named = re.compile(stem + r"_[0-9]{5,}\.tiff\Z")
+    return sorted(os.path.join(output_dir, f) for f in os.listdir(output_dir) if named.match(f))
 
 
 # Longest note this step writes into the registry's operator-owned notes
@@ -656,20 +709,22 @@ def extract_frames_for_part(video_path, output_dir, frames_for_part, duration_s,
     if result.returncode != 0:
         graphics_card_failed = bool(hw_args)
         stderr = (result.stderr or b"").decode(errors="replace").strip()
+        if room.is_room_failure(stderr):
+            # A software retry would meet the same full disk and write more frames into it.
+            raise FramesOutOfRoom(video_path, output_dir, stderr)
         logging.warning(f"Hardware-accelerated ffmpeg failed for {video_path}: {stderr[-1000:]}")
         print("Hardware-accelerated extraction failed, retrying with software decoding...")
         result = _run_ffmpeg(video_path, out_pattern, rate, start_number, [],
                              progress_cb=progress_cb, window=window)
         if result.returncode != 0:
             stderr2 = (result.stderr or b"").decode(errors="replace").strip()
+            if room.is_room_failure(stderr2):
+                raise FramesOutOfRoom(video_path, output_dir, stderr2)
             logging.error(f"Software ffmpeg extraction also failed for {video_path}: {stderr2[-1000:]}")
             print(f"ERROR: ffmpeg failed for {os.path.basename(video_path)}: {stderr2[-1000:]}")
             return 0, []
 
-    extracted_frame_paths = sorted([
-        os.path.join(output_dir, f) for f in os.listdir(output_dir)
-        if f.endswith(".tiff") and f not in existing_files
-    ])
+    extracted_frame_paths = frames_of_part(video_path, output_dir)
     frames_extracted = len(extracted_frame_paths)
 
     if frames_extracted == 0:
@@ -920,6 +975,10 @@ def process_timepoint(readable_id, video_paths, row=None, tcrmp=True):
         return readable_id, True
 
     except Exception as e:
+        # Step 0's writers, ffmpeg and Python, name a full disk every time (room.py), so the words decide here;
+        # step 1 also pauses a failure under the floor, because Metashape's words are not known for every write.
+        if room.is_room_failure(e):
+            pause_for_room(f"in the extraction of {readable_id}", e, readable_id)
         error_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         error_msg = f"Error processing timepoint {readable_id}: {str(e)}"
         logging.error(error_msg, exc_info=True)
@@ -1059,6 +1118,7 @@ def main():
         # Pause boundary: the previous timepoint's frames are fully extracted
         # and its tracking row updated. Stop here before starting the next.
         checkpoint_pause(f"before timepoint {readable_id}")
+        pause_if_short(f"before the extraction of {readable_id}", readable_id)
 
         logging.info(f"Processing timepoint {idx}/{total}: {readable_id} "
                      f"with {len(video_paths)} part(s)")

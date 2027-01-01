@@ -7,7 +7,7 @@ Purpose: Pin that step 0 pauses for room, and never goes on to the next time poi
          run, once room is made, extracts the paused time point whole and counts its frames right although the
          paused run left some of them behind. A decode failure that is not for room still retries in software.
 Inputs:  throwaway project folders and a stubbed registry; ffmpeg stood in by a function that writes frame files,
-         and, for the real fill, the real ffmpeg writing a real video's frames onto a 512 KiB memory volume in a
+         and, for the real fill, the real ffmpeg writing a real video's frames onto a 320 KiB memory volume in a
          private namespace (unshare), grown afterwards as a person making room would.
 Outputs: unittest results. No graphics card: hardware decoding is off in every case that runs ffmpeg.
 
@@ -46,7 +46,7 @@ PROBE = {"width": 64, "height": 48, "codec": "h264", "duration_s": 2.0, "nb_fram
 UNSHARE = "/usr/bin/unshare"
 FFMPEG = "/usr/bin/ffmpeg"
 CHILD_FLAG = "--child-on-small-volume"
-SMALL_VOLUME = "512k"
+SMALL_VOLUME = "320k"      # holds one time point's frames and the logs, not two
 BIG_VOLUME = "16m"
 REAL_FRAMES = 12            # 12 frames of 64x48 at 16 bits a channel: about 220 KB a time point
 
@@ -122,7 +122,7 @@ class FakeFfmpeg(object):
     def __call__(self, video_path, out_pattern, rate, start_number, hwaccel_args, progress_cb=None, window=None):
         name = os.path.basename(video_path)
         self.calls.append((name, list(hwaccel_args)))
-        if hwaccel_args and self.fail_hardware:
+        if hwaccel_args and self.fail_hardware and self.fail_video in (None, name):
             return subprocess.CompletedProcess([], self.fail_hardware[0], b"", self.fail_hardware[1].encode())
         failing = name == self.fail_video
         for i in range(self.partial if failing else FRAMES):
@@ -220,7 +220,7 @@ class FloorBeforeEachTimePointTests(Step0Case):
 
 
 def child_on_small_volume(volume, videos):
-    """In the child: the real ffmpeg fills the 512 KiB volume on the second time point; grow it; run again."""
+    """In the child: the real ffmpeg fills the 320 KiB volume on the second time point; grow it; run again."""
     project = Project(volume, frames=REAL_FRAMES, videos_dir=videos)
     no_card = (lambda s: mock.patch.object(s.videos, "hwaccel_args", lambda codec: []),)
     first_code, first_said = project.main(no_card)
