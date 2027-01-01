@@ -15,6 +15,7 @@ Run from github_repo:  python3 tests/test_step0_room_pause.py
 """
 import contextlib
 import csv
+import errno
 import io
 import json
 import os
@@ -183,6 +184,28 @@ class FullDiskInExtractionTests(Step0Case):
         self.assertIn(code, (None, 0))
         self.assertEqual([c for c in fake.calls if c[0] == VIDEOS[1]],
                          [(VIDEOS[1], ["-hwaccel", "cuda"]), (VIDEOS[1], [])])
+
+
+class EntryGuardTests(Step0Case):
+    """A write out of room anywhere in step 0, outside the guarded extraction, still pauses it: run_main."""
+
+    def _entry(self, failure):
+        project = Project(self.parent)
+        with contextlib.redirect_stdout(io.StringIO()):
+            step0 = load_step0(project.dir)
+        with mock.patch.object(step0, "main", side_effect=failure), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(BaseException) as caught:
+                step0.run_main()
+        return caught.exception
+
+    def test_a_room_failure_anywhere_pauses(self):
+        stop = self._entry(OSError(errno.ENOSPC, "No space left on device", self.parent))
+        self.assertIsInstance(stop, SystemExit)
+        self.assertEqual(stop.code, PAUSED)
+
+    def test_any_other_failure_is_raised_as_it_was(self):
+        stop = self._entry(RuntimeError("something else"))
+        self.assertIsInstance(stop, RuntimeError)
 
 
 class ResumeAfterRoomTests(Step0Case):

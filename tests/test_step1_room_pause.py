@@ -203,6 +203,29 @@ class FullDiskAtTheRegistryWriteTests(unittest.TestCase):
         self.assertIn("Voyager 1 paused for room in the registry write-back of", said)
 
 
+class EntryGuardTests(unittest.TestCase):
+    """A write out of room anywhere in step 1, outside the guarded build, still pauses it: run_main."""
+
+    def _entry(self, failure):
+        parent = tempfile.mkdtemp(prefix="room_entry_")
+        self.addCleanup(shutil.rmtree, parent, True)
+        project = pin.make_project(parent, pin.template_params(), IDS)
+        with contextlib.redirect_stdout(io.StringIO()):
+            step1 = pin.load_step1(project)
+        with mock.patch.object(step1, "main", side_effect=failure), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(BaseException) as caught:
+                step1.run_main()
+        return caught.exception
+
+    def test_a_room_failure_anywhere_pauses(self):
+        stop = self._entry(OSError(errno.ENOSPC, "No space left on device", tempfile.gettempdir()))
+        self.assertIsInstance(stop, SystemExit)
+        self.assertEqual(stop.code, PAUSED)
+
+    def test_any_other_failure_is_raised_as_it_was(self):
+        self.assertIsInstance(self._entry(RuntimeError("something else")), RuntimeError)
+
+
 class ResumeAfterRoomTests(unittest.TestCase):
     """The next run, once room is made, carries on from the time point that paused; finished work is kept."""
 
