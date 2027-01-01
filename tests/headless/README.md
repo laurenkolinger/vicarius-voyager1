@@ -23,6 +23,18 @@ VOYAGER1_REBUILD_REAL=1 REBUILD_REAL_BESIDE_A_BUILD=1 REBUILD_REAL_USE_CARDS=1 R
 
 With cards, the gate's code is imported read only from the live manual edit clone, and its claim client asks the desktop on port 5090 over HTTP, the platform's own claim path. The claim names the check's own process, an ancestor of every Metashape it starts, which is how the desktop's watcher attributes a card holder to a claim (`gpu_watcher.attribute`, the descendant walk up to 8 levels). Every Metashape runs at `oom_score_adj` 1000 and a normal processor share. The rebuild starts through `src/run_rebuild.py` with `--give-way --memory-floor-gb 70` (and `--cpu-only` only without cards) and `TMPDIR` inside the work folder.
 
+## R20: the continuation's save leaves the built chunks as they were
+
+[test_continuation_save_real.py](test_continuation_save_real.py) makes a tiny project of its own from made-up photos ([synthetic_frames.py](synthetic_frames.py)), three built chunks, runs Voyager 1's continuation on it in a real Metashape ([continue_r20.py](continue_r20.py), which calls `step1._build` with a Continuation) and compares every file of the project folder (size and SHA-256) before and after. It passes only when every file under each built chunk's folder is byte for byte the same, the three chunks read the same counts after a reopen, and anything else that changed is on a named list in the test. [make_r20_project.py](make_r20_project.py) makes the project.
+
+Run it from the clone root, outside the read-only sandbox, with every card hidden and after the process reading shows no Metashape or Voyager 1 run (the test reads it again before every start and stands aside otherwise):
+
+```
+VOYAGER1_REBUILD_REAL=1 R20_WORK=<new folder under /mnt/rip/vicarius_scratch> CUDA_VISIBLE_DEVICES= nice -n 19 /usr/bin/python3 -B tests/headless/test_continuation_save_real.py -v
+```
+
+It takes about 6 minutes on the processor. It does not cover: the registry hold check and the driver's saved copies check (both stood in for, see continue_r20.py), a run on the cards, photos from a real survey, chunks with hand markers or scale bars, a project of real size, or a save cut short.
+
 ## Output files (in the work folder)
 
 - `starts.log`: one line per start: the graphics-card compute list, any live Metashape or Voyager lines, whether it ran beside a build, and the memory available.
