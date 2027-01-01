@@ -37,6 +37,7 @@ import fcntl
 import importlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -55,6 +56,7 @@ import gap_fill
 import gpu_claim
 import reference_seasons
 import registry_client
+import room
 import status_rows
 import time_point_result
 import videos as videos_mod
@@ -799,9 +801,11 @@ def release_processing_lock(lock_fp) -> None:
 # mechanism; this is only the last line of defense so a step never starts on
 # a drive about to fill (a full drive mid-project usually forces restarting
 # the whole project). One statvfs call per check point, no polling, no
-# waiting, and a skipped timepoint never stalls the rest of the run.
+# waiting. Under the floor the run pauses for room (exit 42, the pause the
+# driver reads and resumes): no time point is marked failed, no later one
+# starts, and Resume carries on once room is made.
 
-DEFAULT_MIN_FREE_DISK_GB = 200
+DEFAULT_MIN_FREE_DISK_GB = room.DEFAULT_FLOOR_GIB
 
 
 def read_min_free_disk_gb(project_dir: Path) -> float:
@@ -811,10 +815,12 @@ def read_min_free_disk_gb(project_dir: Path) -> float:
     params_path = Path(project_dir) / "analysis_params.yaml"
     try:
         params = yaml.safe_load(params_path.read_text()) or {}
-        value = (params.get("processing") or {}).get(
+        value = float((params.get("processing") or {}).get(
             "min_free_disk_gb", DEFAULT_MIN_FREE_DISK_GB
-        )
-        return float(value)
+        ))
+        if not math.isfinite(value):
+            raise ValueError(f"processing.min_free_disk_gb is {value}, not a number of GiB")
+        return value
     except Exception as exc:
         # Say which floor is actually in force. A params file that cannot be
         # read silently reverted to the default before, so a run configured to
@@ -822,9 +828,18 @@ def read_min_free_disk_gb(project_dir: Path) -> float:
         # instead. Same shape as the 2026-09-06 registry failure: a caught
         # error became a wrong answer with nobody told.
         logging.warning("The disk floor could not be read from %s (%s: %s), so this run uses the "
-                        "built-in default of %s GiB.", params_path, type(exc).__name__, exc,
+                        "built-in default of %g GiB.", params_path, type(exc).__name__, exc,
                         DEFAULT_MIN_FREE_DISK_GB)
         return float(DEFAULT_MIN_FREE_DISK_GB)
+
+
+def _disk_reading(project_dir: Path):
+    """(the floor in GiB, one room.RoomReading of the processing folder); the reading is None when the
+    floor is 0 or less, which turns the failsafe off. One statvfs call."""
+    min_gb = read_min_free_disk_gb(project_dir)
+    if min_gb <= 0:
+        return min_gb, None
+    return min_gb, room.read_room(str(project_dir), min_gb)
 
 
 def check_free_disk(project_dir: Path):
@@ -832,26 +847,55 @@ def check_free_disk(project_dir: Path):
 
     Returns None when there is enough free space (or the check is disabled
     with processing.min_free_disk_gb 0), else the message describing the
-    shortfall. The caller decides what to do with the message (TCRMP mode
-    records it in the registry and skips the row; plain mode stops the run).
+    shortfall. pause_if_short turns a shortfall into a pause for room.
     """
-    min_gb = read_min_free_disk_gb(project_dir)
-    if min_gb <= 0:
+    min_gb, reading = _disk_reading(project_dir)
+    if reading is None or not reading.short:
         return None
-    try:
-        st = os.statvfs(str(project_dir))
-    except OSError as exc:
+    if reading.free is None:
         # An unreachable folder (unmounted drive, permissions) is exactly the
         # situation the failsafe exists for: refuse to start rather than
         # write into the void.
-        return f"cannot check free disk space for {project_dir}: {exc}"
-    free_gb = (st.f_bavail * st.f_frsize) / (1024 ** 3)
-    if free_gb >= min_gb:
-        return None
+        return f"cannot check free disk space for {project_dir}: {reading.error}"
+    free_gb = reading.free / room.GIB
     return (
         f"not enough free disk space for {project_dir}: {free_gb:.1f} GiB "
         f"free, at least {min_gb:g} GiB required (processing.min_free_disk_gb)"
     )
+
+
+def pause_if_short(project_dir: Path, where: str, readable_id: str = "") -> None:
+    """Pause the run for room when the processing folder is under its floor.
+
+    Parameters:
+        project_dir: the processing folder, whose analysis_params.yaml names the floor.
+        where: where the run stops, such as "before the build of MRS_T1_2023ann".
+        readable_id: the time point the sentence is noted against, or "" for none.
+
+    Raises:
+        PipelinePaused: with one sentence naming the folder and the bytes free, when the
+            folder is under its floor or its free room cannot be read.
+    """
+    _, reading = _disk_reading(project_dir)
+    if reading is None or not reading.short:
+        return
+    sentence = room.pause_sentence(reading, where)
+    if readable_id:
+        registry_note(readable_id, sentence)
+    raise PipelinePaused(sentence)
+
+
+def step_paused(step: str, project_dir: Path) -> PipelinePaused:
+    """The pause to raise when a step exited with PAUSE_EXIT_CODE.
+
+    Under the floor the pause names the folder and the bytes free; otherwise the
+    step paused for a pause request, or for a write that failed for want of room
+    on a disk that has room again (its own sentence is printed above).
+    """
+    _, reading = _disk_reading(project_dir)
+    if reading is not None and reading.short:
+        return PipelinePaused(room.pause_sentence(reading, f"in {step.lower()}"))
+    return PipelinePaused(f"{step} paused; the line above from {step.lower()} says why")
 
 
 def _reconcile_stage_after_step1(readable_id: str) -> None:
@@ -1036,24 +1080,6 @@ def _record_not_reached(rows: list, context: dict, folders: dict, stopped_on: st
                        step1_exit=context["step1_exit"].get(str(folder)) if folder else None, not_reached=why)
 
 
-def _skip_for_low_disk(readable_id: str, message: str) -> None:
-    """Console + registry record for a TCRMP timepoint the disk failsafe
-    skipped: the row is marked failed with the reason in its notes, and the
-    run moves on to the remaining timepoints."""
-    print(f"  {message}")
-    print(
-        f"  Skipping {readable_id} and continuing with the remaining "
-        "timepoints. Free space on the processing drive (or lower "
-        "processing.min_free_disk_gb) and run again."
-    )
-    registry_note(readable_id, message)
-    registry_client.stage(readable_id, 1, "failed")
-    # set_stage writes only step/stage/stage_started; without this, a
-    # previously interrupted row would keep step1_status "running" and the
-    # next run would wrongly try to resume a row that failed on disk space.
-    registry_client.update(readable_id, step1_status="failed")
-
-
 def detect_metashape(assume_yes: bool = False) -> str:
     """Find the Metashape executable. Returns path or raises RuntimeError.
 
@@ -1188,7 +1214,7 @@ def run_step0(project_dir: Path) -> None:
     process = subprocess.run(cmd, cwd=str(GITHUB_REPO_DIR))
 
     if process.returncode == PAUSE_EXIT_CODE:
-        raise PipelinePaused("Step 0 paused at a transect boundary")
+        raise step_paused("Step 0", project_dir)
     if process.returncode != 0:
         raise StepFailed(f"Step 0 failed with return code {process.returncode}", process.returncode)
 
@@ -1215,7 +1241,7 @@ def run_step1(project_dir: Path, metashape_path: str) -> None:
     process = subprocess.run(cmd, env=env, cwd=str(GITHUB_REPO_DIR))
 
     if process.returncode == PAUSE_EXIT_CODE:
-        raise PipelinePaused("Step 1 paused at a model boundary")
+        raise step_paused("Step 1", project_dir)
     if process.returncode != 0:
         raise StepFailed(f"Step 1 failed with return code {process.returncode}", process.returncode)
 
@@ -2216,7 +2242,6 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
 
     opened_params_for = set()
     processed_dirs = []
-    disk_failed = []
     result_context = _result_context(args, vicarius_run_dir, started_at)
     _record_skipped_results(skipped, result_context, args)
     prepared_folders = {}
@@ -2302,12 +2327,7 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
                     open_params_for_editing(project_dir)
                 opened_params_for.add(project_dir)
 
-                free_message = check_free_disk(project_dir)
-                if free_message:
-                    _skip_for_low_disk(readable_id, free_message)
-                    disk_failed.append(readable_id)
-                    _record_result(readable_id, result_context, folder=project_dir, refusal=free_message)
-                    continue
+                pause_if_short(project_dir, f"before the extraction of {readable_id}", readable_id)
 
                 if pending_resume_note:
                     registry_note(readable_id, pending_resume_note)
@@ -2324,13 +2344,7 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
                     status_rows.reset_step1(project_dir, readable_id)
                     print(f"  --force: cleared the step 1 verdict for {readable_id} in status.csv")
 
-                free_message = check_free_disk(project_dir)
-                if free_message:
-                    _skip_for_low_disk(readable_id, free_message)
-                    disk_failed.append(readable_id)
-                    _record_result(readable_id, result_context, folder=project_dir, refusal=free_message,
-                                   refusal_stage="build")
-                    continue
+                pause_if_short(project_dir, f"before the build of {readable_id}", readable_id)
 
                 _set_force_rerun(project_dir, bool(getattr(args, "force", False)))
             finally:
@@ -2403,21 +2417,16 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
         try:
             log = get_log()
             run_notes = f"Processed {len(processed_dirs)} TCRMP timepoint(s)"
-            if disk_failed:
-                run_notes += (
-                    f"; skipped {len(disk_failed)} for low disk space: "
-                    + ", ".join(disk_failed)
-                )
             log.process_end(
                 module=MODULE_NAME,
-                status="failed" if disk_failed else "success",
+                status="success",
                 duration_sec=elapsed,
                 outputs=[str(p) for p in processed_dirs],
                 parent_event_id=start_event,
                 notes=run_notes,
             )
         except Exception as exc:  # silent-ok: best-effort processing-log write while already exiting; the real reason is reported by the raiser
-            _warn_run_not_logged("failed" if disk_failed else "success", exc)
+            _warn_run_not_logged("success", exc)
 
     hours = elapsed / 3600
     if hours >= 1:
@@ -2425,15 +2434,6 @@ def run_tcrmp_mode(args, metashape_path: str) -> None:
     else:
         minutes = elapsed / 60
         print(f"\n  Total runtime: {minutes:.1f} minutes")
-
-    if disk_failed:
-        print(
-            f"\n  {len(disk_failed)} timepoint(s) were skipped because the "
-            f"processing drive is low on space: {', '.join(disk_failed)}. "
-            "Free disk space (or lower processing.min_free_disk_gb) and run "
-            "again to process them."
-        )
-        sys.exit(1)
 
 
 # ---------------------------------------------------------------------------
@@ -2649,20 +2649,10 @@ def run_non_tcrmp_mode(args, metashape_path: str) -> None:
             )
         try:
             if input_type == "video":
-                free_message = check_free_disk(project_dir)
-                if free_message:
-                    raise RuntimeError(
-                        f"{free_message}. Free disk space (or lower "
-                        "processing.min_free_disk_gb) and run again."
-                    )
+                pause_if_short(project_dir, "before step 0")
                 run_step0(project_dir)
 
-            free_message = check_free_disk(project_dir)
-            if free_message:
-                raise RuntimeError(
-                    f"{free_message}. Free disk space (or lower "
-                    "processing.min_free_disk_gb) and run again."
-                )
+            pause_if_short(project_dir, "before step 1")
         finally:
             release_processing_lock(proc_lock)
 
