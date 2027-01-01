@@ -100,10 +100,11 @@ class RoomFailureTests(unittest.TestCase):
                 raise RuntimeError("no text")
         self.assertFalse(room.is_room_failure(Hostile()))
 
-    def test_a_huge_text_is_read_only_to_its_bound(self):
-        tail = "x" * (room.MAX_TEXT_CHARS * 3) + " No space left on device"
-        self.assertFalse(room.is_room_failure(tail))
-        self.assertTrue(room.is_room_failure(tail[-room.MAX_TEXT_CHARS:]))
+    def test_a_huge_text_is_read_only_to_its_bound_from_its_end(self):
+        # ffmpeg says why it failed in its last lines, so the end of a long output is the part that is read.
+        filler = "x" * (room.MAX_TEXT_CHARS * 3)
+        self.assertFalse(room.is_room_failure("No space left on device " + filler))
+        self.assertTrue(room.is_room_failure(filler + " No space left on device"))
 
     def test_the_words_are_matched_whatever_their_case(self):
         self.assertTrue(room.is_room_failure("write: NO SPACE LEFT ON DEVICE"))
