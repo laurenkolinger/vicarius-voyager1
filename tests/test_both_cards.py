@@ -603,6 +603,38 @@ class LauncherWiringTests(unittest.TestCase):
         self.assertEqual(calls, [(os.getpid(), None)])
 
 
+class WaitSeenWhileItRunsTests(_Launcher):
+    """The runner sends the launcher's output into the job's log file, so each wait line is flushed as it is said."""
+
+    def test_a_wait_line_is_in_the_log_file_while_the_wait_still_runs(self):
+        import run_phase1
+        log_path = os.path.join(self.folder, "job.log")
+        on_disk = []
+        self.window()
+        self.answers = [DEAD]
+
+        def sleep(seconds):
+            with open(log_path, encoding="utf-8") as handle:
+                on_disk.append(handle.read())
+            self.close_window(self.own())
+
+        real = self.both_cards.run_on_both_cards
+
+        def with_stand_ins(pid, **given):
+            return real(pid, environ={"VICARIUS_GPU_LAUNCHER_CLAIM": "1"}, ask=self.ask, release=self.release,
+                        claim_fn=self.claim_fn, run=self.run_card_query, sleep=sleep, clock=lambda: self.now[0],
+                        tool=self.tool, claims_path=self.claims_path, read_proc=read_proc_with_commands, tiers=TIERS,
+                        ladder_path=self.ladder_path, read_text=self.read_text, **given)
+
+        with open(log_path, "w", encoding="utf-8", buffering=1 << 16) as log, mock.patch.object(sys, "stdout", log), \
+                mock.patch.object(self.both_cards, "run_on_both_cards", with_stand_ins), mock.patch.dict(os.environ):
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            run_phase1._see_every_card()
+        self.assertEqual(len(on_disk), 1)
+        self.assertIn("waits before it uses them", on_disk[0])
+        self.assertIn("me_BTY_T2", on_disk[0])
+
+
 class Step1BuildsOnBothCardsTests(unittest.TestCase):
     """Step 1's card check logs a one-card claim and builds on both cards; the mask goes into the results."""
 
