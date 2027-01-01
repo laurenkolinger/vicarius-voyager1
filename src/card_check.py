@@ -1,7 +1,10 @@
 """Module: card_check.
 
-Purpose: before step 1 builds, prove that the cards Metashape is set to use
-are inside the cards this run was granted. The grant is read with the
+Purpose: before step 1 builds, compare the cards Metashape is set to use
+with the cards this run was granted, and say in one sentence how they stand.
+Voyager 1 runs on both cards (Lauren, 2026-12-31: "it must run on both
+cards"), so no verdict stops a build: step 1 logs the sentence and builds.
+The grant is read with the
 platform's read-only confinement tool
 (tools/maintenance/gpu_confinement/gpu_confinement.py in VICARIUS Drive):
 CUDA_VISIBLE_DEVICES through its environment_grant(), the GPU claim of this
@@ -27,7 +30,7 @@ the card table (index, uuid, PCI bus) nvidia-smi gives, the environment, this
 process's pid, the claim file the GPU right-of-way code writes, and
 /proc/<pid>/stat of this process and its ancestors.
 Outputs: a verdict dict (verdict, granted, selected, sentence). Nothing is
-written, no process is signalled and no card is touched.
+written, no process is signalled, no card is touched and no build is stopped.
 
 Runs inside Metashape's own Python (3.9), so it uses no newer syntax.
 """
@@ -59,11 +62,6 @@ RUN_ID_UNSAFE = (";", "\n", "\r", "\t")
 ASSIGNED_FIELD = "cards_assigned"
 # No more of a malformed value than this is quoted in a warning.
 QUOTE_LIMIT = 80
-# What can be done from the desktop after a refusal (the GPU window, vicarius_ui_os/templates/popout_gpu.html,
-# and its GPU traffic matrix, whose VOYAGER 1 row says which cards Voyager 1 may use).
-DESKTOP_STEP = ("Start the run again from the desktop when VOYAGER 1 may use each of those cards and they are free: "
-                "the GPU window's GPU traffic matrix shows which cards the VOYAGER 1 row may use and which job holds "
-                "each card.")
 
 
 class CardCheckUnavailable(RuntimeError):
@@ -122,7 +120,7 @@ def _tiers(tool) -> list:
     return tool.load_tiers()
 
 
-def _phrase(cards) -> str:
+def phrase(cards) -> str:
     """Card numbers in words: 'no card', 'card 0', 'cards 0 and 1'."""
     numbers = sorted(int(card) for card in cards)
     if not numbers:
@@ -132,7 +130,7 @@ def _phrase(cards) -> str:
     return "cards " + ", ".join(str(n) for n in numbers[:-1]) + f" and {numbers[-1]}"
 
 
-def _run_id(claim: dict) -> str:
+def run_id_of(claim: dict) -> str:
     """The claim's run id, safe to put in one sentence."""
     text = str(claim.get("run_id") or "").strip()
     for unsafe in RUN_ID_UNSAFE:
@@ -175,7 +173,7 @@ def _quote(value) -> str:
     return text if len(text) <= QUOTE_LIMIT else text[:QUOTE_LIMIT - 3] + "..."
 
 
-def _card_of(entry, cards: dict) -> Optional[int]:
+def card_of(entry, cards: dict) -> Optional[int]:
     """The card index one cards_assigned entry names: a card uuid of this machine or a real integer index; else None."""
     if isinstance(entry, bool):
         return None
@@ -205,13 +203,13 @@ def claim_grant(tool, claim: dict, cards: dict, claims_path) -> tuple[list[int],
     assigned = claim.get(ASSIGNED_FIELD)
     if assigned is None or assigned == []:
         return sorted(set(cards.values())), False, ""
-    where = f"the claim of run {_run_id(claim)} in {claims_path}"
+    where = f"the claim of run {run_id_of(claim)} in {claims_path}"
     if not isinstance(assigned, list):
         return [], True, (f"{where} holds a {ASSIGNED_FIELD} that is a {type(assigned).__name__}, not a list of "
                           f"card uuids or card numbers of this machine ({_quote(assigned)})")
     granted = []
     for entry in assigned:
-        card = _card_of(entry, cards)
+        card = card_of(entry, cards)
         if card is None:
             return [], True, (f"{where} holds a {ASSIGNED_FIELD} list whose entry {_quote(entry)}, a "
                               f"{type(entry).__name__}, is no card uuid or card number of this machine")
@@ -220,7 +218,7 @@ def claim_grant(tool, claim: dict, cards: dict, claims_path) -> tuple[list[int],
     tool_reading = getattr(tool, "claim_grant", None)
     if tool_reading is not None and sorted(tool_reading(claim, cards)) != granted:
         return [], True, (f"{where} holds a {ASSIGNED_FIELD} the confinement tool reads as "
-                          f"{_phrase(tool_reading(claim, cards))} and this check as {_phrase(granted)}")
+                          f"{phrase(tool_reading(claim, cards))} and this check as {phrase(granted)}")
     return granted, True, ""
 
 
@@ -261,8 +259,8 @@ def before_build(mask: int, devices: list, card_lines: Callable[[], list], envir
     Returns:
         {"verdict": "agree" | "disagree" | "cannot_tell", "granted", "selected",
          "sentence"}. "disagree" only when the grant is known and Metashape
-        would use a card outside it; any doubt, an exception out of the tool
-        included, is "cannot_tell" with the reason.
+        would use a card outside it, said as a build that goes on; any doubt,
+        an exception out of the tool included, is "cannot_tell" with the reason.
     """
     try:
         tool = tool or load_tool()
@@ -291,10 +289,10 @@ def _claim_view(tool, claim: dict, cards: dict, claims_path) -> tuple[Optional[d
     raw_mask = claim.get("gpu_mask", compute.get("gpu_mask"))
     mask_named = tool.mask_cards(raw_mask, cards) if raw_mask is not None else None
     granted = sorted(set(assigned) & mask_named) if mask_named is not None else assigned
-    words = (f"the claim of run {_run_id(claim)} was granted {_phrase(assigned)}" if named else
-             f"the claim of run {_run_id(claim)} names no card of its own, so it covers every card")
+    words = (f"the claim of run {run_id_of(claim)} was granted {phrase(assigned)}" if named else
+             f"the claim of run {run_id_of(claim)} names no card of its own, so it covers every card")
     if mask_named is not None:
-        words += f", and its card mask allows {_phrase(mask_named)}"
+        words += f", and its card mask allows {phrase(mask_named)}"
         if not granted:
             return None, "", f"{words}, so the two share no card"
     uuid_of = {index: uuid for uuid, index in cards.items()}
@@ -328,14 +326,14 @@ def _compare(tool, mask: int, devices: list, card_lines: Callable[[], list], env
             return _verdict(CANNOT_TELL, f"Step 1 cannot read this run's card grant: {doubt}.", selected=selected)
     row = tool.ProcessRow(pid=pid, held=selected)
     tool.judge(row, env, claim_view, cards, tool.independent_limits(claim_view, {}, cards, env))
-    sources = " and ".join(part for part in ((f"{PIN_ENV} names {_phrase(env.cards)}" if env.cards is not None
+    sources = " and ".join(part for part in ((f"{PIN_ENV} names {phrase(env.cards)}" if env.cards is not None
                                               else ""), claim_words) if part)
     if row.verdict == tool.UNKNOWN:
         return _verdict(CANNOT_TELL, f"Step 1 cannot compare the cards with this run's grant because {row.reason}.",
                         selected=selected)
     if row.verdict in (tool.CONFINED, tool.INSIDE_CLAIM):
-        return _verdict(AGREE, f"Metashape is set to use {_phrase(selected)}, inside the cards this run was granted "
+        return _verdict(AGREE, f"Metashape is set to use {phrase(selected)}, inside the cards this run was granted "
                                f"({sources}).", row.granted, selected)
-    return _verdict(DISAGREE, f"Step 1 did not start the build because Metashape is set to use {_phrase(selected)}, "
-                              f"but this run was granted {_phrase(row.granted)} ({sources}). {DESKTOP_STEP}",
-                    row.granted, selected)
+    return _verdict(DISAGREE, f"Metashape is set to use {phrase(selected)} while this run was granted "
+                              f"{phrase(row.granted)} ({sources}). Voyager 1 runs on both cards, so the build goes on "
+                              f"with {phrase(selected)}.", row.granted, selected)

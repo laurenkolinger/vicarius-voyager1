@@ -1,8 +1,9 @@
 """Tests for src/card_check.py and its use in step1.setup_gpu (package V09, narrowed).
 
-Before step 1 builds, the cards Metashape is set to use must be the cards the
-run was granted: CUDA_VISIBLE_DEVICES and the cards_assigned of the run's GPU
-claim, both read with the platform's confinement tool. A claim's own "cards"
+Before step 1 builds, the cards Metashape is set to use are compared with the
+cards the run was granted: CUDA_VISIBLE_DEVICES and the cards_assigned of the
+run's GPU claim, both read with the platform's confinement tool. A difference
+is one log line and the build goes on (Voyager 1 runs on both cards). A claim's own "cards"
 field is what the GPU watcher saw it hold, never its grant. No test calls nvidia-smi, reads the live
 claim file or loads a card: every card list, claim file and /proc read is a
 stand-in.
@@ -97,11 +98,9 @@ class BeforeBuildTests(_Claims):
         verdict = self.check(0b11)
         self.assertEqual((verdict["verdict"], verdict["granted"], verdict["selected"]), ("disagree", [0], [0, 1]))
         self.assertEqual(verdict["sentence"],
-                         "Step 1 did not start the build because Metashape is set to use cards 0 and 1, but this run "
-                         "was granted card 0 (the claim of run batch_x-turn004 was granted card 0). Start the run "
-                         "again from the desktop when VOYAGER 1 may use each of those cards and they are free: the GPU "
-                         "window's GPU traffic matrix shows which cards the VOYAGER 1 row may use and which job holds "
-                         "each card.")
+                         "Metashape is set to use cards 0 and 1 while this run was granted card 0 (the claim of run "
+                         "batch_x-turn004 was granted card 0). Voyager 1 runs on both cards, so the build goes on with "
+                         "cards 0 and 1.")
 
     def test_two_granted_cards_agree(self):
         self.claim([0, 1])
@@ -226,13 +225,14 @@ class BeforeBuildTests(_Claims):
         self.claim([0, 1], compute={"gpu_mask": 2})
         self.assertEqual(self.check(0b10)["verdict"], "agree")
 
-    def test_the_refusal_names_what_can_be_done_from_the_desktop(self):
-        """C4: the sentence names the GPU window, its GPU traffic matrix and the VOYAGER 1 row, and what to do."""
+    def test_a_disagreement_says_the_build_goes_on_and_refuses_nothing(self):
+        """Lauren, 2026-12-31: "it must run on both cards". A disagreement is a log line, never a refusal."""
         self.claim([0])
         sentence = self.check(0b11)["sentence"]
-        self.assertTrue(sentence.endswith(card_check.DESKTOP_STEP), sentence)
-        for words in ("GPU window", "GPU traffic matrix", "VOYAGER 1", "Start the run again from the desktop"):
-            self.assertIn(words, card_check.DESKTOP_STEP)
+        self.assertTrue(sentence.endswith("so the build goes on with cards 0 and 1."), sentence)
+        self.assertFalse(hasattr(card_check, "DESKTOP_STEP"))
+        for refusal in ("did not start", "Start the run again", "refuse"):
+            self.assertNotIn(refusal, sentence)
         self.assertNotIn("; ", sentence)
 
     def test_a_valid_grant_by_index_counts_as_by_uuid(self):
@@ -297,7 +297,7 @@ class BeforeBuildWithTheToolsGrantFixTests(BeforeBuildTests):
 
 
 class Step1SetupGpuTests(unittest.TestCase):
-    """setup_gpu refuses before the build on a disagreement and warns when it cannot tell."""
+    """setup_gpu logs a disagreement in one line and builds; it warns when it cannot tell."""
 
     @classmethod
     def setUpClass(cls):
@@ -329,14 +329,16 @@ class Step1SetupGpuTests(unittest.TestCase):
     def run_stub(self, cmd, **kwargs):
         return types.SimpleNamespace(stdout=BUS_TEXT, returncode=0)
 
-    def test_a_disagreement_refuses_before_the_build_and_leaves_the_mask(self):
+    def test_a_disagreement_is_one_log_line_and_the_build_goes_on_with_both_cards(self):
         with open(self.claims_path, "w", encoding="utf-8") as handle:
             json.dump({"claims": {"c1": {"pid": PARENT, "tier": "voyager", "run_id": "batch_x-turn004", "cards": [],
                                          "cards_assigned": [LINES[0][1]], "start_ticks": START_TICKS[PARENT]}}}, handle)
-        with self.assertRaises(self.step1.GpuAssignmentError) as caught:
-            self.step1.setup_gpu(DEVICES, run=self.run_stub)
-        self.assertIn("Metashape is set to use cards 0 and 1, but this run was granted card 0", str(caught.exception))
-        self.assertEqual(self.app.gpu_mask, 0)
+        with self.assertLogs(level="WARNING") as logs:
+            self.assertTrue(self.step1.setup_gpu(DEVICES, run=self.run_stub))
+        lines = [line for line in logs.output if "GPU card check" in line]
+        self.assertEqual(len(lines), 1, logs.output)
+        self.assertIn("Metashape is set to use cards 0 and 1 while this run was granted card 0", lines[0])
+        self.assertEqual(self.app.gpu_mask, 3)
 
     def test_an_agreement_sets_the_mask(self):
         os.environ["CUDA_VISIBLE_DEVICES"] = "GPU-bbbbbbbb-1111"

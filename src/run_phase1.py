@@ -47,6 +47,7 @@ from pathlib import Path
 
 import yaml
 
+import both_cards
 import continuation
 import step0_naming
 import damaged_files
@@ -3234,10 +3235,22 @@ def _see_every_card() -> None:
     so one busy card at launch left a multi-day reconstruction on the other
     card alone. Dropping the pin here, after the right-of-way check, leaves
     Metashape's own gpu_mask (both cards) in charge for every step.
+
+    Then both_cards.run_on_both_cards makes this run's GPU claim name every
+    card (Lauren, 2026-12-31: "it must run on both cards"), so the right of
+    way protects the run on each card it uses. It waits, and never fails,
+    only while another VOYAGER run or a manual edit window holds a card the
+    claim lacks, and says every outcome in one line. That wait is never
+    skipped: the claim the runner writes just after the start is looked
+    for again, and a desktop that does not answer leaves the judgement to
+    the cards and the ladder file.
     """
     pinned = os.environ.pop(CUDA_VISIBLE_DEVICES_ENV, None)
     if pinned is not None:
         print(f"GPU: dropped the one-card pin ({pinned}); Voyager 1 sees every card.")
+    # The runner sends this output into the job's log file, where Python holds printed lines back, so each wait
+    # line is flushed as it is said: a wait of a day shows in the log as it happens.
+    both_cards.run_on_both_cards(os.getpid(), say=lambda line: print(line, flush=True))
 
 
 def main():
