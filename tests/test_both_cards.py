@@ -617,11 +617,13 @@ class WaitSeenWhileItRunsTests(_Launcher):
             with open(log_path, encoding="utf-8") as handle:
                 on_disk.append(handle.read())
             self.close_window(self.own())
+            self.sleep(seconds)
 
         real = self.both_cards.run_on_both_cards
 
         def with_stand_ins(pid, **given):
-            return real(pid, environ={"VICARIUS_GPU_LAUNCHER_CLAIM": "1"}, ask=self.ask, release=self.release,
+            """The launcher's own call, with its real pid replaced by the stand-in process tree's."""
+            return real(SELF, environ={"VICARIUS_GPU_LAUNCHER_CLAIM": "1"}, ask=self.ask, release=self.release,
                         claim_fn=self.claim_fn, run=self.run_card_query, sleep=sleep, clock=lambda: self.now[0],
                         tool=self.tool, claims_path=self.claims_path, read_proc=read_proc_with_commands, tiers=TIERS,
                         ladder_path=self.ladder_path, read_text=self.read_text, **given)
