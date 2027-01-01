@@ -545,6 +545,17 @@ class DesktopNotAnsweringTests(_Launcher):
         self.go()
         self.assertEqual(self.slept, [self.both_cards.WAIT_POLL_S] * 4)
 
+    def test_a_refusal_is_judged_like_no_answer_and_named_as_what_it_is(self):
+        """A "refused" or "needs_pin" answer grants nothing: the cards decide, and the line names the answer."""
+        self.write_claims(self.own(), entry(OTHER_VOYAGER, "voyager", "batch_y-turn001", [UUID1]))
+        self.answers = [{"decision": "refused", "holders": [], "message": "model over model on card 1."}]
+        self.at(2 * self.both_cards.WAIT_POLL_S, lambda: self.write_claims(self.own()))
+        facts = self.go()
+        self.assertEqual(self.slept, [self.both_cards.WAIT_POLL_S] * 2)
+        self.assertFalse(facts["claim_corrected"])
+        self.assertIn("VICARIUS answered refused (model over model on card 1)", self.waits()[0])
+        self.assertNotIn("does not answer", " ".join(self.said))
+
     def test_a_ladder_file_that_cannot_be_read_keeps_the_wait_until_the_window_closes(self):
         self.window(free=FREE_MB)
         os.remove(self.ladder_path)
