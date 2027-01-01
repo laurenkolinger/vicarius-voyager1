@@ -369,8 +369,9 @@ class ResumeAfterInterruptionTests(_TcrmpLoopHarness):
 
 
 class DiskFailsafeLoopTests(_TcrmpLoopHarness):
-    """The TCRMP loop's disk failsafe: skip + registry record + non-zero
-    exit, never a stall and never an aborted run for the other rows."""
+    """The TCRMP loop's disk floor: under it the run pauses for room (exit 42, the pause the driver reads), no
+    time point is marked failed, the later ones never start, and one sentence with the folder and the bytes free
+    is noted against the time point it stopped before."""
 
     SECOND_ID = "MRS_T2_2023ann"
 
@@ -383,39 +384,69 @@ class DiskFailsafeLoopTests(_TcrmpLoopHarness):
             original_videos="TCRMP20231015_3D_MRS_T2.MOV",
         )
 
-    def test_low_disk_before_step0_skips_all_rows_and_exits_nonzero(self):
+    def _assert_not_failed(self, readable_id):
+        row = registry_client.row(readable_id)
+        self.assertNotEqual(row["stage"], "failed", readable_id)
+        self.assertNotEqual(row["step1_status"], "failed", readable_id)
+
+    def _results(self, readable_id):
+        """The result files written for `readable_id` in its processing folder."""
+        folder = registry_client.row(readable_id).get("processing_location") or ""
+        path = Path(folder) / "results" / f"{readable_id}.json"
+        return [path] if folder and path.exists() else []
+
+    def test_low_disk_before_step0_pauses_the_run_and_marks_nothing_failed(self):
         self._add_second_row()
         with self.assertRaises(SystemExit) as ctx:
-            self._run(_args(), statvfs_free_gb=50)
-        self.assertEqual(ctx.exception.code, 1)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self._run(_args(), statvfs_free_gb=50)
+        self.assertEqual(ctx.exception.code, run_phase1.PAUSE_EXIT_CODE)
         self.assertEqual(self.mock_run_step0.call_count, 0)
         self.assertEqual(self.mock_run_step1.call_count, 0)
         for rid in (self.READABLE_ID, self.SECOND_ID):
-            row = registry_client.row(rid)
-            self.assertEqual(row["stage"], "failed", rid)
-            self.assertIn("not enough free disk space for", row["notes"])
-            self.assertIn("50.0 GiB free", row["notes"])
-            self.assertEqual(row["step1_status"], "failed")
-            self.assertIn("processing.min_free_disk_gb", row["notes"])
+            self._assert_not_failed(rid)
+            self.assertEqual(self._results(rid), [])
+        notes = registry_client.row(self.READABLE_ID)["notes"]
+        self.assertIn(f"Voyager 1 paused for room before the extraction of {self.READABLE_ID}", notes)
+        self.assertIn("53,687,091,200 bytes free (50.0 GiB), under its floor of 200 GiB", notes)
+        self.assertNotIn("paused for room", registry_client.row(self.SECOND_ID)["notes"] or "")
 
-    def test_low_disk_before_step1_skips_after_step0_and_exits_nonzero(self):
+    def test_low_disk_before_step1_pauses_after_step0(self):
         # First check (before step 0) sees plenty; the second (before the
         # step 1 launch) sees a nearly full drive.
         with self.assertRaises(SystemExit) as ctx:
             self._run(_args(), statvfs_free_gb=[10000, 50])
-        self.assertEqual(ctx.exception.code, 1)
+        self.assertEqual(ctx.exception.code, run_phase1.PAUSE_EXIT_CODE)
         self.assertEqual(self.mock_run_step0.call_count, 1)
         self.assertEqual(self.mock_run_step1.call_count, 0)
-        row = registry_client.row(self.READABLE_ID)
-        self.assertEqual(row["stage"], "failed")
-        self.assertIn("not enough free disk space", row["notes"])
+        self._assert_not_failed(self.READABLE_ID)
+        self.assertIn(f"Voyager 1 paused for room before the build of {self.READABLE_ID}",
+                      registry_client.row(self.READABLE_ID)["notes"])
+
+    def test_the_pause_is_said_on_the_console(self):
+        with self.assertRaises(SystemExit):
+            out = io.StringIO()
+            sv = mock.patch.object(run_phase1.os, "statvfs", return_value=_statvfs_result(50))
+            with sv, redirect_stdout(out):
+                run_phase1.run_tcrmp_mode(_args(), "/fake/metashape")
+        said = out.getvalue()
+        self.assertIn("PHASE 1 PAUSED", said)
+        self.assertIn("make room on that disk, then press Resume.", said)
+
+    def test_the_run_after_room_is_made_carries_on(self):
+        with self.assertRaises(SystemExit):
+            self._run(_args(), statvfs_free_gb=[10000, 50])
+        self._run(_args(), statvfs_free_gb=10000)
+        self.assertEqual(self.mock_run_step1.call_count, 1)
+        self._assert_not_failed(self.READABLE_ID)
 
     def test_enough_disk_runs_both_steps_and_exits_cleanly(self):
         self._run(_args(), statvfs_free_gb=10000)  # returns, no SystemExit
         self.assertEqual(self.mock_run_step0.call_count, 1)
         self.assertEqual(self.mock_run_step1.call_count, 1)
         row = registry_client.row(self.READABLE_ID)
-        self.assertNotIn("not enough free disk space", row["notes"] or "")
+        self.assertNotIn("paused for room", row["notes"] or "")
         self.assertNotEqual(row["stage"], "failed")
 
     def test_param_override_reaches_the_threshold(self):
@@ -424,6 +455,57 @@ class DiskFailsafeLoopTests(_TcrmpLoopHarness):
         args = _args(param_pairs=[("processing.min_free_disk_gb", "0")])
         self._run(args, statvfs_free_gb=1)
         self.assertEqual(self.mock_run_step1.call_count, 1)
+
+
+class StepPauseSaysTheRoomTests(unittest.TestCase):
+    """A step that exits 42 (the pause) makes the launcher pause; under the floor the pause says the room."""
+
+    def setUp(self):
+        self.project = Path(tempfile.mkdtemp(prefix="step_pause_"))
+        self.addCleanup(shutil.rmtree, str(self.project), True)
+        shutil.copy(TEMPLATE_PARAMS, str(self.project / "analysis_params.yaml"))
+
+    def _paused(self, free_gb):
+        done = mock.Mock(returncode=run_phase1.PAUSE_EXIT_CODE)
+        with mock.patch.object(run_phase1.subprocess, "run", return_value=done), \
+                mock.patch.object(run_phase1.os, "statvfs", return_value=_statvfs_result(free_gb)), \
+                redirect_stdout(io.StringIO()):
+            with self.assertRaises(run_phase1.PipelinePaused) as caught:
+                run_phase1.run_step1(self.project, "/fake/metashape")
+        return str(caught.exception)
+
+    def test_under_the_floor_the_pause_names_the_folder_and_the_bytes(self):
+        said = self._paused(50)
+        self.assertIn(f"Voyager 1 paused for room in step 1: {self.project} has 53,687,091,200 bytes free", said)
+
+    def test_with_room_the_pause_says_the_step_paused_itself(self):
+        self.assertIn("Step 1 paused", self._paused(10000))
+
+
+class PlainModeFloorTests(unittest.TestCase):
+    """The plain mode (--input/--project) pauses for room under the floor too, instead of failing the run."""
+
+    def test_under_the_floor_the_plain_run_pauses_before_step1(self):
+        tmp = Path(tempfile.mkdtemp(prefix="plain_floor_"))
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+        frames = tmp / "input" / "MODEL_A"
+        frames.mkdir(parents=True)
+        (frames / "a.jpg").write_bytes(b"x")
+        project = tmp / "project"
+        project.mkdir()
+        shutil.copy(TEMPLATE_PARAMS, str(project / "analysis_params.yaml"))
+        args = _args(input=tmp / "input", project=project, tcrmp=False)
+        with mock.patch.object(run_phase1, "setup_project"), \
+                mock.patch.object(run_phase1, "create_vicarius_run", side_effect=RuntimeError("no run tracking")), \
+                mock.patch.object(run_phase1, "run_step1") as step1, \
+                mock.patch.object(run_phase1, "VICARIUS_LOGGING", False), \
+                mock.patch.object(run_phase1.os, "statvfs", return_value=_statvfs_result(50)), \
+                redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(SystemExit) as ctx:
+                run_phase1.run_non_tcrmp_mode(args, "/fake/metashape")
+        self.assertEqual(ctx.exception.code, run_phase1.PAUSE_EXIT_CODE)
+        self.assertEqual(step1.call_count, 0)
+        self.assertIn("Voyager 1 paused for room before step 1", out.getvalue())
 
 
 class ProcessingLockWindowTests(_TcrmpLoopHarness):
